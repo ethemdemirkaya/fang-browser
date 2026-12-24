@@ -33,6 +33,7 @@ struct Placed {
     title: Box<str>,
     icon: Option<Rc<Image>>,
     pinned: bool,
+    asleep: bool,
     active: bool,
 }
 
@@ -134,6 +135,7 @@ impl Motion {
             tab: TabView {
                 title: &tab.title,
                 loading: false,
+                asleep: tab.asleep,
                 icon: tab.icon.as_deref(),
                 pinned: tab.pinned,
             },
@@ -499,6 +501,7 @@ impl App {
                     title: title.into(),
                     icon: None,
                     pinned: tab.pinned,
+                    asleep: tab.is_waiting(),
                     active,
                 },
             };
@@ -513,6 +516,7 @@ impl App {
             }
             placed.icon = self.tab_icon(tab).cloned();
             (placed.pinned, placed.active) = (tab.pinned, active);
+            placed.asleep = tab.is_waiting();
             tabs.push(placed);
         }
         let motion = &mut self.motion;

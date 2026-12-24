@@ -148,6 +148,7 @@ impl App {
             .map(|tab| TabView {
                 title: self.title(tab),
                 loading: tab.request.is_some(),
+                asleep: tab.is_waiting(),
                 icon: self.tab_icon(tab).map(|icon| &**icon),
                 pinned: tab.pinned,
             })

@@ -29,6 +29,9 @@ pub const HOVER: Color = Color {
     ..Color::WHITE
 };
 
+/// Pieces of the circle around the icon of a sleeping tab.
+const DASHES: usize = 8;
+
 const SMALL: Font = Font::new(Family::System, 12.0);
 const NORMAL: Font = Font::new(Family::System, 14.0);
 
@@ -122,6 +125,21 @@ impl Pen<'_, '_> {
                 self.canvas.picture(area, area, picture);
             }
             None => self.icon(icons::GLOBE, (x, y), size, color),
+        }
+    }
+
+    /// The picture of a site whose tab sleeps: small and pale, in a broken circle.
+    fn sleeping_icon(&mut self, picture: Option<&Image>, center: (f32, f32)) {
+        let pale = picture.map(|picture| Image {
+            // The colours are already multiplied with the transparency.
+            pixels: picture.pixels.iter().map(|part| part / 2).collect(),
+            ..*picture
+        });
+        self.site_icon(pale.as_ref(), center, 12.0, DISABLED);
+        for dash in 0..DASHES {
+            let turn = std::f32::consts::TAU / DASHES as f32;
+            let part = (dash as f32 * turn, turn * 0.4);
+            self.ring(center, 10.0, Some(part), DISABLED);
         }
     }
 
@@ -232,6 +250,8 @@ fn tab(
             let (start, length) = motion::loading_arc(spin);
             let part = (start.to_radians(), length.to_radians());
             pen.ring((x, y), 6.0, Some(part), ACCENT);
+        } else if tab.asleep {
+            pen.sleeping_icon(tab.icon, (x, y));
         } else {
             pen.site_icon(tab.icon, (x, y), 16.0, color);
         }

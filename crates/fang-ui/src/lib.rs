@@ -7,6 +7,7 @@
 mod draw;
 mod field;
 pub mod icons;
+mod moon;
 pub mod motion;
 mod panel;
 mod shields;
@@ -16,6 +17,7 @@ use fang_image::Image;
 use fang_layout::Rect;
 use fang_text::Fonts;
 pub use field::{Move, TextField};
+pub use moon::MOON;
 pub use panel::{
     Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, marked_width,
     text_width,
@@ -85,6 +87,8 @@ pub enum Security {
 pub struct TabView<'a> {
     pub title: &'a str,
     pub loading: bool,
+    /// The page is not in memory. It is loaded when the tab is shown.
+    pub asleep: bool,
     /// The icon of the site, or else a globe.
     pub icon: Option<&'a Image>,
     /// Pinned tabs come first and only show their icon.
@@ -398,6 +402,7 @@ mod tests {
     const TAB: TabView = TabView {
         title: "Işık",
         loading: false,
+        asleep: false,
         icon: None,
         pinned: false,
     };
