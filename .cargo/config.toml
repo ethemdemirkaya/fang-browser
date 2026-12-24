@@ -1,0 +1,3 @@
+# Needed for loading the window system later, see crates/fang-app/build.rs.
+[target.'cfg(windows)']
+rustflags = ["--cfg", "windows_raw_dylib"]

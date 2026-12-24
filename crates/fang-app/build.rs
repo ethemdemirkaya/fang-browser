@@ -15,6 +15,12 @@ fn main() {
             .set("FileDescription", "Fang")
             .compile()
             .expect("the Windows SDK resource compiler is needed");
+        // The linker breaks DLLs that are loaded later when crates write their names in
+        // different ways. This option of the `windows` crates makes them all the same.
+        assert!(
+            std::env::var_os("CARGO_CFG_WINDOWS_RAW_DYLIB").is_some(),
+            "the flags in .cargo/config.toml are missing; does RUSTFLAGS replace them?"
+        );
         for name in LATER {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");
         }

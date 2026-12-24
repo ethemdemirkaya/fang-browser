@@ -1,0 +1,63 @@
+# Fang'in güvenlik yalıtımı
+
+Web'den gelen her sayfa, hiçbir yetkisi olmayan ayrı bir süreçte işlenir (ENG-20). Sayfa, motordaki bir hatayla bu süreci ele geçirse bile bilgisayara ulaşmaması amaçlanır.
+
+**Durum: deneysel.** Bağımsız bir inceleme yapılmadı. Banka ve önemli hesaplar için kullanma.
+
+## Kim ne yapar?
+| Tarayıcı süreci | Sayfa süreci |
+|---|---|
+| Pencere, sekmeler, ağ, çerezler, engelleme, disk, pano | HTML, CSS, yerleşim, resim çözme, yazı, çizim |
+| Sayfanın baytlarını yorumlamaz | Dosya, ağ ve pencere göremez |
+
+- Her sayfa yüklemesi yeni bir süreç başlatır. İki site, hatta iki sekme aynı süreci paylaşmaz.
+- Sayfa süreci pikselleri paylaşılan belleğe çizer, tarayıcı süreci oradan kopyalar.
+- Aralarında yalnızca kısa bir mesaj listesi vardır (`crates/fang-sandbox/src/message.rs`).
+
+## Sayfa süreci neyi yapamaz?
+Hepsini `crates/fang-sandbox/tests/restrictions.rs` sürecin içinden dener. Aynı denemeler yalıtımsız çalıştırılınca çoğunlukla başarılı olur; yani test boşuna geçmez.
+
+| Yapamaz | Engelleyen |
+|---|---|
+| Dosya ya da klasör okumak, yazmak, listelemek (Windows dosyaları dahil) | Hiçbir şeye yetmeyen kısıtlı kimlik, AppContainer |
+| İnternete ya da yerel ağa bağlanmak | AppContainer, ağ izni yok |
+| Kayıt defterini okumak | Kısıtlı kimlik |
+| Program başlatmak | Süreç kuralı, iş nesnesi (en çok 1 süreç) |
+| Başka süreçleri açmak: tarayıcı ya da başka sayfa | Her süreç için ayrı, rastgele AppContainer |
+| Panoya ve pencerelere ulaşmak | win32k kapalı, iş nesnesi kuralları |
+| Bellekte yeni kod oluşturmak | Dinamik kod yasağı |
+| 1 GB'tan fazla bellek almak | İş nesnesi sınırı |
+| Tarayıcının açık dosyalarını devralmak | Açık tutamaç listesi (yalnızca iki boru) |
+
+Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, sıkı tutamaç denetimi, CFG (yalnızca sistem DLL'leri için), gölge yığın (işlemci destekliyorsa), Spectre önlemleri, uzantı noktaları kapalı.
+
+## Mesajlara güvenilmez
+- Boyut, sayı, metin ve adres sınırlıdır. Kuralı bozan sayfa süreci kapatılır.
+- Sayfanın adresini tarayıcı kendisi bilir, mesajdan almaz. Engelleme, çerez ve karışık içerik kararları ona göre verilir.
+- Çerezler sayfa sürecine hiç gönderilmez.
+- Sayfa yalnızca CSS ve resim isteyebilir. Gelen yanıt gerçekten CSS ya da resim değilse verilmez. Böylece ele geçirilmiş bir sayfa, başka sitedeki e-postanı "resim" diye okuyamaz.
+- Yalnızca `http` ve `https` bağlantıları açılır.
+- Mesaj yağmuru pencereyi kilitlemez.
+
+## Sorun olursa
+- Sayfa çökerse yalnızca o sekme etkilenir, "Yenile" düğmesi çıkar.
+- 5 saniye yanıt vermeyen sayfa için "Sayfayı durdur" düğmesi çıkar.
+- Yalıtım kurulamazsa sayfa **açılmaz**, hata gösterilir. Sessizce yalıtımsız çalışmaz.
+- `--no-sandbox` yalnızca geliştiriciler içindir. Pencerede kırmızı uyarı durur.
+
+## Neyi durdurmaz?
+- **Windows çekirdeğindeki açıklar.** win32k kapalı olduğu için yüzey küçük, ama sıfır değil.
+- **Tarayıcı sürecindeki açıklar.** HTTP, TLS, sıkıştırma açma, çerez, önbellek ve filtre listeleri hâlâ yetkili süreçte işlenir.
+- **Kendi sayfasının verisi.** Ele geçirilen süreç, açtığı sayfayı ve o sayfanın resimlerini okuyabilir.
+- **Sahte siteler.** Yalıtım, kandırılmayı engellemez.
+- **Dışarı bilgi sızdırma.** Sayfa, resim adresinin içine bilgi koyup kendi sunucusuna gönderebilir.
+- **Yan kanal saldırıları.** Önlemler açık, garanti değildir.
+- **Yerel ağa istek.** Sayfa, evdeki cihazlara resim isteği gönderebilir; yanıtı yalnızca gerçekten resimse görür.
+
+## Eksikler
+- Ağ kodu ayrı bir süreçte değil.
+- Sayfa sürecinin bütünlük düzeyi "düşük"; "güvenilmez" değil. Kısıtlı kimlik nedeniyle pratik farkı küçüktür.
+- Fang'in kendi kodunda CFG yok; Rust'ın standart kütüphanesinin de öyle derlenmesi gerekir.
+- iframe henüz yok. Gelince başka sitenin çerçevesi ayrı süreç almalı.
+- Mesaj ayrıştırıcısı 200 bin bozuk mesajla denendi, ama sürekli çalışan bir fuzz testi yok.
+- Windows'un belgelenmemiş bir ayarı kullanılıyor (DLL'leri tek iş parçacığında yükleme). Değişirse yalıtım zayıflamaz, ama sayfa bazen açılmayabilir.
