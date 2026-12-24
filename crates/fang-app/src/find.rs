@@ -58,10 +58,14 @@ pub fn search(page: &Page, fonts: &Fonts, wanted: &str, match_case: bool) -> Vec
     let mut last: Option<(f32, f32, &str, fang_text::Font)> = None;
     for (index, x, baseline, text, font) in texts(page) {
         let joined = last.is_some_and(|(last_x, last_baseline, last_text, last_font)| {
-            (baseline - last_baseline).abs() < font.size / 2.0
-                && (x - last_x - fonts.width(last_font, last_text)).abs() < font.size * 0.1
+            (baseline - last_baseline).abs() < font.size / 2.0 && {
+                // In text from right to left, the next item is on the left.
+                let right = x - last_x - fonts.width(last_font, last_text);
+                let left = last_x - x - fonts.width(font, text);
+                right.abs().min(left.abs()) < font.size * 0.1
+            }
         });
-        if !joined && !all.ends_with(' ') {
+        if !joined && !all.ends_with(' ') && !text.starts_with(' ') {
             all.push(' ');
         }
         let start = all.len();
@@ -153,10 +157,11 @@ fn pieces<'a>(
             };
             let piece = text.get(from..to)?;
             let metrics = fonts.metrics(*font);
+            let place = fonts.place(*font, text, from..to);
             let area = Rect {
-                x: x + fonts.width(*font, &text[..from]),
+                x: x + place.start,
                 y: baseline - metrics.ascent,
-                width: fonts.width(*font, piece),
+                width: place.end - place.start,
                 height: metrics.ascent + metrics.descent,
             };
             Some((area, piece, item))
@@ -180,9 +185,16 @@ pub fn draw(
 ) {
     let view = canvas.height as f32 / zoom;
     for (index, found) in matches.iter().enumerate() {
-        for (area, piece, item) in pieces(page, fonts, *found) {
+        for (area, _, item) in pieces(page, fonts, *found) {
             let y = area.y - scroll;
-            let Item::Text { baseline, font, .. } = item else {
+            let Item::Text {
+                x,
+                baseline,
+                text,
+                font,
+                ..
+            } = item
+            else {
                 continue;
             };
             if y > view || y + area.height < 0.0 {
@@ -196,10 +208,10 @@ pub fn draw(
             };
             let color = if index == current { CURRENT } else { FOUND };
             canvas.fill(area, color);
-            let mut font = *font;
-            font.size *= zoom;
-            let baseline = (baseline - scroll) * zoom;
-            canvas.text(fonts, area.x, baseline, piece, font, Color::BLACK);
+            // Letters can be joined to those outside the match, so the whole text is drawn.
+            let place = (x * zoom, (baseline - scroll) * zoom);
+            let columns = area.x..area.x + area.width;
+            canvas.part_of_text(fonts, place, text, font.scaled(zoom), Color::BLACK, columns);
         }
     }
 }
@@ -278,6 +290,22 @@ mod tests {
         let Item::Text { x, font, .. } = item else {
             panic!("not text");
         };
-        assert_eq!(area.x, x + fonts.width(*font, "aaa "));
+        assert!((area.x - x - fonts.width(*font, "aaa ")).abs() < 0.01);
+    }
+
+    #[test]
+    fn finds_text_from_right_to_left() {
+        let html = "<p dir=rtl>אחת <a href=x>שתיים</a>שלוש abc <b>ארבע";
+        assert_eq!(find(html, "שתייםשלוש", true), ["שתיים|שלוש"]);
+        assert_eq!(find(html, "שלוש abc ארבע", true).len(), 1);
+        let fonts = Fonts::new();
+        let page = page("<p dir=rtl>אחת שתיים", &fonts);
+        let place = |wanted| {
+            let found = search(&page, &fonts, wanted, true);
+            pieces(&page, &fonts, found[0]).next().unwrap().0
+        };
+        let (first, second) = (place("אחת"), place("שתיים"));
+        assert!(second.x + second.width < first.x);
+        assert!(first.x + first.width <= 300.0);
     }
 }
