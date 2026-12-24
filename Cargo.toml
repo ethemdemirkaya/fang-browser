@@ -10,6 +10,7 @@ repository = "https://github.com/ethemdemirkaya/fang-browser"
 
 [workspace.dependencies]
 fang-dom = { path = "crates/fang-dom" }
+fang-html = { path = "crates/fang-html" }
 
 [profile.release]
 lto = true
