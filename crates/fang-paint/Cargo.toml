@@ -8,5 +8,7 @@ repository.workspace = true
 
 [dependencies]
 fang-css.workspace = true
+fang-dom.workspace = true
+fang-image.workspace = true
 fang-layout.workspace = true
 fang-text.workspace = true

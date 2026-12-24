@@ -8,10 +8,12 @@ repository.workspace = true
 
 [dependencies]
 arboard = { version = "3", default-features = false }
+data-url = "0.3"
 encoding_rs = "0.8"
 fang-css.workspace = true
 fang-dom.workspace = true
 fang-html.workspace = true
+fang-image = { workspace = true, features = ["svg"] }
 fang-layout.workspace = true
 fang-net.workspace = true
 fang-paint.workspace = true

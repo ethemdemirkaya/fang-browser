@@ -1,5 +1,6 @@
 use crate::loader::Loader;
 use crate::page::{Loaded, load};
+use crate::pictures::{Files, download};
 use crate::strings::strings;
 use crate::tabs::{Tabs, shown_address, typed_address};
 use fang_css::{Color, Viewport};
@@ -30,8 +31,11 @@ const EDGE: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 const EMPTY_PAGE: u32 = 0x0012_1212;
 
-/// A finished download and the number of its request.
-struct Finished(u64, Box<Loaded>);
+/// A finished download and the number of the request for its page.
+enum Finished {
+    Page(u64, Box<Loaded>),
+    Pictures(u64, Files),
+}
 
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
@@ -211,7 +215,7 @@ impl App {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             // Sending only fails when the window is already closed.
-            let _ = proxy.send_event(Finished(request, Box::new(load(&url, from.as_ref()))));
+            let _ = proxy.send_event(Finished::Page(request, Box::new(load(&url, from.as_ref()))));
         });
         self.sync();
     }
@@ -240,7 +244,7 @@ impl App {
         let viewport = self.viewport();
         let tab = self.tabs.current_mut();
         if tab.page.is_none()
-            && let Some(loaded) = &tab.loaded
+            && let Some(loaded) = &mut tab.loaded
         {
             tab.page = Some(loaded.layout(&self.fonts, viewport));
         }
@@ -253,6 +257,27 @@ impl App {
             window.set_title(&format!("{title} - Fang"));
         }
         self.scroll_to(self.tabs.current().scroll);
+    }
+
+    /// Downloads the pictures near the visible part of the page.
+    fn load_pictures(&mut self) {
+        let view = self.viewport().height;
+        let tab = self.tabs.current_mut();
+        let id = tab.shown();
+        let (Some(id), Some(loaded), Some(page)) = (id, &mut tab.loaded, &tab.page) else {
+            return;
+        };
+        let urls = loaded.pictures.wanted(page, tab.scroll, view);
+        if urls.is_empty() {
+            return;
+        }
+        let (top, cancel) = (loaded.url.clone(), loaded.cancel().clone());
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            download(Loader::shared(), urls, &top, &cancel, |files| {
+                let _ = proxy.send_event(Finished::Pictures(id, files));
+            });
+        });
     }
 
     fn relayout(&mut self) {
@@ -331,6 +356,7 @@ impl App {
     fn scroll_to(&mut self, y: f32) {
         let end = self.page_height() - self.viewport().height;
         self.tabs.current_mut().scroll = y.min(end).max(0.0);
+        self.load_pictures();
         self.redraw();
     }
 
@@ -715,7 +741,23 @@ impl App {
             height: height - top,
         };
         match &tab.page {
-            Some(page) => paint(page, &self.fonts, tab.scroll, scale * tab.zoom, &mut below),
+            Some(page) => {
+                let pictures: &dyn fang_paint::Pictures = match &tab.loaded {
+                    Some(loaded) => &loaded.pictures,
+                    None => &fang_paint::NoPictures,
+                };
+                paint(
+                    page,
+                    &self.fonts,
+                    pictures,
+                    tab.scroll,
+                    scale * tab.zoom,
+                    &mut below,
+                );
+                if let Some(loaded) = &tab.loaded {
+                    loaded.pictures.release_hidden();
+                }
+            }
             None => below.pixels.fill(EMPTY_PAGE),
         }
         let view = self.viewport();
@@ -786,11 +828,25 @@ impl ApplicationHandler<Finished> for App {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, Finished(request, loaded): Finished) {
-        // The tab may be closed, or already loading something else.
-        if let Some(tab) = self.tabs.by_request(request) {
-            tab.finish(loaded);
-            self.sync();
+    fn user_event(&mut self, _: &ActiveEventLoop, finished: Finished) {
+        // The tab may be closed, or already show something else.
+        match finished {
+            Finished::Page(request, loaded) => {
+                if let Some(tab) = self.tabs.by_request(request) {
+                    tab.finish(loaded);
+                    self.sync();
+                }
+            }
+            Finished::Pictures(request, files) => {
+                if let Some(tab) = self.tabs.by_page(request) {
+                    if let Some(loaded) = &mut tab.loaded {
+                        loaded.pictures.add(files);
+                    }
+                    // The new pictures can move everything.
+                    tab.page = None;
+                    self.sync();
+                }
+            }
         }
     }
 

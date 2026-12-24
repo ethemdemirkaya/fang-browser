@@ -4,7 +4,7 @@
 
 A web browser for Windows with its own engine, written from scratch in Rust. The goal is to use as little RAM as possible.
 
-> **Early experiment.** Fang can only show simple pages: no images or tables yet. It has no JavaScript and no sandbox yet, so do not use it for accounts, banking or sites you do not trust.
+> **Early experiment.** Fang shows many pages without forms and scripts. It has no JavaScript and no sandbox yet, so do not use it for accounts, banking or sites you do not trust.
 
 ## Goals
 - Our own HTML, CSS, layout and painting code: no Chromium, no WebView

@@ -1,6 +1,6 @@
 //! Connects the network client with the shields.
 
-use fang_net::{Client, Config, Error, Guard, Kind, Request, Response, Url, Verdict};
+use fang_net::{Cancel, Client, Config, Error, Guard, Kind, Request, Response, Url, Verdict};
 use fang_shields::{Decision, LISTS, Shields};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -94,8 +94,17 @@ impl Loader {
     }
 
     /// Loads something that the page `top` needs.
-    pub fn resource(&self, kind: Kind, url: Url, top: &Url) -> Result<Response, Error> {
-        self.client.send(&Request::resource(kind, url, top))
+    pub fn resource(
+        &self,
+        kind: Kind,
+        url: Url,
+        top: &Url,
+        cancel: &Cancel,
+    ) -> Result<Response, Error> {
+        self.client.send(&Request {
+            cancel: cancel.clone(),
+            ..Request::resource(kind, url, top)
+        })
     }
 
     /// A style sheet that hides the empty places of blocked ads.

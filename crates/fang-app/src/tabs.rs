@@ -20,6 +20,8 @@ pub struct Tab {
     /// The running download, if any. Answers with another number are too late.
     pub request: Option<u64>,
     pub loaded: Option<Box<Loaded>>,
+    /// The request that `loaded` came from.
+    shown: Option<u64>,
     /// The layout. Only the visible tab has one, to save memory.
     pub page: Option<Page>,
     pub scroll: f32,
@@ -34,6 +36,7 @@ impl Tab {
             from: None,
             request: None,
             loaded: None,
+            shown: None,
             page: None,
             scroll: 0.0,
             zoom: 1.0,
@@ -72,7 +75,7 @@ impl Tab {
     }
 
     pub fn finish(&mut self, loaded: Box<Loaded>) {
-        self.request = None;
+        self.shown = self.request.take();
         // Going back must not land on an address that only redirects.
         if let Some(url) = self.history.get_mut(self.at) {
             *url = loaded.url.clone();
@@ -80,6 +83,10 @@ impl Tab {
         self.loaded = Some(loaded);
         self.page = None;
         self.scroll = 0.0;
+    }
+
+    pub fn shown(&self) -> Option<u64> {
+        self.shown
     }
 
     /// The title, or else the address. `None` for a new tab.
@@ -142,6 +149,11 @@ impl Tabs {
             .find(|tab| tab.request == Some(request))
     }
 
+    /// The tab that shows the answer to this request.
+    pub fn by_page(&mut self, request: u64) -> Option<&mut Tab> {
+        self.list.iter_mut().find(|tab| tab.shown == Some(request))
+    }
+
     /// Opens a tab and returns its position. Links open next to the current tab.
     pub fn open(&mut self, url: Option<Url>, background: bool) -> usize {
         let at = if background {
@@ -165,6 +177,9 @@ impl Tabs {
             // The layout can be made again quickly, so hidden tabs do not keep it.
             if let Some(old) = self.list.get_mut(self.active) {
                 old.page = None;
+                if let Some(loaded) = &mut old.loaded {
+                    loaded.rest();
+                }
             }
             self.active = index;
         }

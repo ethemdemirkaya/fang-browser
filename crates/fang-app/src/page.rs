@@ -1,12 +1,13 @@
 //! From an address to a page that is ready for painting.
 
 use crate::loader::Loader;
+use crate::pictures::Pictures;
 use crate::strings::strings;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
-use fang_css::{Stylesheet, Viewport};
+use fang_css::{Styles, Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_layout::Page;
-use fang_net::{Kind, Response, Url};
+use fang_net::{Cancel, Kind, Response, Url};
 use fang_text::Fonts;
 use std::collections::HashSet;
 
@@ -21,6 +22,20 @@ pub struct Loaded {
     base: Url,
     doc: Document,
     css: Vec<String>,
+    pub pictures: Pictures,
+    /// Kept while pictures arrive, because finding the styles is the slowest part.
+    styles: Option<(Viewport, Styles)>,
+    downloads: Downloads,
+}
+
+/// Stops the downloads of a page when it is closed.
+#[derive(Default)]
+struct Downloads(Cancel);
+
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// Loads a page. Failures become a page that explains the problem.
@@ -61,7 +76,10 @@ fn build(loader: &Loader, url: Url, html: &str) -> Loaded {
     let base = base(&doc, &url);
     let mut css = stylesheets(loader, &doc, &url, &base);
     css.push(hiding_css(loader, &doc, &url));
-    with_css(url, base, doc, css)
+    Loaded {
+        pictures: Pictures::find(&doc, &base),
+        ..with_css(url, base, doc, css)
+    }
 }
 
 fn base(doc: &Document, url: &Url) -> Url {
@@ -80,6 +98,9 @@ fn with_css(url: Url, base: Url, doc: Document, css: Vec<String>) -> Loaded {
         base,
         doc,
         css,
+        pictures: Pictures::none(),
+        styles: None,
+        downloads: Downloads::default(),
     }
 }
 
@@ -103,7 +124,13 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-enum Sheet {
+/// A style sheet and the media it is for.
+struct Sheet {
+    source: Source,
+    media: String,
+}
+
+enum Source {
     Text(String),
     Link(Url),
 }
@@ -118,26 +145,39 @@ fn stylesheets(loader: &Loader, doc: &Document, page: &Url, base: &Url) -> Vec<S
     std::thread::scope(|scope| {
         let running: Vec<_> = sheets
             .into_iter()
-            .map(|sheet| match sheet {
-                Sheet::Text(text) => Err(text),
-                Sheet::Link(url) => Ok(scope.spawn(|| load_css(loader, url, page))),
+            .map(|Sheet { source, media }| {
+                let running = match source {
+                    Source::Text(text) => Err(text),
+                    Source::Link(url) => Ok(scope.spawn(|| load_css(loader, url, page))),
+                };
+                (running, media)
             })
             .collect();
         running
             .into_iter()
-            .filter_map(|sheet| sheet.map_or_else(Some, |thread| thread.join().ok()?))
+            .filter_map(|(sheet, media)| {
+                let css = sheet.map_or_else(Some, |thread| thread.join().ok()?)?;
+                Some(if media.is_empty() {
+                    css
+                } else {
+                    format!("@media {media} {{\n{css}\n}}")
+                })
+            })
             .collect()
     })
 }
 
 fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
     let element = doc.element(id)?;
-    let media = element.attr("media").unwrap_or("").to_ascii_lowercase();
-    if media.contains("print") {
+    let media = element.attr("media").unwrap_or("").trim().to_owned();
+    if media.contains(['{', '}', ';']) {
         return None;
     }
     if &*element.name == "style" {
-        return Some(Sheet::Text(doc.text(id)));
+        return Some(Sheet {
+            source: Source::Text(doc.text(id)),
+            media,
+        });
     }
     let rel = element.attr("rel")?.to_ascii_lowercase();
     let mut rel = rel.split_ascii_whitespace();
@@ -147,11 +187,17 @@ fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
     if rel.any(|word| word == "alternate") {
         return None;
     }
-    base.join(element.attr("href")?).ok().map(Sheet::Link)
+    let url = base.join(element.attr("href")?).ok()?;
+    Some(Sheet {
+        source: Source::Link(url),
+        media,
+    })
 }
 
 fn load_css(loader: &Loader, url: Url, page: &Url) -> Option<String> {
-    let response = loader.resource(Kind::Style, url, page).ok()?;
+    let response = loader
+        .resource(Kind::Style, url, page, &Cancel::default())
+        .ok()?;
     let kind = response.header("content-type").unwrap_or("text/css");
     (response.status == 200 && kind.to_ascii_lowercase().starts_with("text/css"))
         .then(|| decode(&response.body, kind))
@@ -192,14 +238,29 @@ fn charset(text: &str) -> Option<&'static Encoding> {
 }
 
 impl Loaded {
-    pub fn layout(&self, fonts: &Fonts, viewport: Viewport) -> Page {
-        let sheets: Vec<_> = self
-            .css
-            .iter()
-            .map(|css| Stylesheet::parse(css, viewport))
-            .collect();
-        let styles = fang_css::compute(&self.doc, &sheets, viewport);
-        fang_layout::layout(&self.doc, &styles, fonts, viewport)
+    pub fn layout(&mut self, fonts: &Fonts, viewport: Viewport) -> Page {
+        let known = self.styles.take().filter(|(size, _)| *size == viewport);
+        let (_, styles) = self.styles.insert(known.unwrap_or_else(|| {
+            let sheets: Vec<_> = self
+                .css
+                .iter()
+                .map(|css| Stylesheet::parse(css, viewport))
+                .collect();
+            let styles = fang_css::compute(&self.doc, &sheets, viewport);
+            (viewport, styles)
+        }));
+        fang_layout::layout_with_images(&self.doc, styles, fonts, viewport, &self.pictures)
+    }
+
+    /// Frees what a page in the background does not need.
+    pub fn rest(&mut self) {
+        self.styles = None;
+        self.pictures.release_hidden();
+        self.pictures.release_hidden();
+    }
+
+    pub fn cancel(&self) -> &Cancel {
+        &self.downloads.0
     }
 
     /// Where a link on this page leads. Only web addresses can be opened.
@@ -247,7 +308,7 @@ mod tests {
         let page = "<p>text<p class='ad-box x'>ad<p id=banner>ad<p class=other>more";
         let shown = |rules| {
             let loader = Loader::with_rules(rules);
-            let loaded = super::from_response(&loader, response("text/html", page.as_bytes()));
+            let mut loaded = super::from_response(&loader, response("text/html", page.as_bytes()));
             let view = Viewport {
                 width: 500.0,
                 height: 500.0,
@@ -261,6 +322,23 @@ mod tests {
         assert_eq!(shown("||x.test^"), 4);
         assert_eq!(shown("##.ad-box\na.test###banner"), 2);
         assert_eq!(shown("##.ad-box\na.test#@#.ad-box"), 4);
+    }
+
+    #[test]
+    fn respects_the_media_of_style_sheets() {
+        let html = "<style media=print>p{display:none}</style>\
+                    <style media='(prefers-color-scheme: dark)'>p{display:none}</style>\
+                    <style media='screen and (max-width: 600px)'>i{display:none}</style>\
+                    <p>text<i>small</i>";
+        let mut loaded = from_response(response("text/html", html.as_bytes()));
+        let mut count = |width| {
+            let view = Viewport {
+                width,
+                height: 500.0,
+            };
+            loaded.layout(&Fonts::new(), view).items.len()
+        };
+        assert_eq!((count(500.0), count(700.0)), (1, 2));
     }
 
     #[test]

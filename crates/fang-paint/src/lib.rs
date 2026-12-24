@@ -1,8 +1,11 @@
 //! Draws a laid out page into a buffer of `0x00RRGGBB` pixels.
 
 use fang_css::Color;
+use fang_dom::NodeId;
+use fang_image::Image;
 use fang_layout::{Item, Page, Rect};
 use fang_text::{Font, Fonts};
+use std::sync::Arc;
 
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
@@ -10,8 +13,29 @@ pub struct Canvas<'a> {
     pub height: usize,
 }
 
+/// Gives out the pictures of a page.
+pub trait Pictures {
+    /// The pixels for drawing at about this size in device pixels, if they are available.
+    fn get(&self, node: NodeId, size: (u32, u32)) -> Option<Arc<Image>>;
+}
+
+pub struct NoPictures;
+
+impl Pictures for NoPictures {
+    fn get(&self, _: NodeId, _: (u32, u32)) -> Option<Arc<Image>> {
+        None
+    }
+}
+
 /// Paints the part of `page` that starts at `scroll`. `scale` is pixels per CSS pixel.
-pub fn paint(page: &Page, fonts: &Fonts, scroll: f32, scale: f32, canvas: &mut Canvas) {
+pub fn paint(
+    page: &Page,
+    fonts: &Fonts,
+    pictures: &dyn Pictures,
+    scroll: f32,
+    scale: f32,
+    canvas: &mut Canvas,
+) {
     canvas.pixels.fill(0x00ff_ffff);
     canvas.fill(
         Rect {
@@ -36,8 +60,24 @@ pub fn paint(page: &Page, fonts: &Fonts, scroll: f32, scale: f32, canvas: &mut C
                     canvas.fill(rect, *color);
                 }
             }
-            // Pictures are not decoded yet.
-            Item::Image { .. } => {}
+            Item::Image { rect, clip, node } => {
+                if clip.y < scroll + view && clip.y + clip.height > scroll {
+                    let scaled = |rect: &Rect| Rect {
+                        x: rect.x * scale,
+                        y: (rect.y - scroll) * scale,
+                        width: rect.width * scale,
+                        height: rect.height * scale,
+                    };
+                    let (rect, clip) = (scaled(rect), scaled(clip));
+                    let size = (rect.width.ceil() as u32, rect.height.ceil() as u32);
+                    if size.0 > 0
+                        && size.1 > 0
+                        && let Some(image) = pictures.get(*node, size)
+                    {
+                        canvas.picture(rect, clip, &image);
+                    }
+                }
+            }
             Item::Text {
                 x,
                 baseline,
@@ -189,6 +229,60 @@ impl Canvas<'_> {
         }
     }
 
+    /// Stretches a picture to `rect` and draws the part inside `clip`.
+    pub fn picture(&mut self, rect: Rect, clip: Rect, image: &Image) {
+        // Pages can ask for any size, so keep the numbers small enough to calculate with.
+        let edges = |start: f32, size: f32| {
+            let start = start.round().clamp(-1e9, 1e9) as i64;
+            (start, start + size.round().clamp(1.0, 1e9) as i64)
+        };
+        let (left, right) = edges(rect.x, rect.width);
+        let (top, bottom) = edges(rect.y, rect.height);
+        let (clip_left, clip_right) = edges(clip.x, clip.width);
+        let (clip_top, clip_bottom) = edges(clip.y, clip.height);
+        let visible = |from: i64, to: i64, size: usize| {
+            let from = from.clamp(0, size as i64);
+            from..to.clamp(from, size as i64)
+        };
+        let columns = visible(left.max(clip_left), right.min(clip_right), self.width);
+        let rows = visible(top.max(clip_top), bottom.min(clip_bottom), self.height);
+        let (width, height) = (i64::from(image.width), i64::from(image.height));
+        // Place in the picture in 1/256 pixels, from the middle of a screen pixel.
+        let place = |at: i64, start: i64, end: i64, size: i64| {
+            let place = ((at - start) * 2 + 1) * size * 128 / (end - start) - 128;
+            let place = place.clamp(0, (size - 1) * 256);
+            let first = place / 256;
+            (first, (first + 1).min(size - 1), (place % 256) as u32)
+        };
+        for y in rows {
+            let (y0, y1, down) = place(y, top, bottom, height);
+            for x in columns.clone() {
+                let (x0, x1, across) = place(x, left, right, width);
+                let corner = |x: i64, y: i64| &image.pixels[((y * width + x) * 4) as usize..][..4];
+                let corners = [
+                    corner(x0, y0),
+                    corner(x1, y0),
+                    corner(x0, y1),
+                    corner(x1, y1),
+                ];
+                let mixed: [u32; 4] = std::array::from_fn(|channel| {
+                    let row = |a: &[u8], b: &[u8]| {
+                        u32::from(a[channel]) * (256 - across) + u32::from(b[channel]) * across
+                    };
+                    let (upper, lower) = (row(corners[0], corners[1]), row(corners[2], corners[3]));
+                    (upper * (256 - down) + lower * down + (1 << 15)) >> 16
+                });
+                let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+                let over = |channel: usize, shift: u32| {
+                    let old = (*pixel >> shift) & 0xff;
+                    let new = mixed[channel] + (old * (255 - mixed[3]) + 127) / 255;
+                    new.min(255) << shift
+                };
+                *pixel = over(0, 16) | over(1, 8) | over(2, 0);
+            }
+        }
+    }
+
     pub fn fill(&mut self, rect: Rect, color: Color) {
         if color.a == 0 {
             return;
@@ -260,7 +354,7 @@ mod tests {
             width: 40,
             height: 20,
         };
-        paint(page, &Fonts::new(), scroll, 1.0, &mut canvas);
+        paint(page, &Fonts::new(), &NoPictures, scroll, 1.0, &mut canvas);
         pixels
     }
 
@@ -311,6 +405,51 @@ mod tests {
         canvas.ring((10.0, 10.0), 50.0, 1.0, true, Color::WHITE);
         assert_eq!((pixels[2 * 20 + 2], pixels[7 * 20 + 7]), (0, 0xffffff));
         assert_eq!((pixels[7 * 20 + 2], pixels[7 * 20 + 1]), (0xffffff, 0));
+    }
+
+    #[test]
+    fn draws_pictures() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let draw = |place: Rect, clip: Rect, pixels: &[u8]| {
+            let mut out = vec![0xffffff; 16];
+            let image = Image {
+                width: 2,
+                height: 1,
+                pixels: pixels.into(),
+                complete: true,
+            };
+            let mut canvas = Canvas {
+                pixels: &mut out,
+                width: 8,
+                height: 2,
+            };
+            canvas.picture(place, clip, &image);
+            out
+        };
+        // Red, and half transparent black.
+        let pixels = [255, 0, 0, 255, 0, 0, 0, 128];
+        let place = rect(1.0, 0.0, 2.0, 1.0);
+        assert_eq!(
+            draw(place, place, &pixels)[..4],
+            [0xffffff, 0xff0000, 0x7f7f7f, 0xffffff]
+        );
+        // Stretched pictures get smooth, and the clip cuts them.
+        let place = rect(-2.0, 0.0, 8.0, 5.0);
+        let found = draw(
+            place,
+            rect(0.0, 1.0, 4.0, 1.0),
+            &[0, 0, 0, 255, 255, 255, 255, 255],
+        );
+        assert_eq!(found[..8], [0xffffff; 8]);
+        assert!(found[8] < found[9] && found[9] < found[10] && found[10] < found[11]);
+        assert_eq!(found[12], 0xffffff);
+        let huge = rect(-1e30, -1e30, 3e30, 3e30);
+        draw(huge, huge, &pixels);
     }
 
     #[test]

@@ -490,10 +490,12 @@ name = "fang-app"
 version = "0.0.1"
 dependencies = [
  "arboard",
+ "data-url",
  "encoding_rs",
  "fang-css",
  "fang-dom",
  "fang-html",
+ "fang-image",
  "fang-layout",
  "fang-net",
  "fang-paint",
@@ -568,6 +570,8 @@ name = "fang-paint"
 version = "0.0.1"
 dependencies = [
  "fang-css",
+ "fang-dom",
+ "fang-image",
  "fang-layout",
  "fang-text",
 ]

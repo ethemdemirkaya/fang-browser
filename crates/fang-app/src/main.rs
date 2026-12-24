@@ -5,6 +5,7 @@
 
 mod loader;
 mod page;
+mod pictures;
 mod strings;
 mod tabs;
 mod window;
@@ -50,14 +51,26 @@ fn screenshot(url: &Url, file: &str) -> Result<(), Box<dyn Error>> {
         width: width as f32,
         height: height as f32,
     };
-    let page = page::load(url, None).layout(&fonts, viewport);
+    let mut loaded = page::load(url, None);
+    let mut page = loaded.layout(&fonts, viewport);
+    // New pictures can move others into view, so look twice.
+    for _ in 0..2 {
+        let wanted = loaded.pictures.wanted(&page, 0.0, viewport.height);
+        let mut files = Vec::new();
+        let (loader, cancel) = (loader::Loader::shared(), loaded.cancel());
+        pictures::download(loader, wanted, &loaded.url, cancel, |group| {
+            files.extend(group);
+        });
+        loaded.pictures.add(files);
+        page = loaded.layout(&fonts, viewport);
+    }
     let mut pixels = vec![0; width * height];
     let mut canvas = Canvas {
         pixels: &mut pixels,
         width,
         height,
     };
-    paint(&page, &fonts, 0.0, 1.0, &mut canvas);
+    paint(&page, &fonts, &loaded.pictures, 0.0, 1.0, &mut canvas);
     let bytes: Vec<u8> = pixels
         .iter()
         .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
