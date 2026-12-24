@@ -109,7 +109,10 @@ pub fn is_local(url: &Url) -> bool {
 }
 
 fn is_local_v4(ip: std::net::Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+    // Networks of providers and virtual ones, which `std` does not tell yet.
+    let [first, second, ..] = ip.octets();
+    let shared = first == 100 && second & 0xc0 == 64;
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || shared
 }
 
 /// The same address over https. Gives nothing for local addresses and numbers, where nobody

@@ -707,7 +707,7 @@ impl App {
     fn overlay_key(&mut self, key: &Key, control: bool) -> bool {
         let dialog = match self.overlay {
             Overlay::None => return false,
-            Overlay::Popup(_) => false,
+            Overlay::Popup(_) | Overlay::Shields(_) => false,
             _ => true,
         };
         let back = self.modifiers.shift_key();

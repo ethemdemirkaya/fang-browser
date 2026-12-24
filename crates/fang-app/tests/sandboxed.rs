@@ -89,3 +89,25 @@ fn does_not_run_as_a_page_process_with_rights() {
         .output();
     assert!(!output.unwrap().status.success());
 }
+
+#[test]
+fn filter_lists_are_read_without_rights() {
+    let filter = |list: &[u8]| {
+        let mut filter = start(Path::new(FANG), "--filter-process", Mode::Locked).unwrap();
+        let mut hello = [0; 8];
+        filter.from.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, b"filters1");
+        let length = u32::try_from(list.len()).unwrap().to_le_bytes();
+        let message = [&length, list, &u32::MAX.to_le_bytes()].concat();
+        filter.to.write_all(&message).unwrap();
+        let mut answer = Vec::new();
+        // It ends after its answer.
+        filter.from.read_to_end(&mut answer).unwrap();
+        answer
+    };
+    let rules = filter(b"[Adblock Plus 2.0]\n||ads.test^\na.test##.ad\n");
+    let (length, rules) = rules.split_at(4);
+    assert_eq!(length, u32::try_from(rules.len()).unwrap().to_le_bytes());
+    assert!(!rules.is_empty());
+    assert!(filter(b"\xff\xfe").is_empty(), "not a text");
+}

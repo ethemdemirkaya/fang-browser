@@ -302,6 +302,7 @@ fn strict_pages_need_the_person_for_http() {
     for page in [
         "http://localhost:3000/",
         "http://192.168.1.1/",
+        "http://100.64.0.9/",
         "http://router/",
     ] {
         assert_eq!(open(&shields, page), Decision::Allow);

@@ -510,6 +510,13 @@ impl Loader {
         loader
     }
 
+    pub fn in_folder(folder: &Path) -> Self {
+        Self {
+            folder: Some(folder.to_owned()),
+            ..Self::new()
+        }
+    }
+
     pub fn add_cookie(&self, name: &str) {
         self.add_cookie_for("a.test", name);
     }
@@ -573,5 +580,64 @@ mod tests {
         loader.client.cookies().import(all);
         loader.forget(20_500);
         assert_eq!(loader.client.cookies().export(), [cookie("old", 10, None)]);
+    }
+
+    fn open(loader: &Loader, address: &str) -> Result<Response, Error> {
+        let (url, log) = (Url::parse(address).unwrap(), loader.shields.start_page());
+        let cancel = Cancel::default();
+        let visit = Visit {
+            url: &url,
+            from: None,
+            post: None,
+            cache: CacheMode::Off,
+            cancel: &cancel,
+            log: &log,
+        };
+        loader.page(visit, &mut |_| {})
+    }
+
+    /// Names that never exist, so nothing but this computer is asked.
+    #[test]
+    fn tells_why_a_page_does_not_come() {
+        let loader = Loader::new();
+        let result = open(&loader, "http://nobody.invalid/");
+        assert!(matches!(result, Err(Error::Dns(_))), "{result:?}");
+        let mut settings = loader.shields.settings();
+        settings.https = fang_shields::Https::Strict;
+        loader.shields.set_settings(settings);
+        let result = open(&loader, "http://240.0.0.1/");
+        assert!(matches!(result, Err(Error::Insecure)), "{result:?}");
+    }
+
+    #[test]
+    fn counts_and_blocks_for_a_page() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let paths = seen.clone();
+        let site = crate::test::serve(move |path| {
+            paths.lock().unwrap().push(path.to_owned());
+            "text".into()
+        });
+        let loader = Loader::with_rules("/banner/*$image\n");
+        let top = Url::parse(&site).unwrap();
+        let (log, other) = (loader.shields.start_page(), loader.shields.start_page());
+        let load = |path: &str| {
+            let url = top.join(path).unwrap();
+            let cancel = Cancel::default();
+            loader.resource(Kind::Image, url, (&top, &log), &cancel, CacheMode::Off)
+        };
+        let mut settings = loader.shields.settings();
+        settings.blocking = fang_shields::Blocking::Aggressive;
+        loader.shields.set_settings(settings);
+        assert!(load("/banner/1").is_err());
+        assert!(load("/banner/1").is_err());
+        assert!(load("/picture").is_ok());
+        assert_eq!((log.count(), other.count()), (2, 0));
+        let off = SiteRules {
+            off: true,
+            ..SiteRules::default()
+        };
+        loader.shields.set_site_rules("127.0.0.1", off);
+        assert!(load("/banner/1").is_ok());
+        assert_eq!(*seen.lock().unwrap(), ["/picture", "/banner/1"]);
     }
 }
