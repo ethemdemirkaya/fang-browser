@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub const MAX_INSTALLED: usize = 500;
 /// Fonts that a page may download.
 pub const MAX_DOWNLOADS: usize = 100;
+/// Bytes of fonts that are copied for one page, see [`share_file`]. The others cost nothing,
+/// but a hijacked page could fill the memory by asking for the same copy again and again.
+pub const MAX_COPIED: u64 = 64 << 20;
 
 /// Finds installed fonts for a page process. Waits for each answer.
 pub fn finder(
@@ -43,18 +46,29 @@ pub fn finder(
 }
 
 /// The answer of the browser process. The name is not trusted, see [`find_font`].
+/// `copies` is what is left of [`MAX_COPIED`].
 pub fn open(
     name: String,
     style: Option<(u16, bool)>,
     page: Option<&Process>,
+    copies: &mut u64,
 ) -> Option<FontHandle> {
     let name = name.into();
     let font = find_font(&Query { name, style })?;
+    if font.private_path {
+        take(copies, font.file.metadata().ok()?.len())?;
+    }
     Some(FontHandle {
         file: share_file(&font.file, font.private_path, page).ok()?,
         index: font.index,
         number: font.number,
     })
+}
+
+/// Takes `length` bytes, or nothing if fewer are left.
+fn take(left: &mut u64, length: u64) -> Option<()> {
+    *left = left.checked_sub(length)?;
+    Some(())
 }
 
 /// The fonts in the rules of a style sheet, with complete addresses.
@@ -151,12 +165,24 @@ mod tests {
     }
 
     #[test]
+    fn copies_within_the_limit() {
+        let mut left = MAX_COPIED;
+        assert!(take(&mut left, MAX_COPIED - 10).is_some());
+        assert!(take(&mut left, 11).is_none());
+        // A smaller font still fits.
+        assert!(take(&mut left, 10).is_some());
+        assert!(take(&mut left, 1).is_none());
+    }
+
+    #[test]
     fn shares_only_installed_fonts() {
-        let font = open("arial".into(), Some((400, false)), None).unwrap();
+        // The fonts of Windows are not copied.
+        let left = &mut 0;
+        let font = open("arial".into(), Some((400, false)), None, left).unwrap();
         let file = SharedFile::open(font.file).unwrap();
         assert!(file.as_ref().starts_with(&[0, 1, 0, 0]));
         for name in ["arial.ttf", "../../win.ini", "c:\\windows\\win.ini", ""] {
-            assert_eq!(open(name.into(), None, None), None, "{name}");
+            assert_eq!(open(name.into(), None, None, left), None, "{name}");
         }
     }
 }

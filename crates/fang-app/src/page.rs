@@ -466,6 +466,7 @@ fn serve(
         names: 0,
         icons,
         fonts: 0,
+        copies: fonts::MAX_COPIED,
         queue: Arc::default(),
     };
     while let Ok(message) = FromPage::receive(&mut from)
@@ -507,6 +508,8 @@ struct Files {
     names: usize,
     icons: Icons,
     fonts: usize,
+    /// Bytes of fonts that may still be copied.
+    copies: u64,
     queue: Arc<Mutex<Queue>>,
 }
 
@@ -597,7 +600,7 @@ impl Files {
                 if self.fonts > MAX_INSTALLED {
                     return None;
                 }
-                let font = fonts::open(name, style, self.link.process.get());
+                let font = fonts::open(name, style, self.link.process.get(), &mut self.copies);
                 write(&self.to, &ToPage::Font(font)).ok()?;
             }
         }

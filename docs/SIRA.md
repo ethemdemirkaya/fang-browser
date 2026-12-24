@@ -22,7 +22,7 @@ JavaScript istemeyen sitelerde rahat gezinme.
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
 | 5 | Dalga 1'i birleştirme: sayfada resim, dış CSS dosyası, çerez, engelleme | RAM-09 | Şart | 1, 2, 3, 4 | Bitti |
-| 6 | Yazı: Arapça, emoji, web fontu, doğru satır kırma | ENG-05 | Şart | 5 | Sürüyor |
+| 6 | Yazı: Arapça, emoji, web fontu, doğru satır kırma | ENG-05 | Şart | - | Bitti (eksik: küçük büyük harf, iki yana yaslama, heceleme, noktalı ve dalgalı çizgi, bayrak emojileri, CORS) |
 | 7 | Formlar: giriş alanı, seçim, dosya, gönderme | ENG-08 | Şart | 5 | Bekliyor |
 | 8 | Yer imi, geçmiş, oturum, sayfada bul, veri silme, sekme işlemleri | COR-01…03, COR-05, COR-10, TAB-01, TAB-11, TAB-13, TAB-15 | Şart | 4 | Bitti (eksik: geçmişte konu kümeleri, sekmeyi sessize alma, çubuktaki yer imlerini sürükleme) |
 | 9 | Adres çubuğu önerileri, arama motorları, site bilgisi | OMN-01…03, OMN-07 | Şart | 8 | Bitti (eksik: Qwant ve elle eklenen motorlarda arama önerisi, listelerde sayfa başına ayrı simge, sayfa tümüyle diskten geldiyse sertifika bilgisi) |
