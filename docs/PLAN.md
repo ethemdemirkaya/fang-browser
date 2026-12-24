@@ -3,6 +3,7 @@
 Rust ile yazılmış, Brave'in özelliklerini hedefleyen, az RAM kullanan Windows tarayıcısı.
 
 - Özellikler, tek tek: [OZELLIKLER.md](OZELLIKLER.md)
+- Kalan işler, sırasıyla: [SIRA.md](SIRA.md)
 - Brave'deki her adın karşılığı: [KAPSAMA.md](KAPSAMA.md)
 
 ## 1. Kurallar
