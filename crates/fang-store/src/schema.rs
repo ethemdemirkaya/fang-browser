@@ -108,6 +108,13 @@ const MIGRATIONS: &[&str] = &["
         image BLOB NOT NULL,
         changed INTEGER NOT NULL
     ) STRICT;
+", "
+    CREATE TABLE secure_hosts (
+        host TEXT PRIMARY KEY,
+        subdomains INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        created INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
 "];
 
 /// The version of the file, or an error if it is newer than this program.

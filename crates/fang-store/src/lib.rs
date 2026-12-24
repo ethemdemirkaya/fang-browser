@@ -19,6 +19,7 @@ mod cookies;
 mod downloads;
 mod fold;
 mod history;
+mod hsts;
 mod icons;
 mod netscape;
 mod schema;
@@ -33,6 +34,7 @@ pub use cookies::{Cookie, SameSite};
 pub use downloads::{Download, DownloadState, NewDownload};
 pub use fold::{fold, fold_address, words};
 pub use history::Visit;
+pub use hsts::SecureHost;
 pub use icons::icon_site;
 pub use search::{BUILT_IN_ENGINES, Engines, SearchEngine};
 pub use session::{LastSession, Tab, Window};
@@ -162,7 +164,7 @@ pub struct Clear {
     pub history: bool,
     /// The list, not the files.
     pub downloads: bool,
-    /// Permissions, settings and zoom of sites.
+    /// Permissions, shields, settings and zoom of sites.
     pub sites: bool,
     pub cookies: bool,
 }
@@ -289,6 +291,9 @@ impl Store {
         }
         if what.cookies {
             cookies::delete_range(&change, &range)?;
+        }
+        if what.history || what.cookies {
+            hsts::delete_range(&change, &range)?;
         }
         change.commit()?;
         if let Some(dir) = &self.dir {

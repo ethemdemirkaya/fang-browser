@@ -41,6 +41,7 @@ pub enum Decision {
 }
 
 const ZOOM: &str = "zoom";
+const SHIELDS: &str = "shields";
 
 /// Permissions belong to scheme, host and port: `http://bank.example` must not get what was
 /// given to `https://bank.example`.
@@ -117,6 +118,11 @@ impl Store {
     pub fn set_zoom(&mut self, url: &str, percent: Option<u32>, now: Time) -> Result<()> {
         let value = percent.map(|percent| percent.clamp(25, 500).to_string());
         self.set_site_value(&host(url)?, ZOOM, value.as_deref(), now)
+    }
+
+    /// What the shields do differently on a registrable domain. `None` removes it.
+    pub fn set_shields(&mut self, site: &str, rules: Option<&str>, now: Time) -> Result<()> {
+        self.set_site_value(site, SHIELDS, rules, now)
     }
 
     /// Sites with their own settings, as `(site, name, value)`, for the settings page.

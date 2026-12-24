@@ -91,7 +91,25 @@ pub mod keys {
         BLOCKED: i64 = "shields.blocked", 0;
         /// `off`, `standard` or `aggressive`.
         BLOCKING: String = "shields.blocking", "standard".into();
+        /// The switch of older versions. It only counts while [`HTTPS`] is empty.
         UPGRADE_HTTPS: bool = "shields.upgrade_https", true;
+        /// `off`, `standard` or `strict`.
+        HTTPS: String = "shields.https", String::new();
+        /// `allow`, `third_party` or `all`.
+        COOKIES: String = "shields.cookies", "third_party".into();
+        NO_SCRIPTS: bool = "shields.no_scripts", false;
+        HIDE_FINGERPRINT: bool = "shields.hide_fingerprint", true;
+        /// Delete cookies and files of a site when its last tab is closed.
+        FORGET: bool = "shields.forget", false;
+        /// Only block ads and trackers, and change nothing else about pages.
+        ONLY_ADS: bool = "shields.only_ads", false;
+        /// Names of filter lists with `+` or `-` in front, one per line. Others keep their
+        /// default.
+        LISTS: String = "shields.lists", String::new();
+        /// Addresses of other filter lists, one per line.
+        OWN_LISTS: String = "shields.own_lists", String::new();
+        /// Own filter rules, one per line.
+        OWN_RULES: String = "shields.own_rules", String::new();
         STRIP_TRACKING: bool = "shields.strip_tracking", true;
         DEBOUNCE: bool = "shields.debounce", true;
         /// RAM limit for all tabs in MB; 0 is no limit (RAM-04).
