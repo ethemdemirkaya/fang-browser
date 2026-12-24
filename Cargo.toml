@@ -13,7 +13,6 @@ fang-css = { path = "crates/fang-css" }
 fang-dom = { path = "crates/fang-dom" }
 fang-html = { path = "crates/fang-html" }
 fang-image = { path = "crates/fang-image" }
-fang-js = { path = "crates/fang-js" }
 fang-layout = { path = "crates/fang-layout" }
 fang-net = { path = "crates/fang-net" }
 fang-paint = { path = "crates/fang-paint" }

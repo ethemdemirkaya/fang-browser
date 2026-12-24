@@ -77,6 +77,11 @@ impl Vm {
         }
     }
 
+    /// Runs a script from native code, with its own top level.
+    pub fn eval_script(&mut self, name: &str, source: &str) -> Res<Value> {
+        self.run_script(name, source.as_bytes())
+    }
+
     /// Runs a script in the global scope.
     pub(crate) fn run_script(&mut self, name: &str, source: &[u8]) -> Res<Value> {
         let script = self.new_script(name, source, false);

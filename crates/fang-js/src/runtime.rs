@@ -377,6 +377,29 @@ impl Vm {
         }
     }
 
+    /// What a promise ended with. `None` if it still waits or is no promise.
+    pub fn promise_result(&mut self, p: ObjId) -> Option<Result<Value, Value>> {
+        if !matches!(self.heap.obj(p).kind, Kind::Promise(_)) {
+            return None;
+        }
+        crate::builtins::promise::result(self, p)
+    }
+
+    /// Takes the bytes out of an `ArrayBuffer`, for example to give them to a worker. The
+    /// script keeps an empty one. `None` if it is something else.
+    pub fn detach_buffer(&mut self, o: ObjId) -> Option<Vec<u8>> {
+        if !matches!(self.heap.obj(o).kind, Kind::Buffer(_)) {
+            return None;
+        }
+        Some(crate::builtins::typed::detach(self, o))
+    }
+
+    /// Makes an object look like `undefined` to `typeof`, `==` and conditions. The web needs
+    /// this for `document.all`.
+    pub fn look_undefined(&mut self, o: ObjId) {
+        self.heap.obj_mut(o).flags |= flag::HTMLDDA;
+    }
+
     pub(crate) fn describe_error(&mut self, v: Value) -> ScriptError {
         let mut trace = Vec::new();
         let (mut name, mut message) = (String::new(), String::new());

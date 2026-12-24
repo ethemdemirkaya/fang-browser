@@ -158,6 +158,15 @@ pub(crate) fn value(vm: &mut Vm, p: ObjId) -> Value {
     data(vm, p).value
 }
 
+pub(crate) fn result(vm: &mut Vm, p: ObjId) -> Option<Result<Value, Value>> {
+    let d = data(vm, p);
+    match d.state {
+        State::Pending => None,
+        State::Fulfilled => Some(Ok(d.value)),
+        State::Rejected => Some(Err(d.value)),
+    }
+}
+
 pub(crate) fn mark_handled(vm: &mut Vm, p: ObjId) {
     let d = data(vm, p);
     let told = d.state == State::Rejected && !d.handled;
