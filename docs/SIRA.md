@@ -42,7 +42,7 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 | 17 | GPU ile çizim, animasyon, canvas | ENG-06, ENG-13…14 | Şart | 15 | Bekliyor |
 | 18 | Worker ve WebAssembly | ENG-15, ENG-19 | Önemli | 16 | Bekliyor |
 | 19 | Ses ve video, otomatik oynatma denetimi | ENG-16, SHD-36 | Şart | 16 | Bekliyor |
-| 20 | Sekme uyutma ve boşaltma, RAM tavanı ve göstergesi | RAM-01…05 | Şart | 8, 12 | Bekliyor |
+| 20 | Sekme uyutma ve boşaltma, RAM tavanı ve göstergesi | RAM-01…05 | Şart | 8, 12 | Bitti. Eksik: yazılan form, ses, indirme ve görüşme istisnası (o özelliklerle gelecek), sayfanın küçük resmi |
 | 21 | İndirme, sağ tık menüsü, yazdırma ve PDF | COR-04, CMD-04, OMN-04, COR-06 | Şart | 8 | Bekliyor |
 | 22 | Gizli pencere | PRV-01 | Şart | 8, 10 | Bekliyor |
 | 23 | Geliştirici araçları, basit sürüm | COR-23 | Önemli | 15 | Bekliyor |

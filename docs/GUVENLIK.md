@@ -80,7 +80,7 @@ Tek ölçüm, gerçek sürüm derlemesi, özel çalışma kümesi (pencere küç
 | example.com | 12,3 MB | 13,3 MB |
 | 5 sekme (biri uzun bir Wikipedia sayfası) | 30,7 MB | 38,0 MB |
 
-Pencere boyundaki paylaşılan piksel belleği (yaklaşık 3 MB) bu sayılara dahil değil. Arka plandaki sekmelerin sürecini kapatmak 5 sekmede yaklaşık 10 MB kazandırır; bu iş 20 numaralı pakettedir.
+Pencere boyundaki paylaşılan piksel belleği (yaklaşık 3 MB) bu sayılara dahil değil. Arka plandaki sekme uyuyunca süreci kapanır; ölçümü [PLAN.md](PLAN.md), bölüm 3'tedir.
 
 ## Neyi durdurmaz?
 - **Windows çekirdeğindeki açıklar.** win32k kapalı olduğu için yüzey küçük, ama sıfır değil.

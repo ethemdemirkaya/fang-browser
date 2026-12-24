@@ -13,9 +13,10 @@ Fang'da neyin, ne kadar sürede ve nasıl hareket ettiği. Değerler Brave'in de
 | Fareyle sekme kapatınca | Kalan sekmeler genişlemez, sıradaki çarpı farenin altına gelir. Fare sekmelerden ayrılınca genişlerler | 200 ms | hızlı başlar | `horizontal_tab_closing_helper.cc` |
 | Fare sekmeye gelince | Işık yavaşça gelir, ayrılınca yavaşça söner | 200 ms | gelirken hızlı, giderken yavaş başlar | `glow_hover_controller.cc` |
 | Başka açık sekmeye geçince | Hemen değişir, geçiş yok | - | - | - |
+| Sekme uyuyunca | Simgesi hemen küçülür ve solar, çevresine kesik bir halka gelir | - | - | Görünüş Brave'deki gibi, geçişsiz olması bizim tercihimiz |
 | Pencere boyu değişince | Sekmeler hemen yerine oturur | - | - | `tab_container.cc` |
 | Sayfa yüklenirken | Yay döner: 5 ile 270 derece arasında uzayıp kısalır, bir tur 1568 ms | 667 ms'de uzar, 667 ms'de kısalır | (0,4 0 0,2 1) | `paint_throbber.cc` |
-| Fare sekmenin üstünde bekleyince | Tam başlığı, siteyi ve sayfanın RAM'ini gösteren kart belirir. Dar sekmede 300 ms, geniş sekmede 800 ms bekler | 200 ms gelir, 150 ms gider | (0,4 0 0,2 1) | `tab_hover_card_controller.cc`, `widget_fade_animator.h` |
+| Fare sekmenin üstünde bekleyince | Tam başlığı, siteyi ve sayfanın RAM'ini (uyuyorsa boşalan RAM'i) gösteren kart belirir. Dar sekmede 300 ms, geniş sekmede 800 ms bekler | 200 ms gelir, 150 ms gider | (0,4 0 0,2 1) | `tab_hover_card_controller.cc`, `widget_fade_animator.h` |
 | Kart açıkken yandaki sekmeye geçince | Beklemeden o sekmenin altına kayar. Kapandıktan sonra 300 ms içinde dönülürse de beklemez | 200 ms | (0,4 0 0,2 1) | `bubble_slide_animator.cc` |
 
 ## Düğmeler
