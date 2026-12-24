@@ -1,4 +1,12 @@
-use fang_dom::{Document, Element, NodeId};
+use fang_dom::{Document, Element, NodeData, NodeId};
+use std::cell::{Cell, OnceCell};
+use std::collections::HashMap;
+
+/// `:not(:is(...))` nesting deeper than this is rejected.
+const MAX_NESTING: usize = 8;
+/// Elements visited while matching one selector. Without a limit, a selector such as
+/// `* ~ * ~ x` takes quadratic time on a long list.
+const MAX_STEPS: u32 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Combinator {
@@ -15,8 +23,31 @@ enum Part {
     Attr(Box<str>, AttrTest),
     Link,
     Root,
-    FirstChild,
-    LastChild,
+    Empty,
+    Checked,
+    /// `:disabled` when true, `:enabled` when false.
+    Disabled(bool),
+    Nth(Nth),
+    /// `:is()` and `:where()`.
+    Is(Box<[Selector]>, bool),
+    Not(Box<[Selector]>),
+    /// States that a static page never has, such as `:hover`.
+    Never,
+}
+
+/// `an + b`, counted from the start or the end, among all siblings or those of one type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Nth {
+    step: i32,
+    offset: i32,
+    from_end: bool,
+    of_type: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pseudo {
+    Before,
+    After,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,15 +73,63 @@ pub(crate) struct Selector {
     last: Compound,
     rest: Vec<(Combinator, Compound)>,
     pub specificity: u32,
+    pub pseudo: Option<Pseudo>,
 }
 
 /// The cheapest thing an element must have for a selector to match it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Key {
-    Id(Box<str>),
-    Class(Box<str>),
-    Tag(Box<str>),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Key<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
     Any,
+}
+
+/// Place of an element among its siblings, from the start and from the end, from 1.
+type Place = (u32, u32);
+
+/// The document plus facts that would be slow to look up for every selector.
+pub(crate) struct Matcher<'a> {
+    pub doc: &'a Document,
+    places: [OnceCell<Vec<Place>>; 2],
+    steps: Cell<u32>,
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            places: Default::default(),
+            steps: Cell::new(0),
+        }
+    }
+
+    /// Counts all siblings at once: doing it per element is quadratic for long lists.
+    fn place(&self, id: NodeId, of_type: bool) -> Place {
+        self.places[usize::from(of_type)].get_or_init(|| {
+            let mut places = vec![(0, 0); self.doc.len()];
+            let mut totals: HashMap<&str, u32> = HashMap::new();
+            for parent in self.doc.ids() {
+                totals.clear();
+                let elements = || {
+                    self.doc.children(parent).filter_map(|child| {
+                        let name = &*self.doc.element(child)?.name;
+                        Some((child, if of_type { name } else { "" }))
+                    })
+                };
+                for (child, name) in elements() {
+                    let total = totals.entry(name).or_default();
+                    *total += 1;
+                    places[child.index()].0 = *total;
+                }
+                for (child, name) in elements() {
+                    let place = &mut places[child.index()];
+                    place.1 = totals[name] + 1 - place.0;
+                }
+            }
+            places
+        })[id.index()]
+    }
 }
 
 fn is_name(c: char) -> bool {
@@ -64,8 +143,112 @@ fn name<'a>(text: &mut &'a str) -> Option<&'a str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Reads `(...)` at the start of `text` and returns the inside.
+fn brackets<'a>(text: &mut &'a str) -> Option<&'a str> {
+    let inner = text.strip_prefix('(')?;
+    let end = crate::parser::find(inner, b")");
+    *text = inner.get(end + 1..)?;
+    Some(&inner[..end])
+}
+
+impl Nth {
+    const FIRST: Self = Self {
+        step: 0,
+        offset: 1,
+        from_end: false,
+        of_type: false,
+    };
+
+    fn parse(text: &str) -> Option<Self> {
+        let text: String = text.to_ascii_lowercase().split_whitespace().collect();
+        let (step, offset) = match text.as_str() {
+            "odd" => (2, 1),
+            "even" => (2, 0),
+            _ => match text.split_once('n') {
+                Some((step, offset)) => (
+                    match step {
+                        "" | "+" => 1,
+                        "-" => -1,
+                        _ => step.parse().ok()?,
+                    },
+                    if offset.is_empty() {
+                        0
+                    } else {
+                        offset.parse().ok()?
+                    },
+                ),
+                None => (0, text.parse().ok()?),
+            },
+        };
+        Some(Self {
+            step,
+            offset,
+            ..Self::FIRST
+        })
+    }
+
+    fn matches(self, place: Place) -> bool {
+        let at = if self.from_end { place.1 } else { place.0 };
+        let away = i64::from(at) - i64::from(self.offset);
+        match i64::from(self.step) {
+            0 => away == 0,
+            step => away % step == 0 && away / step >= 0,
+        }
+    }
+}
+
+/// Parses the pseudo-class `name`. Its arguments are taken from `text`.
+fn pseudo_class(name: &str, text: &mut &str, nesting: usize) -> Option<Vec<Part>> {
+    let last = Nth {
+        from_end: true,
+        ..Nth::FIRST
+    };
+    let typed = |nth| Nth {
+        of_type: true,
+        ..nth
+    };
+    let one = |part| Some(vec![part]);
+    match name {
+        "link" | "any-link" => one(Part::Link),
+        "root" => one(Part::Root),
+        "empty" => one(Part::Empty),
+        "checked" => one(Part::Checked),
+        "disabled" => one(Part::Disabled(true)),
+        "enabled" => one(Part::Disabled(false)),
+        "first-child" => one(Part::Nth(Nth::FIRST)),
+        "last-child" => one(Part::Nth(last)),
+        "first-of-type" => one(Part::Nth(typed(Nth::FIRST))),
+        "last-of-type" => one(Part::Nth(typed(last))),
+        "only-child" => Some(vec![Part::Nth(Nth::FIRST), Part::Nth(last)]),
+        "only-of-type" => Some(vec![Part::Nth(typed(Nth::FIRST)), Part::Nth(typed(last))]),
+        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+            one(Part::Nth(Nth {
+                from_end: name.contains("last"),
+                of_type: name.ends_with("type"),
+                ..Nth::parse(brackets(text)?)?
+            }))
+        }
+        "is" | "where" | "matches" | "-webkit-any" | "not" => {
+            let list = crate::parser::split(brackets(text)?, b',');
+            let parsed = list
+                .iter()
+                .map(|text| Selector::parse_nested(text, nesting + 1));
+            if name == "not" {
+                // One unknown selector makes the whole rule invalid.
+                return one(Part::Not(parsed.collect::<Option<_>>()?));
+            }
+            one(Part::Is(parsed.flatten().collect(), name != "where"))
+        }
+        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target"
+        | "fullscreen" | "modal" | "popover-open" | "indeterminate" | "autofill" => {
+            one(Part::Never)
+        }
+        _ => None,
+    }
+}
+
 impl Compound {
-    fn parse(text: &mut &str) -> Option<Self> {
+    fn parse(text: &mut &str, nesting: usize) -> Option<Self> {
         let mut out = Self::default();
         let universal = text.starts_with('*');
         if universal {
@@ -75,20 +258,19 @@ impl Compound {
         }
         while let Some(kind) = text.chars().next() {
             match kind {
+                // Pseudo-elements were already removed from the end.
+                ':' if text.starts_with("::") => return None,
                 '#' | '.' | ':' => {
                     *text = &text[1..];
                     let word = name(text)?;
-                    out.parts.push(match kind {
-                        '#' => Part::Id(word.into()),
-                        '.' => Part::Class(word.into()),
-                        _ => match word.to_ascii_lowercase().as_str() {
-                            "link" | "any-link" => Part::Link,
-                            "root" => Part::Root,
-                            "first-child" => Part::FirstChild,
-                            "last-child" => Part::LastChild,
-                            _ => return None,
-                        },
-                    });
+                    match kind {
+                        '#' => out.parts.push(Part::Id(word.into())),
+                        '.' => out.parts.push(Part::Class(word.into())),
+                        _ => {
+                            let word = word.to_ascii_lowercase();
+                            out.parts.extend(pseudo_class(&word, text, nesting)?);
+                        }
+                    }
                 }
                 '[' => {
                     let end = text.find(']')?;
@@ -101,7 +283,9 @@ impl Compound {
         (universal || out.tag.is_some() || !out.parts.is_empty()).then_some(out)
     }
 
-    fn matches(&self, doc: &Document, id: NodeId, element: &Element) -> bool {
+    fn matches(&self, with: &Matcher, id: NodeId, element: &Element) -> bool {
+        let doc = with.doc;
+        let any = |list: &[Selector]| list.iter().any(|s| s.matches_nested(with, id));
         self.tag.as_ref().is_none_or(|tag| *tag == element.name)
             && self.parts.iter().all(|part| match part {
                 Part::Id(value) => element.attr("id") == Some(value),
@@ -109,21 +293,36 @@ impl Compound {
                 Part::Attr(key, test) => element.attr(key).is_some_and(|v| test.matches(v)),
                 Part::Link => &*element.name == "a" && element.attr("href").is_some(),
                 Part::Root => doc.parent(id) == Some(doc.root()),
-                Part::FirstChild => doc.prev_element(id).is_none(),
-                Part::LastChild => doc.next_element(id).is_none(),
+                Part::Empty => doc.children(id).all(|child| match doc.data(child) {
+                    NodeData::Text(text) => text.is_empty(),
+                    NodeData::Comment(_) => true,
+                    _ => false,
+                }),
+                Part::Checked => {
+                    element.attr("checked").is_some() || element.attr("selected").is_some()
+                }
+                Part::Disabled(wanted) => {
+                    matches!(
+                        &*element.name,
+                        "button" | "input" | "select" | "textarea" | "option" | "fieldset"
+                    ) && element.attr("disabled").is_some() == *wanted
+                }
+                Part::Nth(nth) => nth.matches(with.place(id, nth.of_type)),
+                Part::Is(list, _) => any(list),
+                Part::Not(list) => !any(list),
+                Part::Never => false,
             })
     }
 
     fn specificity(&self) -> u32 {
-        let parts: u32 = self
-            .parts
-            .iter()
-            .map(|part| match part {
-                Part::Id(_) => 1 << 20,
-                _ => 1 << 10,
-            })
-            .sum();
-        parts + u32::from(self.tag.is_some())
+        let most = |list: &[Selector]| list.iter().map(|s| s.specificity).max().unwrap_or(0);
+        let parts = self.parts.iter().map(|part| match part {
+            Part::Id(_) => 1 << 20,
+            Part::Is(list, true) | Part::Not(list) => most(list),
+            Part::Is(_, false) => 0,
+            _ => 1 << 10,
+        });
+        parts.fold(u32::from(self.tag.is_some()), u32::saturating_add)
     }
 }
 
@@ -166,11 +365,56 @@ impl AttrTest {
     }
 }
 
+/// Result of matching the part of a selector that lies left of an element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Yes,
+    /// Another candidate may still match.
+    NotHere,
+    /// No other sibling can match, but an ancestor may.
+    NoSibling,
+    /// Nothing further up can match, so the search can stop.
+    Nowhere,
+}
+
+/// Splits `::before` or `::after` from the end. The old form has one colon.
+fn split_pseudo(text: &str) -> (&str, Option<Pseudo>) {
+    if let Some((left, word)) = text.rsplit_once(':') {
+        let pseudo = match word.to_ascii_lowercase().as_str() {
+            "before" => Pseudo::Before,
+            "after" => Pseudo::After,
+            _ => return (text, None),
+        };
+        return (left.strip_suffix(':').unwrap_or(left), Some(pseudo));
+    }
+    (text, None)
+}
+
 impl Selector {
     /// Parses one selector. Returns `None` if any part is not supported.
     pub fn parse(text: &str) -> Option<Self> {
+        let (left, pseudo) = split_pseudo(text.trim());
+        // "::before" alone, or after a combinator, belongs to any element.
+        let text = match pseudo {
+            Some(_) if left.is_empty() || left.ends_with([' ', '>', '+', '~']) => {
+                format!("{left}*")
+            }
+            _ => left.into(),
+        };
+        let mut selector = Self::parse_nested(&text, 0)?;
+        selector.specificity = selector
+            .specificity
+            .saturating_add(u32::from(pseudo.is_some()));
+        selector.pseudo = pseudo;
+        Some(selector)
+    }
+
+    fn parse_nested(text: &str, nesting: usize) -> Option<Self> {
+        if nesting > MAX_NESTING {
+            return None;
+        }
         let mut text = text.trim();
-        let mut last = Compound::parse(&mut text)?;
+        let mut last = Compound::parse(&mut text, nesting)?;
         let mut rest = Vec::new();
         while !text.is_empty() {
             let trimmed = text.trim_start();
@@ -185,60 +429,84 @@ impl Selector {
                 Combinator::Descendant => trimmed,
                 _ => trimmed[1..].trim_start(),
             };
-            let next = Compound::parse(&mut text)?;
+            let next = Compound::parse(&mut text, nesting)?;
             rest.push((combinator, std::mem::replace(&mut last, next)));
         }
         rest.reverse();
-        let specificity =
-            last.specificity() + rest.iter().map(|(_, c)| c.specificity()).sum::<u32>();
+        rest.shrink_to_fit();
+        let specificity = rest
+            .iter()
+            .map(|(_, compound)| compound.specificity())
+            .fold(last.specificity(), u32::saturating_add);
         Some(Self {
             last,
             rest,
             specificity,
+            pseudo: None,
         })
     }
 
-    pub fn key(&self) -> Key {
-        let mut key = self.last.tag.clone().map_or(Key::Any, Key::Tag);
+    pub fn key(&self) -> Key<'_> {
+        let mut key = self.last.tag.as_deref().map_or(Key::Any, Key::Tag);
         for part in &self.last.parts {
             match part {
-                Part::Id(id) => return Key::Id(id.clone()),
-                Part::Class(class) => key = Key::Class(class.clone()),
+                Part::Id(id) => return Key::Id(id),
+                Part::Class(class) => key = Key::Class(class),
                 _ => {}
             }
         }
         key
     }
 
-    pub fn matches(&self, doc: &Document, id: NodeId) -> bool {
-        doc.element(id)
-            .is_some_and(|element| self.last.matches(doc, id, element))
-            && Self::matches_rest(&self.rest, doc, id)
+    /// Whether the selector matches the element. `::before` and `::after` are ignored.
+    pub fn matches(&self, with: &Matcher, id: NodeId) -> bool {
+        with.steps.set(MAX_STEPS);
+        self.matches_nested(with, id)
     }
 
-    fn matches_rest(rest: &[(Combinator, Compound)], doc: &Document, id: NodeId) -> bool {
+    fn matches_nested(&self, with: &Matcher, id: NodeId) -> bool {
+        with.doc
+            .element(id)
+            .is_some_and(|element| self.last.matches(with, id, element))
+            && Self::matches_rest(&self.rest, with, id) == Found::Yes
+    }
+
+    fn matches_rest(rest: &[(Combinator, Compound)], with: &Matcher, id: NodeId) -> Found {
         let Some(((combinator, compound), rest)) = rest.split_first() else {
-            return true;
+            return Found::Yes;
         };
-        let step = |id: NodeId| match combinator {
-            Combinator::Descendant | Combinator::Child => doc.parent(id),
-            Combinator::Adjacent | Combinator::Sibling => doc.prev_element(id),
+        let doc = with.doc;
+        let up = matches!(combinator, Combinator::Descendant | Combinator::Child);
+        let step = |id: NodeId| {
+            if up {
+                doc.parent(id)
+            } else {
+                doc.prev_element(id)
+            }
         };
         let mut current = step(id);
         while let Some(candidate) = current {
+            let Some(steps) = with.steps.get().checked_sub(1) else {
+                return Found::Nowhere;
+            };
+            with.steps.set(steps);
             if doc
                 .element(candidate)
-                .is_some_and(|element| compound.matches(doc, candidate, element))
-                && Self::matches_rest(rest, doc, candidate)
+                .is_some_and(|element| compound.matches(with, candidate, element))
             {
-                return true;
+                let found = Self::matches_rest(rest, with, candidate);
+                // What cannot be found from here cannot be found from further away either.
+                if matches!(found, Found::Yes | Found::Nowhere) || found == Found::NoSibling && !up
+                {
+                    return found;
+                }
             }
             if matches!(combinator, Combinator::Child | Combinator::Adjacent) {
-                return false;
+                return Found::NotHere;
             }
             current = step(candidate);
         }
-        false
+        if up { Found::Nowhere } else { Found::NoSibling }
     }
 }
 
@@ -251,7 +519,9 @@ mod tests {
             "<div id=a class='x y'><p>1<p lang=en-US>2<a href=/q.pdf>3</a></div><p><a>4</a>",
         );
         let selector = Selector::parse(selector).expect(selector);
-        doc.ids().filter(|id| selector.matches(&doc, *id)).count()
+        let matcher = Matcher::new(&doc);
+        let ids = doc.ids();
+        ids.filter(|id| selector.matches(&matcher, *id)).count()
     }
 
     #[test]
@@ -273,6 +543,22 @@ mod tests {
             ("[lang|='en']", 1),
             ("body div>p a", 1),
             (":root", 1),
+            ("p:not(:first-child)", 2),
+            ("p:not(.a, div > p)", 1),
+            ("p:not(:hover)", 3),
+            ("a:hover", 0),
+            (":is(p, a, ..)", 5),
+            (":where(#a) a", 1),
+            ("body > :nth-child(2)", 1),
+            ("p:nth-child(odd)", 1),
+            ("p:nth-child( 2n + 2 )", 2),
+            ("p:nth-child(-n+1)", 1),
+            ("p:nth-last-child(1)", 2),
+            ("p:first-of-type", 2),
+            ("p:only-of-type", 1),
+            ("a:only-child", 2),
+            ("p:empty", 0),
+            ("html p + p > a", 1),
         ] {
             assert_eq!(count(selector), expected, "{selector}");
         }
@@ -282,12 +568,17 @@ mod tests {
     fn rejects_unsupported() {
         for text in [
             "",
-            "p:hover",
-            "p::before",
+            "p:nope",
+            "p::selection",
+            "p::before::after",
+            "p:not(::before)",
+            "p:not(:nope)",
+            "p:nth-child(",
+            "p:nth-child(n n)",
+            "p:nth-child(99999999999)",
             "p >",
             "> p",
             ".",
-            "p:not(a)",
             "a[b",
             "p,a",
             "p!",
@@ -301,5 +592,31 @@ mod tests {
         let of = |text| Selector::parse(text).unwrap().specificity;
         assert!(of("#a") > of(".a.b.c p"));
         assert!(of(".a") > of("html body p"));
+        assert_eq!(of("p:not(#a)"), of("p#a"));
+        assert_eq!(of("p:where(#a)"), of("p"));
+        assert_eq!(of("p:is(.a, b)"), of("p.a"));
+    }
+
+    #[test]
+    fn finds_pseudo_elements() {
+        let of = |text| Selector::parse(text).unwrap().pseudo;
+        assert_eq!(of("p::before"), Some(Pseudo::Before));
+        assert_eq!(of("p > :after"), Some(Pseudo::After));
+        assert_eq!(of("::after"), Some(Pseudo::After));
+        assert_eq!(of("p"), None);
+    }
+
+    #[test]
+    fn limits_hostile_selectors() {
+        Selector::parse(&":not(".repeat(10_000));
+        Selector::parse(&format!("a{}", ":is(a".repeat(5000)));
+        let doc = fang_html::parse(&"<i></i>".repeat(20_000));
+        let matcher = Matcher::new(&doc);
+        for text in ["b ~ * ~ * ~ i", "i:nth-last-of-type(3)"] {
+            let selector = Selector::parse(text).unwrap();
+            for id in doc.ids() {
+                selector.matches(&matcher, id);
+            }
+        }
     }
 }

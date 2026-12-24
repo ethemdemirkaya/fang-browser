@@ -80,6 +80,9 @@ impl Color {
                 });
                 return Self::parse(light.next()?);
             }
+            if name == "hsl" || name == "hsla" {
+                return Self::hsl(args.strip_suffix(')')?);
+            }
             if name != "rgb" && name != "rgba" {
                 return None;
             }
@@ -105,6 +108,39 @@ impl Color {
             b: part(2)?,
             a: part(3).unwrap_or(255),
         })
+    }
+
+    fn hsl(args: &str) -> Option<Self> {
+        let mut parts = args
+            .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+            .filter(|part| !part.is_empty());
+        let hue = number(parts.next()?.trim_end_matches("deg"))?.rem_euclid(360.0);
+        let mut fraction = || Some(number(parts.next()?.strip_suffix('%')?)? / 100.0);
+        let saturation = fraction()?.clamp(0.0, 1.0);
+        let light = fraction()?.clamp(0.0, 1.0);
+        let alpha = match parts.next() {
+            Some(text) => match text.strip_suffix('%') {
+                Some(percent) => number(percent)? / 100.0,
+                None => number(text)?,
+            },
+            None => 1.0,
+        };
+        let reach = saturation * light.min(1.0 - light);
+        let channel = |offset: f32| {
+            let k = (offset + hue / 30.0) % 12.0;
+            ((light - reach * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)) * 255.0).round() as u8
+        };
+        Some(Self {
+            r: channel(0.0),
+            g: channel(8.0),
+            b: channel(4.0),
+            a: (alpha * 255.0).round() as u8,
+        })
+    }
+
+    /// Reads colour attributes such as `bgcolor="ff6600"`, where the `#` is optional.
+    pub(crate) fn legacy(text: &str) -> Option<Self> {
+        Self::parse(text).or_else(|| Self::hex(text.trim()))
     }
 
     fn channels(args: &str) -> Option<Self> {
@@ -141,17 +177,43 @@ pub enum Size {
     Px(f32),
     /// Fraction of the containing block: `50%` is `0.5`.
     Percent(f32),
+    /// Pixels plus a fraction of the containing block, from `calc()`.
+    Calc(f32, f32),
+    MinContent,
+    MaxContent,
+    FitContent,
 }
 
 impl Size {
+    pub const ZERO: Self = Self::Px(0.0);
+
+    /// Size in pixels, or `None` when it depends on the content.
     pub fn resolve(self, base: f32) -> Option<f32> {
         match self {
-            Self::Auto => None,
             Self::Px(px) => Some(px),
             Self::Percent(part) => Some(part * base),
+            Self::Calc(px, part) => Some(px + part * base),
+            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent => None,
+        }
+    }
+
+    /// Whether the size depends on the containing block.
+    pub fn is_relative(self) -> bool {
+        matches!(self, Self::Percent(_) | Self::Calc(..))
+    }
+
+    pub fn px(self) -> Option<f32> {
+        match self {
+            Self::Px(px) => Some(px),
+            _ => None,
         }
     }
 }
+
+/// Larger lengths are cut to this, so that sums in layout stay finite and exact enough.
+const MAX_LENGTH: f32 = 10_000_000.0;
+/// Deeper brackets in `calc()` are rejected.
+const MAX_CALC_DEPTH: usize = 16;
 
 /// What relative units refer to.
 #[derive(Clone, Copy)]
@@ -161,29 +223,191 @@ pub(crate) struct Units {
     pub viewport: Viewport,
 }
 
+/// Parses a plain finite number. Rust also accepts `inf` and `nan`, CSS does not.
+pub(crate) fn number(text: &str) -> Option<f32> {
+    let text = text.trim();
+    let valid = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E');
+    let value: f32 = text.chars().all(valid).then(|| text.parse().ok())??;
+    value.is_finite().then_some(value)
+}
+
 /// Parses a length or percentage.
 pub(crate) fn length(text: &str, units: Units) -> Option<Size> {
     let text = text.trim();
-    let split = text
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
-        .unwrap_or(text.len());
-    let number: f32 = text[..split].parse().ok()?;
-    let px = match text[split..].to_ascii_lowercase().as_str() {
-        "" if number == 0.0 => 0.0,
-        "px" => number,
-        "em" => number * units.em,
-        "rem" => number * units.rem,
-        "ex" | "ch" => number * units.em * 0.5,
-        "pt" => number * 4.0 / 3.0,
-        "in" => number * 96.0,
-        "cm" => number * 96.0 / 2.54,
-        "mm" => number * 96.0 / 25.4,
-        "vw" => number * units.viewport.width / 100.0,
-        "vh" => number * units.viewport.height / 100.0,
-        "%" => return Some(Size::Percent(number / 100.0)),
-        _ => return None,
+    let value = if text.contains('(') {
+        let mut rest = text;
+        let value = Value::function(&mut rest, units, 0)?;
+        rest.trim().is_empty().then_some(value)?
+    } else {
+        Value::plain(text, units)?
     };
-    Some(Size::Px(px))
+    if value.scalar && value.px != 0.0 {
+        return None;
+    }
+    let limit = |x: f32| x.is_finite().then(|| x.clamp(-MAX_LENGTH, MAX_LENGTH));
+    let (px, part) = (limit(value.px)?, limit(value.part)?);
+    Some(if part == 0.0 && !text.ends_with('%') {
+        Size::Px(px)
+    } else if px == 0.0 {
+        Size::Percent(part)
+    } else {
+        Size::Calc(px, part)
+    })
+}
+
+/// A value inside `calc()`: a number, or pixels plus a fraction.
+#[derive(Clone, Copy)]
+struct Value {
+    px: f32,
+    part: f32,
+    scalar: bool,
+}
+
+impl Value {
+    /// A number with an optional unit.
+    fn plain(text: &str, units: Units) -> Option<Self> {
+        let split = text
+            .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+            .unwrap_or(text.len());
+        let number: f32 = text[..split].parse().ok()?;
+        let view = units.viewport;
+        let scale = match text[split..].to_ascii_lowercase().as_str() {
+            "" => {
+                return Some(Self {
+                    px: number,
+                    part: 0.0,
+                    scalar: true,
+                });
+            }
+            "%" => {
+                return Some(Self {
+                    px: 0.0,
+                    part: number / 100.0,
+                    scalar: false,
+                });
+            }
+            "px" => 1.0,
+            "em" => units.em,
+            "rem" => units.rem,
+            "ex" | "ch" => units.em * 0.5,
+            "pt" => 4.0 / 3.0,
+            "pc" => 16.0,
+            "in" => 96.0,
+            "cm" => 96.0 / 2.54,
+            "mm" => 96.0 / 25.4,
+            "vw" | "svw" | "lvw" | "dvw" | "vi" => view.width / 100.0,
+            "vh" | "svh" | "lvh" | "dvh" | "vb" => view.height / 100.0,
+            "vmin" => view.width.min(view.height) / 100.0,
+            "vmax" => view.width.max(view.height) / 100.0,
+            _ => return None,
+        };
+        Some(Self {
+            px: number * scale,
+            part: 0.0,
+            scalar: false,
+        })
+    }
+
+    /// `calc()`, `min()`, `max()`, `clamp()` or plain brackets.
+    fn function(text: &mut &str, units: Units, depth: usize) -> Option<Self> {
+        if depth > MAX_CALC_DEPTH {
+            return None;
+        }
+        let (name, rest) = text.split_once('(')?;
+        *text = rest;
+        let mut args = vec![Self::sum(text, units, depth)?];
+        loop {
+            *text = text.trim_start();
+            let next = text.chars().next()?;
+            *text = &text[next.len_utf8()..];
+            match next {
+                ')' => break,
+                ',' => args.push(Self::sum(text, units, depth)?),
+                _ => return None,
+            }
+        }
+        if args.iter().any(|arg| arg.scalar != args[0].scalar) {
+            return None;
+        }
+        // Pixels and percentages can only be compared once the container is known.
+        // The window width is a good guess for what 100% will be.
+        let key = |value: &Self| value.px + value.part * units.viewport.width;
+        let min = |a: Self, b: Self| if key(&b) < key(&a) { b } else { a };
+        let max = |a: Self, b: Self| if key(&b) > key(&a) { b } else { a };
+        match (name.trim().to_ascii_lowercase().as_str(), &args[..]) {
+            ("" | "calc" | "-webkit-calc", [value]) => Some(*value),
+            ("min", _) => args.into_iter().reduce(min),
+            ("max", _) => args.into_iter().reduce(max),
+            ("clamp", [low, value, high]) => Some(max(*low, min(*value, *high))),
+            _ => None,
+        }
+    }
+
+    fn sum(text: &mut &str, units: Units, depth: usize) -> Option<Self> {
+        let mut total = Self::product(text, units, depth)?;
+        loop {
+            let trimmed = text.trim_start();
+            // The spaces are required: "1px -2px" would be two values.
+            let sign = if trimmed.starts_with("+ ") {
+                1.0
+            } else if trimmed.starts_with("- ") {
+                -1.0
+            } else {
+                return Some(total);
+            };
+            *text = &trimmed[2..];
+            let next = Self::product(text, units, depth)?;
+            if next.scalar != total.scalar {
+                return None;
+            }
+            total.px += sign * next.px;
+            total.part += sign * next.part;
+        }
+    }
+
+    fn product(text: &mut &str, units: Units, depth: usize) -> Option<Self> {
+        let mut total = Self::term(text, units, depth)?;
+        loop {
+            let trimmed = text.trim_start();
+            let divide = trimmed.starts_with('/');
+            if !divide && !trimmed.starts_with('*') {
+                return Some(total);
+            }
+            *text = &trimmed[1..];
+            let mut next = Self::term(text, units, depth)?;
+            if divide {
+                if !next.scalar || next.px == 0.0 {
+                    return None;
+                }
+                next.px = 1.0 / next.px;
+            }
+            let (value, by) = if next.scalar {
+                (total, next.px)
+            } else if total.scalar {
+                (next, total.px)
+            } else {
+                return None;
+            };
+            total = Self {
+                px: value.px * by,
+                part: value.part * by,
+                scalar: value.scalar,
+            };
+        }
+    }
+
+    fn term(text: &mut &str, units: Units, depth: usize) -> Option<Self> {
+        *text = text.trim_start();
+        let end = text
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ',' | '*' | '/'))
+            .unwrap_or(text.len());
+        if text[end..].starts_with('(') {
+            return Self::function(text, units, depth + 1);
+        }
+        let value = Self::plain(&text[..end], units)?;
+        *text = &text[end..];
+        Some(value)
+    }
 }
 
 #[cfg(test)]
@@ -205,6 +429,15 @@ mod tests {
         };
         assert_eq!(Color::parse("rgba(10, 20, 30, .5)"), Some(half));
         assert_eq!(Color::parse("rgb(10 20 30 / 50%)"), Some(half));
+        assert_eq!(
+            Color::parse("hsl(120, 100%, 25%)"),
+            Some(Color::rgb(0x8000))
+        );
+        assert_eq!(
+            Color::parse("hsl(-120deg 100% 50%)"),
+            Some(Color::rgb(0xff))
+        );
+        assert_eq!(Color::legacy("ff6600"), Some(Color::rgb(0xff6600)));
         for bad in [
             "#12",
             "#ğü",
@@ -238,5 +471,43 @@ mod tests {
         check("7", None);
         check("auto", None);
         check("ğ", None);
+        check("nan", None);
+        check("1e999px", None);
+        check("999999999999999999999999999999999999999999px", None);
+        check("99999999999px", Some(Size::Px(MAX_LENGTH)));
+    }
+
+    #[test]
+    fn calculates() {
+        let units = Units {
+            em: 20.0,
+            rem: 16.0,
+            viewport: Viewport {
+                width: 1000.0,
+                height: 500.0,
+            },
+        };
+        let check = |text, size| assert_eq!(length(text, units), size, "{text}");
+        check("calc(100% - 2em)", Some(Size::Calc(-40.0, 1.0)));
+        check("calc(100vh - (24px * 2))", Some(Size::Px(452.0)));
+        check("calc((1rem + 4px)/2*3)", Some(Size::Px(30.0)));
+        check("calc(50% + 25%)", Some(Size::Percent(0.75)));
+        check("min(50%, 300px)", Some(Size::Px(300.0)));
+        check("max(1px, 2px, 3px)", Some(Size::Px(3.0)));
+        check("clamp(10px, 5vw, 40px)", Some(Size::Px(40.0)));
+        for bad in [
+            "calc(",
+            "calc()",
+            "calc(1px / 0)",
+            "calc(1px * 1px)",
+            "calc(1px + 2)",
+            "calc(5)",
+            "calc(1px) x",
+            "nope(1px)",
+            "calc(1px ğ",
+        ] {
+            check(bad, None);
+        }
+        check(&"calc(".repeat(10_000), None);
     }
 }

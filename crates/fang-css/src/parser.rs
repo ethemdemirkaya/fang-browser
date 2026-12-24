@@ -2,51 +2,181 @@ use crate::selector::Selector;
 use crate::value::{Size, Units, Viewport, length};
 use std::rc::Rc;
 
-/// Properties we understand. Everything else is dropped while parsing to save memory.
+/// Properties we understand, sorted for binary search. Everything else is dropped while
+/// parsing to save memory.
 const PROPERTIES: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
+    "aspect-ratio",
     "background",
     "background-color",
     "border",
     "border-bottom",
+    "border-bottom-color",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-collapse",
     "border-color",
     "border-left",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
     "border-right",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-spacing",
+    "border-style",
     "border-top",
+    "border-top-color",
+    "border-top-style",
+    "border-top-width",
     "border-width",
+    "bottom",
+    "box-sizing",
+    "caption-side",
+    "clear",
     "color",
+    "column-gap",
+    "content",
     "display",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
     "font",
     "font-family",
     "font-size",
     "font-style",
     "font-weight",
+    "gap",
+    "grid",
+    "grid-area",
+    "grid-auto-columns",
+    "grid-auto-flow",
+    "grid-auto-rows",
+    "grid-column",
+    "grid-column-end",
+    "grid-column-start",
+    "grid-row",
+    "grid-row-end",
+    "grid-row-start",
+    "grid-template",
+    "grid-template-areas",
+    "grid-template-columns",
+    "grid-template-rows",
+    "height",
+    "inset",
+    "inset-block",
+    "inset-inline",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "left",
     "line-height",
+    "list-style",
+    "list-style-type",
     "margin",
+    "margin-block",
     "margin-bottom",
+    "margin-inline",
     "margin-left",
     "margin-right",
     "margin-top",
+    "max-height",
     "max-width",
+    "min-height",
+    "min-width",
     "opacity",
+    "order",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
     "padding",
+    "padding-block",
     "padding-bottom",
+    "padding-inline",
     "padding-left",
     "padding-right",
     "padding-top",
+    "place-content",
+    "place-items",
+    "place-self",
+    "position",
+    "right",
+    "row-gap",
+    "table-layout",
     "text-align",
     "text-decoration",
     "text-decoration-line",
+    "top",
+    "vertical-align",
     "visibility",
     "white-space",
     "width",
+    "z-index",
+];
+
+/// Other names for known properties. Text always runs left to right and top to bottom for
+/// now, so the logical sides are fixed.
+const ALIASES: &[(&str, &str)] = &[
+    ("block-size", "height"),
+    ("grid-column-gap", "column-gap"),
+    ("grid-gap", "gap"),
+    ("grid-row-gap", "row-gap"),
+    ("inline-size", "width"),
+    ("inset-block-end", "bottom"),
+    ("inset-block-start", "top"),
+    ("inset-inline-end", "right"),
+    ("inset-inline-start", "left"),
+    ("margin-block-end", "margin-bottom"),
+    ("margin-block-start", "margin-top"),
+    ("margin-inline-end", "margin-right"),
+    ("margin-inline-start", "margin-left"),
+    ("max-block-size", "max-height"),
+    ("max-inline-size", "max-width"),
+    ("min-block-size", "min-height"),
+    ("min-inline-size", "min-width"),
+    ("padding-block-end", "padding-bottom"),
+    ("padding-block-start", "padding-top"),
+    ("padding-inline-end", "padding-right"),
+    ("padding-inline-start", "padding-left"),
 ];
 
 /// `@media` nesting deeper than this is ignored.
 const MAX_NESTING: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Property {
+    Known(&'static str),
+    /// A name that starts with `--`.
+    Custom(Box<str>),
+}
+
+impl Property {
+    pub fn parse(name: &str) -> Option<Self> {
+        // The names of custom properties are case sensitive.
+        if name.starts_with("--") {
+            return Some(Self::Custom(name.into()));
+        }
+        let name = name.to_ascii_lowercase();
+        let name = match ALIASES.binary_search_by_key(&name.as_str(), |(alias, _)| alias) {
+            Ok(at) => ALIASES[at].1,
+            Err(_) => &name,
+        };
+        let at = PROPERTIES.binary_search(&name).ok()?;
+        Some(Self::Known(PROPERTIES[at]))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Declaration {
-    pub property: &'static str,
+    pub property: Property,
     pub value: Box<str>,
     pub important: bool,
 }
@@ -97,10 +227,14 @@ impl Stylesheet {
                     rule.find(|c: char| !c.is_ascii_alphabetic())
                         .unwrap_or(rule.len()),
                 );
-                if name.eq_ignore_ascii_case("media")
-                    && nesting < MAX_NESTING
-                    && query.split(',').any(|query| media(query, viewport))
-                {
+                let applies = match name.to_ascii_lowercase().as_str() {
+                    "media" => query.split(',').any(|query| media(query, viewport)),
+                    "supports" => supports(query, 0),
+                    // The order of layers is ignored: later rules win.
+                    "layer" => true,
+                    _ => false,
+                };
+                if applies && nesting < MAX_NESTING {
                     self.rules(block, viewport, nesting + 1);
                 }
                 continue;
@@ -125,9 +259,7 @@ pub(crate) fn declarations(block: &str) -> Vec<Declaration> {
         .filter_map(|text| {
             let (name, value) = text.split_once(':')?;
             let name = name.trim();
-            let property = *PROPERTIES
-                .iter()
-                .find(|property| property.eq_ignore_ascii_case(name))?;
+            let property = Property::parse(name)?;
             let value = value.trim();
             let (value, important) = match value.rsplit_once('!') {
                 Some((value, word)) if word.trim().eq_ignore_ascii_case("important") => {
@@ -159,7 +291,7 @@ fn strip_comments(css: &str) -> String {
 }
 
 /// Position of the first byte from `stops` outside strings and brackets, or the length.
-fn find(text: &str, stops: &[u8]) -> usize {
+pub(crate) fn find(text: &str, stops: &[u8]) -> usize {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let mut at = 0;
@@ -185,7 +317,7 @@ fn find(text: &str, stops: &[u8]) -> usize {
     text.len()
 }
 
-fn split(text: &str, separator: u8) -> Vec<&str> {
+pub(crate) fn split(text: &str, separator: u8) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     loop {
@@ -200,33 +332,113 @@ fn split(text: &str, separator: u8) -> Vec<&str> {
 
 fn media(query: &str, viewport: Viewport) -> bool {
     let query = query.trim().to_ascii_lowercase();
-    let units = Units {
-        em: 16.0,
-        rem: 16.0,
-        viewport,
-    };
+    if let Some(query) = query.strip_prefix("not ") {
+        return !media(query, viewport);
+    }
     query.split(" and ").all(|part| {
         let part = part.trim();
         let part = part.strip_prefix("only ").unwrap_or(part);
-        let Some(feature) = part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) else {
-            return matches!(part, "all" | "screen" | "");
-        };
-        let Some((name, value)) = feature.split_once(':') else {
-            return false;
-        };
-        let value = value.trim();
-        let px = match length(value, units) {
-            Some(Size::Px(px)) => px,
-            _ => return name.trim() == "prefers-color-scheme" && value == "light",
-        };
-        match name.trim() {
-            "min-width" => viewport.width >= px,
-            "max-width" => viewport.width <= px,
-            "min-height" => viewport.height >= px,
-            "max-height" => viewport.height <= px,
-            _ => false,
+        match part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
+            Some(feature) => media_feature(feature, viewport).unwrap_or(false),
+            None => matches!(part, "all" | "screen" | ""),
         }
     })
+}
+
+fn media_feature(feature: &str, viewport: Viewport) -> Option<bool> {
+    let px = |text: &str| {
+        let units = Units {
+            em: 16.0,
+            rem: 16.0,
+            viewport,
+        };
+        length(text, units).and_then(Size::px)
+    };
+    if let Some((name, value)) = feature.split_once(':') {
+        let value = value.trim();
+        return Some(match name.trim() {
+            "min-width" => viewport.width >= px(value)?,
+            "max-width" => viewport.width <= px(value)?,
+            "min-height" => viewport.height >= px(value)?,
+            "max-height" => viewport.height <= px(value)?,
+            "orientation" => (value == "portrait") == (viewport.height >= viewport.width),
+            "prefers-color-scheme" => value == "light",
+            "prefers-reduced-motion" => value == "no-preference",
+            "hover" | "any-hover" => value == "hover",
+            "pointer" | "any-pointer" => value == "fine",
+            _ => false,
+        });
+    }
+    // "width >= 600px" or "400px <= width < 900px".
+    let compare = |left: &str, sign: &str, right: &str| {
+        let side = |text: &str| match text.trim() {
+            "width" => Some(viewport.width),
+            "height" => Some(viewport.height),
+            text => px(text),
+        };
+        let (left, right) = (side(left)?, side(right)?);
+        Some(match sign {
+            "<" => left < right,
+            "<=" => left <= right,
+            ">" => left > right,
+            ">=" => left >= right,
+            _ => left == right,
+        })
+    };
+    let is_sign = |c: char| matches!(c, '<' | '>' | '=');
+    let mut rest = feature;
+    let mut result = None;
+    while let Some(start) = rest.find(is_sign) {
+        let (left, tail) = rest.split_at(start);
+        let (sign, tail) = tail.split_at(tail.find(|c| !is_sign(c))?);
+        let right = &tail[..tail.find(is_sign).unwrap_or(tail.len())];
+        result = Some(result.unwrap_or(true) && compare(left, sign, right)?);
+        rest = tail;
+    }
+    result
+}
+
+/// Evaluates the condition of `@supports`.
+fn supports(mut text: &str, nesting: usize) -> bool {
+    if nesting > MAX_NESTING {
+        return false;
+    }
+    text = text.trim();
+    let word = |text: &str| {
+        let end = text.find(|c: char| !c.is_ascii_alphabetic());
+        text[..end.unwrap_or(text.len())].to_ascii_lowercase()
+    };
+    if word(text) == "not" {
+        return !supports(&text[3..], nesting + 1);
+    }
+    let mut result = None;
+    loop {
+        let name = word(text);
+        text = text[name.len()..].trim_start();
+        if name == "and" && result == Some(false) || name == "or" && result == Some(true) {
+            return result == Some(true);
+        }
+        // "and" and "or" stand between two conditions; "selector" is a function.
+        if matches!(name.as_str(), "and" | "or") {
+            continue;
+        }
+        let Some(inner) = text.strip_prefix('(') else {
+            return result.unwrap_or(false);
+        };
+        let end = find(inner, b")");
+        text = inner.get(end + 1..).unwrap_or("").trim_start();
+        let inner = inner[..end].trim();
+        result = Some(if name == "selector" {
+            Selector::parse(inner).is_some()
+        } else if inner.starts_with('(') || word(inner) == "not" {
+            supports(inner, nesting + 1)
+        } else {
+            name.is_empty()
+                && inner
+                    .split_once(':')
+                    .is_some_and(|(name, _)| Property::parse(name.trim()).is_some())
+        });
+    }
 }
 
 #[cfg(test)]
@@ -245,7 +457,7 @@ mod tests {
     #[test]
     fn parses_rules() {
         let sheet = Stylesheet::parse(
-            "/* x } */ a, b:hover, c { color: red !important; nope: 1; font-family: 'a;b}' } d{}",
+            "/* x } */ a, b:nope, c { color: red !important; nope: 1; font-family: 'a;b}' } d{}",
             VIEW,
         );
         assert_eq!(sheet.rules.len(), 2);
@@ -270,6 +482,44 @@ mod tests {
         assert_eq!(
             count("@import 'x'; @font-face { font-family: x } a{color:red}"),
             1
+        );
+    }
+
+    #[test]
+    fn checks_support_and_ranges() {
+        for (rule, expected) in [
+            ("@supports (display: grid)", 1),
+            ("@supports (nope: x)", 0),
+            ("@supports not (nope: x)", 1),
+            ("@supports not ((nope: x) or (color: red))", 0),
+            ("@supports (color:red) and (nope:x)", 0),
+            ("@supports selector(a:hover)", 1),
+            ("@supports ((", 0),
+            ("@layer base", 1),
+            ("@media (width >= 600px)", 1),
+            ("@media (900px < width <= 1000px)", 0),
+            ("@media not print", 1),
+            ("@media (max-width: calc(640px - 1px))", 0),
+            ("@media (ğ < 5px)", 0),
+        ] {
+            assert_eq!(
+                count(&format!("{rule}{{a{{color:red}}}}")),
+                expected,
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_every_property() {
+        assert!(PROPERTIES.is_sorted());
+        assert!(ALIASES.is_sorted());
+        for (alias, name) in ALIASES {
+            assert_eq!(Property::parse(alias), Some(Property::Known(name)));
+        }
+        assert_eq!(
+            Property::parse("--Ab"),
+            Some(Property::Custom("--Ab".into()))
         );
     }
 

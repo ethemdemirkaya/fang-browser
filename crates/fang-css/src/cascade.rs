@@ -1,0 +1,557 @@
+//! Finds the rules for every element and computes its final style.
+
+use crate::hints::hints;
+use crate::parser::{Declaration, Property, Stylesheet, declarations, find};
+use crate::selector::{Key, Matcher, Pseudo};
+use crate::style::{Content, Display, Draft, Style};
+use crate::value::{Units, Viewport};
+use crate::vars::Vars;
+use fang_dom::{Document, Element, NodeData, NodeId};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// Styles for a document. Elements with equal styles share one entry.
+#[derive(Debug)]
+pub struct Styles {
+    index: Vec<u32>,
+    list: Vec<Style>,
+    /// Style and text of `::before` and `::after` boxes.
+    generated: HashMap<(NodeId, bool), (u32, Box<str>)>,
+}
+
+impl Styles {
+    /// Style of an element. Text nodes get the style of their parent.
+    pub fn get(&self, id: NodeId) -> &Style {
+        &self.list[self.index[id.index()] as usize]
+    }
+
+    /// The box before the content of an element, made by `::before`.
+    pub fn before(&self, id: NodeId) -> Option<(&Style, &str)> {
+        self.generated(id, false)
+    }
+
+    /// The box after the content of an element, made by `::after`.
+    pub fn after(&self, id: NodeId) -> Option<(&Style, &str)> {
+        self.generated(id, true)
+    }
+
+    fn generated(&self, id: NodeId, after: bool) -> Option<(&Style, &str)> {
+        let (style, text) = self.generated.get(&(id, after))?;
+        Some((&self.list[*style as usize], text))
+    }
+
+    pub fn distinct(&self) -> usize {
+        self.list.len()
+    }
+}
+
+/// Position of a rule: the sheet and the rule number in it.
+type RuleRef = (u32, u32);
+
+/// Rules sorted by what an element needs to match them.
+#[derive(Default)]
+struct RuleMap<'a> {
+    ids: HashMap<&'a str, Vec<RuleRef>>,
+    classes: HashMap<&'a str, Vec<RuleRef>>,
+    tags: HashMap<&'a str, Vec<RuleRef>>,
+    any: Vec<RuleRef>,
+}
+
+impl<'a> RuleMap<'a> {
+    fn add(&mut self, key: Key<'a>, rule: RuleRef) {
+        match key {
+            Key::Id(id) => self.ids.entry(id).or_default().push(rule),
+            Key::Class(class) => self.classes.entry(class).or_default().push(rule),
+            Key::Tag(tag) => self.tags.entry(tag).or_default().push(rule),
+            Key::Any => self.any.push(rule),
+        }
+    }
+
+    fn candidates<'s>(&'s self, element: &'s Element) -> impl Iterator<Item = RuleRef> + 's {
+        let ids = element.attr("id").and_then(|id| self.ids.get(id));
+        let classes = element.attr("class").unwrap_or("");
+        let classes = classes.split_ascii_whitespace();
+        ids.into_iter()
+            .chain(classes.filter_map(|class| self.classes.get(class)))
+            .chain(self.tags.get(&*element.name))
+            .chain(std::iter::once(&self.any))
+            .flatten()
+            .copied()
+    }
+}
+
+/// Everything that decides a style: the parent's style, the matching rules, and old
+/// attributes. Equal inputs give equal styles, so most elements need no new work.
+type Inputs = (u32, Vec<RuleRef>, Vec<Declaration>);
+
+struct Cascade<'a> {
+    sheets: Vec<&'a Stylesheet>,
+    rules: RuleMap<'a>,
+    /// Rules for `::before` and `::after`.
+    pseudo_rules: [RuleMap<'a>; 2],
+    units: Units,
+    list: Vec<Style>,
+    /// Custom properties for each entry of `list`.
+    vars: Vec<Option<Rc<Vars>>>,
+    known: HashMap<Inputs, u32>,
+}
+
+impl<'a> Cascade<'a> {
+    fn new(sheets: Vec<&'a Stylesheet>, viewport: Viewport) -> Self {
+        let mut rules = RuleMap::default();
+        let mut pseudo_rules = [RuleMap::default(), RuleMap::default()];
+        for (s, sheet) in sheets.iter().enumerate() {
+            for (r, rule) in sheet.rules.iter().enumerate() {
+                let map = match rule.selector.pseudo {
+                    None => &mut rules,
+                    Some(Pseudo::Before) => &mut pseudo_rules[0],
+                    Some(Pseudo::After) => &mut pseudo_rules[1],
+                };
+                map.add(rule.selector.key(), (s as u32, r as u32));
+            }
+        }
+        Self {
+            sheets,
+            rules,
+            pseudo_rules,
+            units: Units {
+                em: 16.0,
+                rem: 16.0,
+                viewport,
+            },
+            list: vec![Style::initial()],
+            vars: vec![None],
+            known: HashMap::new(),
+        }
+    }
+
+    /// Matching rules, weakest first.
+    fn matching(
+        &self,
+        rules: &RuleMap,
+        with: &Matcher,
+        id: NodeId,
+        element: &Element,
+    ) -> Vec<RuleRef> {
+        let selector = |(s, r): RuleRef| &self.sheets[s as usize].rules[r as usize].selector;
+        let mut found: Vec<RuleRef> = rules
+            .candidates(element)
+            .filter(|rule| selector(*rule).matches(with, id))
+            .collect();
+        found.sort_unstable_by_key(|(s, r)| (*s > 0, selector((*s, *r)).specificity, *s, *r));
+        found.dedup();
+        found
+    }
+
+    /// Applies declarations on top of the parent's style.
+    fn draft(&self, all: &[&Declaration], parent: u32) -> (Draft, Option<Rc<Vars>>) {
+        let inherited = &self.vars[parent as usize];
+        let parent = &self.list[parent as usize];
+        let ordered = || {
+            let of = |important| all.iter().filter(move |d| d.important == important);
+            of(false).chain(of(true))
+        };
+        let own: HashMap<&str, &str> = ordered()
+            .filter_map(|d| match &d.property {
+                Property::Custom(name) => Some((&**name, &*d.value)),
+                Property::Known(_) => None,
+            })
+            .collect();
+        let vars = if own.is_empty() {
+            inherited.clone()
+        } else {
+            Some(Rc::new(Vars::extend(inherited.clone(), own)))
+        };
+        let mut draft = Draft::new(parent);
+        // Font size first, because "em" in other properties depends on it.
+        for font in [true, false] {
+            for d in ordered() {
+                let Property::Known(name) = d.property else {
+                    continue;
+                };
+                if matches!(name, "font" | "font-size") != font {
+                    continue;
+                }
+                if d.value.contains("var(") {
+                    let value = Vars::expand(vars.as_ref(), &d.value);
+                    let value = value.as_deref().map_or("unset", str::trim);
+                    draft.apply(name, value, parent, self.units);
+                } else {
+                    draft.apply(name, &d.value, parent, self.units);
+                }
+            }
+        }
+        (draft, vars)
+    }
+
+    fn declarations<'s>(&'s self, rules: &'s [RuleRef]) -> impl Iterator<Item = &'s Declaration> {
+        rules.iter().flat_map(|(s, r)| {
+            self.sheets[*s as usize].rules[*r as usize]
+                .declarations
+                .iter()
+        })
+    }
+
+    /// Stores a style, or finds an equal one that was stored recently.
+    fn store(&mut self, style: Style, vars: Option<Rc<Vars>>, parent: u32) -> u32 {
+        let same_vars = |at: usize| match (&self.vars[at], &vars) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let recent = self.list.len().saturating_sub(32)..self.list.len();
+        let shared = std::iter::once(parent as usize)
+            .chain(recent.rev())
+            .find(|at| self.list[*at] == style && same_vars(*at));
+        shared.unwrap_or_else(|| {
+            self.list.push(style);
+            self.vars.push(vars);
+            self.list.len() - 1
+        }) as u32
+    }
+
+    fn element(&mut self, with: &Matcher, id: NodeId, element: &Element, parent: u32) -> u32 {
+        let found = self.matching(&self.rules, with, id, element);
+        let hints = hints(with.doc, id, element);
+        let inline = element.attr("style").map(declarations).unwrap_or_default();
+        let inputs = (parent, found, hints);
+        let reusable = inline.is_empty();
+        if reusable && let Some(style) = self.known.get(&inputs) {
+            return *style;
+        }
+        let (_, found, hints) = &inputs;
+        let own = found.partition_point(|(sheet, _)| *sheet == 0);
+        let all: Vec<&Declaration> = self
+            .declarations(&found[..own])
+            .chain(hints)
+            .chain(self.declarations(&found[own..]))
+            .chain(&inline)
+            .collect();
+        let (draft, vars) = self.draft(&all, parent);
+        let style = self.store(draft.finish(), vars, parent);
+        if reusable {
+            self.known.insert(inputs, style);
+        }
+        style
+    }
+
+    /// Style and text of `::before` (0) or `::after` (1), if the page sets its content.
+    fn pseudo(
+        &mut self,
+        which: usize,
+        with: &Matcher,
+        id: NodeId,
+        element: &Element,
+        parent: u32,
+    ) -> Option<(u32, Box<str>)> {
+        let found = self.matching(&self.pseudo_rules[which], with, id, element);
+        if found.is_empty() {
+            return None;
+        }
+        let all: Vec<&Declaration> = self.declarations(&found).collect();
+        let (draft, vars) = self.draft(&all, parent);
+        let Content::Value(value) = &draft.content else {
+            return None;
+        };
+        let text = content(value, element)?;
+        let style = draft.finish();
+        if style.display == Display::None {
+            return None;
+        }
+        Some((self.store(style, vars, parent), text.into()))
+    }
+}
+
+/// Text for a value of `content`, or `None` if there is no box.
+fn content(value: &str, element: &Element) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = value.trim();
+    if matches!(
+        rest.to_ascii_lowercase().as_str(),
+        "none" | "normal" | "unset" | "initial" | "inherit"
+    ) {
+        return None;
+    }
+    while let Some(first) = rest.chars().next() {
+        if matches!(first, '"' | '\'') {
+            let body = &rest[1..];
+            let end = string_end(body, first);
+            unescape(&body[..end], &mut out);
+            rest = body.get(end + 1..).unwrap_or("").trim_start();
+            continue;
+        }
+        // The part after the slash is read aloud, not shown.
+        if first == '/' {
+            break;
+        }
+        let end = find(rest, b" \t\r\n\"'").max(first.len_utf8());
+        let word = &rest[..end];
+        if let Some(name) = word.strip_prefix("attr(").and_then(|w| w.strip_suffix(')')) {
+            out.push_str(element.attr(name.trim()).unwrap_or(""));
+        }
+        out.push_str(match word {
+            "open-quote" => "“",
+            "close-quote" => "”",
+            // Pictures and counters are not supported here yet.
+            _ => "",
+        });
+        rest = rest[end..].trim_start();
+    }
+    Some(out)
+}
+
+fn string_end(text: &str, quote: char) -> usize {
+    let mut escaped = false;
+    text.find(|c| {
+        let ends = c == quote && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    })
+    .unwrap_or(text.len())
+}
+
+/// Resolves escapes such as `\2022` in a CSS string.
+fn unescape(text: &str, out: &mut String) {
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
+        if char != '\\' {
+            out.push(char);
+            continue;
+        }
+        let mut code = 0;
+        let mut digits = 0;
+        while digits < 6
+            && let Some(digit) = chars.peek().and_then(|c| c.to_digit(16))
+        {
+            code = code * 16 + digit;
+            digits += 1;
+            chars.next();
+        }
+        if digits > 0 {
+            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+            chars.next_if(char::is_ascii_whitespace);
+        } else if let Some(next) = chars.next().filter(|c| *c != '\n') {
+            out.push(next);
+        }
+    }
+}
+
+/// Computes the style of every node. `sheets` are the page's own stylesheets, in order.
+pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Styles {
+    let built_in = Stylesheet::parse(include_str!("ua.css"), viewport);
+    let sheets: Vec<&Stylesheet> = std::iter::once(&built_in).chain(sheets).collect();
+    let mut cascade = Cascade::new(sheets, viewport);
+    let matcher = Matcher::new(doc);
+    let mut index = vec![0; doc.len()];
+    let mut generated = HashMap::new();
+    // Parents are always created before their children.
+    for id in doc.ids() {
+        let Some(parent) = doc.parent(id) else {
+            continue;
+        };
+        let parent_style = index[parent.index()];
+        let hidden = cascade.list[parent_style as usize].display == Display::None;
+        let element = match doc.data(id) {
+            // Nothing inside a hidden element is shown, so it needs no style of its own.
+            NodeData::Element(element) if !hidden => element,
+            _ => {
+                index[id.index()] = parent_style;
+                continue;
+            }
+        };
+        let style = cascade.element(&matcher, id, element, parent_style);
+        index[id.index()] = style;
+        if parent == doc.root() {
+            cascade.units.rem = cascade.list[style as usize].font_size;
+        }
+        if cascade.list[style as usize].display != Display::None {
+            for which in 0..2 {
+                if let Some(found) = cascade.pseudo(which, &matcher, id, element, style) {
+                    generated.insert((id, which == 1), found);
+                }
+            }
+        }
+    }
+    cascade.list.shrink_to_fit();
+    Styles {
+        index,
+        list: cascade.list,
+        generated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Align, Color, Family, Float, LineHeight, Size, VerticalAlign};
+
+    const VIEW: Viewport = Viewport {
+        width: 1000.0,
+        height: 500.0,
+    };
+
+    fn styles(html: &str, css: &str) -> (Document, Styles) {
+        let doc = fang_html::parse(html);
+        let styles = compute(&doc, &[Stylesheet::parse(css, VIEW)], VIEW);
+        (doc, styles)
+    }
+
+    fn style(html: &str, css: &str, tag: &str) -> Style {
+        let (doc, styles) = styles(html, css);
+        styles.get(doc.find(tag).unwrap()).clone()
+    }
+
+    #[test]
+    fn follows_the_cascade() {
+        let html = "<p id=a class=b style='color:navy'>x";
+        let color = |css| style(html, css, "p").color;
+        assert_eq!(color(""), Color::rgb(0x80));
+        assert_eq!(color("p { color: red !important }"), Color::rgb(0xff0000));
+        let html = "<p id=a class=b>x";
+        let color = |css| style(html, css, "p").color;
+        assert_eq!(
+            color("#a{color:lime} .b{color:red} p{color:blue}"),
+            Color::rgb(0xff00)
+        );
+        assert_eq!(color("p{color:blue} p{color:red}"), Color::rgb(0xff0000));
+        assert_eq!(color("body{color:red}"), Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn resolves_relative_units() {
+        let found = style(
+            "<div><h1>x",
+            "div{font-size:20px} h1{margin:1em 5% 0 auto; font-size:1.5em; width:60vw}",
+            "h1",
+        );
+        assert_eq!(found.font_size, 30.0);
+        assert_eq!(found.margin.top, Size::Px(30.0));
+        assert_eq!(found.margin.right, Size::Percent(0.05));
+        assert_eq!(found.margin.left, Size::Auto);
+        assert_eq!(found.width, Size::Px(600.0));
+    }
+
+    #[test]
+    fn reads_shorthands() {
+        let found = style(
+            "<p>x",
+            "p{font:italic bold 20px/1.5 Arial, serif; border:2px solid rgb(1, 2, 3); \
+             background:url(x y.png) #eee; border-left:none}",
+            "p",
+        );
+        assert!(found.bold && found.italic);
+        assert_eq!((found.font_size, found.family), (20.0, Family::Sans));
+        assert_eq!(found.line_height, LineHeight::Times(1.5));
+        assert_eq!((found.border.top, found.border.left), (2.0, 0.0));
+        assert_eq!(found.border_color.top, Some(Color::rgb(0x010203)));
+        assert_eq!(found.background, Color::rgb(0xeeeeee));
+    }
+
+    #[test]
+    fn reads_borders_in_parts() {
+        let border = |css: &str| style("<p>x", &format!("p{{{css}}}"), "p").border;
+        // A width alone draws nothing, and a style alone is "medium".
+        assert_eq!(border("border-width:5px").top, 0.0);
+        assert_eq!(border("border-style:solid").top, 3.0);
+        let found = border("border-width:1px 2px; border-style:none solid");
+        assert_eq!((found.top, found.right), (0.0, 2.0));
+        assert_eq!(border("border:1px solid; border-top-width:0").top, 0.0);
+    }
+
+    #[test]
+    fn shares_equal_styles() {
+        let (_, found) = styles(&"<p>a <b>b</b>".repeat(500), "p:nth-child(odd){color:red}");
+        assert!(found.distinct() < 12);
+    }
+
+    #[test]
+    fn hides_and_links() {
+        assert_eq!(
+            style("<style>x</style>", "", "style").display,
+            Display::None
+        );
+        assert!(style("<a href=x>x", "", "a").underline);
+        assert!(!style("<a>x", "", "a").underline);
+    }
+
+    #[test]
+    fn attributes_are_weaker_than_rules() {
+        let html = "<table bgcolor=ff6600 width=85% cellpadding=3 border=1>\
+                    <tr><td width=50 align=right valign=top nowrap bgcolor=red>x";
+        let cell = style(html, "", "td");
+        assert_eq!(cell.background, Color::rgb(0xff0000));
+        assert_eq!((cell.width, cell.align), (Size::Px(50.0), Align::Right));
+        assert_eq!(cell.vertical_align, VerticalAlign::Top);
+        assert_eq!((cell.padding.left, cell.border.left), (Size::Px(3.0), 1.0));
+        assert!(!cell.white_space.wraps());
+        let table = style(html, "", "table");
+        assert_eq!(table.width, Size::Percent(0.85));
+        assert_eq!(table.background, Color::rgb(0xff6600));
+        // Even the weakest rule of the page wins.
+        let cell = style(html, "*{background:lime; padding:0}", "td");
+        assert_eq!(cell.background, Color::rgb(0xff00));
+        assert_eq!(cell.padding.left, Size::ZERO);
+
+        let font = style("<font color=#00f size=+2 face=Arial>x", "", "font");
+        assert_eq!((font.color, font.font_size), (Color::rgb(0xff), 24.0));
+        assert_eq!(font.family, Family::Sans);
+        assert_eq!(style("<img align=left>", "", "img").float, Float::Left);
+        style("<font size=99999999999 color=ğ><td colspan=x>", "", "font");
+    }
+
+    #[test]
+    fn center_moves_tables_but_not_their_text() {
+        let html = "<center><p><table><td>x";
+        assert!(style(html, "", "p").align_blocks);
+        assert_eq!(style(html, "", "td").align, Align::Left);
+    }
+
+    #[test]
+    fn uses_custom_properties() {
+        let css = ":root{--c:red; --w:calc(1px + 1px)} div{--c:blue} \
+                   p{color:var(--c); width:var(--w); height:var(--no); margin:var(--no, 3px)}";
+        let found = style("<div><p>x", css, "p");
+        assert_eq!(found.color, Color::rgb(0xff));
+        assert_eq!((found.width, found.height), (Size::Px(2.0), Size::Auto));
+        assert_eq!(found.margin.top, Size::Px(3.0));
+        assert_eq!(style("<p>x", css, "p").color, Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn makes_generated_text() {
+        let css = "p::before{content:'\\2022  a' attr(title) \"\\\"\"; color:red} \
+                   p::after{content:none} i::after{color:red} b:after{content:''}";
+        let (doc, found) = styles("<p title=T>x<i>y</i><b>z</b>", css);
+        let id = |tag| doc.find(tag).unwrap();
+        let (style, text) = found.before(id("p")).unwrap();
+        assert_eq!((style.color, text), (Color::rgb(0xff0000), "• aT\""));
+        assert!(found.after(id("p")).is_none());
+        assert!(found.after(id("i")).is_none());
+        assert_eq!(found.after(id("b")).unwrap().1, "");
+    }
+
+    #[test]
+    fn understands_inherit_and_initial() {
+        let css = "div{box-sizing:border-box; border:1px solid; color:red} \
+                   p{box-sizing:inherit; border:inherit; color:initial} a{color:inherit}";
+        let found = style("<div><p>x", css, "p");
+        assert!(found.border_box);
+        assert_eq!(found.color, Color::BLACK);
+        let link = style("<div><a href=x>x", css, "a");
+        assert_eq!(link.color, Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn survives_hostile_values() {
+        for css in [
+            "p{width:calc(1px/0); line-height:nan; opacity:inf; z-index:1e99; order:-1e99}",
+            "p{flex:nan inf 1px; grid-area:1/2/3/4/5; grid-template:'a' / ; aspect-ratio:0/0}",
+            "p{margin:1px 2px 3px 4px 5px; border:ğ; font:; content:'\\}",
+            "p{grid-template-columns:repeat(9999999,repeat(9999,1px)); inset:; gap:}",
+            "p::before{content:\\} p::after{content:'\\ffffffff",
+        ] {
+            let found = style("<p>x", css, "p");
+            assert!(found.opacity.is_finite());
+        }
+    }
+}

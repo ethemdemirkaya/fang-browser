@@ -124,11 +124,13 @@ impl Flow<'_> {
                 NodeData::Text(text) => self.text(child, text),
                 NodeData::Element(element) => match self.styles.get(child).display {
                     Display::None => {}
-                    Display::Block | Display::ListItem => {
+                    display if display.is_inline() || display == Display::TableCell => {
+                        self.inline(child, &element.name);
+                    }
+                    _ => {
                         self.end_line(id);
                         self.block(child);
                     }
-                    Display::Inline => self.inline(child, &element.name),
                 },
                 NodeData::Document | NodeData::Comment(_) => {}
             }
@@ -270,7 +272,7 @@ impl Flow<'_> {
         if style.background.a > 0 {
             put(rect, style.background);
         }
-        let color = style.border_color.unwrap_or(style.color);
+        let colors = style.border_color;
         let border = style.border;
         let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
         if border.top > 0.0 {
@@ -279,7 +281,7 @@ impl Flow<'_> {
                     height: border.top,
                     ..rect
                 },
-                color,
+                colors.top.unwrap_or(style.color),
             );
         }
         if border.right > 0.0 {
@@ -289,7 +291,7 @@ impl Flow<'_> {
                     width: border.right,
                     ..rect
                 },
-                color,
+                colors.right.unwrap_or(style.color),
             );
         }
         if border.bottom > 0.0 {
@@ -299,7 +301,7 @@ impl Flow<'_> {
                     height: border.bottom,
                     ..rect
                 },
-                color,
+                colors.bottom.unwrap_or(style.color),
             );
         }
         if border.left > 0.0 {
@@ -308,7 +310,7 @@ impl Flow<'_> {
                     width: border.left,
                     ..rect
                 },
-                color,
+                colors.left.unwrap_or(style.color),
             );
         }
     }
@@ -331,7 +333,7 @@ impl Flow<'_> {
     fn text(&mut self, id: NodeId, text: &str) {
         let style = self.styles.get(id);
         let font = font(style);
-        if style.pre {
+        if style.white_space.keeps_spaces() {
             let mut lines = text.split('\n').peekable();
             while let Some(line) = lines.next() {
                 let line = line.trim_end_matches('\r').replace('\t', "        ");

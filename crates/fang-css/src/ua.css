@@ -1,15 +1,30 @@
 address, article, aside, blockquote, body, center, dd, details, dialog, div, dl, dt, fieldset,
 figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hr, html, legend, main, menu,
-nav, ol, optgroup, option, p, pre, search, section, summary, table, tbody, tfoot, thead, tr, ul,
-caption { display: block }
+nav, ol, optgroup, option, p, pre, search, section, summary, ul { display: block }
 area, base, datalist, head, link, meta, noembed, noframes, param, script, style, template, title,
-select, textarea, svg, iframe, audio, video, canvas, object, [hidden] { display: none }
+select, textarea, svg, iframe, audio, video, canvas, object, dialog:not([open]),
+input[type=hidden], [hidden] { display: none }
 li { display: list-item }
+table { display: table; box-sizing: border-box; border-spacing: 2px }
+thead { display: table-header-group; vertical-align: middle }
+tbody { display: table-row-group; vertical-align: middle }
+tfoot { display: table-footer-group; vertical-align: middle }
+tr { display: table-row; vertical-align: inherit }
+td, th { display: table-cell; vertical-align: inherit; padding: 1px }
+table > tr { vertical-align: middle }
+col { display: table-column }
+colgroup { display: table-column-group }
+caption { display: table-caption; text-align: -webkit-center }
+button { display: inline-block; text-align: center }
 body { margin: 8px }
 p, dl, blockquote, figure, pre, ul, ol, menu { margin-top: 1em; margin-bottom: 1em }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
 dd { margin-left: 40px }
 ul, ol, menu { padding-left: 40px }
+ul { list-style-type: disc }
+ol { list-style-type: decimal }
+ul ul, ol ul { list-style-type: circle }
+ul ul ul, ul ol ul, ol ul ul, ol ol ul { list-style-type: square }
 ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0 }
 h1 { font-size: 2em; margin: .67em 0; font-weight: bold }
 h2 { font-size: 1.5em; margin: .83em 0; font-weight: bold }
@@ -18,11 +33,15 @@ h4 { margin: 1.33em 0; font-weight: bold }
 h5 { font-size: .83em; margin: 1.67em 0; font-weight: bold }
 h6 { font-size: .67em; margin: 2.33em 0; font-weight: bold }
 b, strong, th { font-weight: bold }
+th { text-align: -webkit-center }
 i, em, cite, var, dfn, address { font-style: italic }
-small { font-size: .83em }
+small, sub, sup { font-size: .83em }
+sub { vertical-align: sub }
+sup { vertical-align: super }
 code, kbd, samp, tt, pre { font-family: monospace }
 pre { white-space: pre }
-center { text-align: center }
+nobr { white-space: nowrap }
+center { text-align: -webkit-center }
 a:link { color: #0000ee; text-decoration: underline }
 u, ins { text-decoration: underline }
-hr { margin: .5em 0; border-top: 1px solid gray }
+hr { margin: .5em auto; border-top: 1px solid gray }
