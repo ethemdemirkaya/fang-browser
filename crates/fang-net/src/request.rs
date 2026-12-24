@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::site::{self, Site};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const MB: u64 = 1024 * 1024;
@@ -73,6 +73,8 @@ pub struct Request {
     /// Replaces the limit of [`Kind::max_body`].
     pub max_body: Option<u64>,
     pub cancel: Cancel,
+    /// Number of the page that needs this, for the guard. 0 if it is for no page.
+    pub page: u64,
 }
 
 impl Request {
@@ -93,6 +95,7 @@ impl Request {
             timeout: Duration::from_secs(60),
             max_body: None,
             cancel: Cancel::default(),
+            page: 0,
         }
     }
 
@@ -276,7 +279,11 @@ pub(crate) fn check_url(url: &Url) -> Result<()> {
 /// Stops requests from another thread. One token can serve all requests of a page.
 /// Requests look at it many times a second, so they stop soon but not at once.
 #[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel {
+    stopped: Arc<AtomicBool>,
+    /// The server has to start its answer until then, unless the limit was lifted.
+    limit: Option<(Instant, Arc<AtomicBool>)>,
+}
 
 impl Cancel {
     pub fn new() -> Self {
@@ -285,16 +292,45 @@ impl Cancel {
 
     /// Stops all running requests with this token, and refuses new ones.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    /// The same token for a request that gives up when there is no answer in this time.
+    pub(crate) fn within(&self, time: Duration) -> Self {
+        Self {
+            stopped: self.stopped.clone(),
+            limit: Some((Instant::now() + time, Arc::default())),
+        }
+    }
+
+    /// The same token without a limit.
+    pub(crate) fn without_limit(&self) -> Self {
+        Self {
+            stopped: self.stopped.clone(),
+            limit: None,
+        }
+    }
+
+    /// The server answers, so the rest may take longer.
+    pub(crate) fn lift_limit(&self) {
+        if let Some((_, lifted)) = &self.limit {
+            lifted.store(true, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn check(&self) -> Result<()> {
         if self.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        if let Some((end, lifted)) = &self.limit
+            && !lifted.load(Ordering::Relaxed)
+            && Instant::now() >= *end
+        {
+            return Err(Error::Timeout);
         }
         Ok(())
     }

@@ -68,11 +68,13 @@ pub(crate) struct Context<'a> {
     navigation: bool,
     safe: bool,
     http: bool,
+    /// Replaces the policy of the jar.
+    policy: Option<CookiePolicy>,
 }
 
 impl<'a> Context<'a> {
     /// `cross_site` is set after a redirect through another site.
-    pub fn of(request: &'a Request, cross_site: bool) -> Self {
+    pub fn of(request: &'a Request, cross_site: bool, policy: Option<CookiePolicy>) -> Self {
         let site = Site::of(&request.url);
         let top = request.top_site();
         let initiator = request.initiator.as_ref().map(Site::of);
@@ -83,6 +85,7 @@ impl<'a> Context<'a> {
             navigation: request.kind == Kind::Document,
             safe: request.is_safe(),
             http: true,
+            policy,
         }
     }
 
@@ -96,6 +99,7 @@ impl<'a> Context<'a> {
             navigation: false,
             safe: true,
             http: false,
+            policy: None,
         }
     }
 
@@ -244,14 +248,26 @@ impl CookieJar {
         (!header.is_empty()).then_some(header)
     }
 
-    /// Handles one `Set-Cookie` line.
-    pub(crate) fn store(&self, context: &Context, line: &str, now: u64) {
+    /// Handles one `Set-Cookie` line. Returns `false` if the policy does not allow it.
+    pub(crate) fn store(&self, context: &Context, line: &str, now: u64) -> bool {
         let mut state = self.state();
-        if state.allows(context)
-            && let Some(cookie) = parse(context, line, now)
-        {
+        if !state.allows(context) {
+            return false;
+        }
+        if let Some(cookie) = parse(context, line, now) {
             state.put(cookie, context.http, now);
         }
+        true
+    }
+
+    /// The domains of all sites that have something here, also through third parties.
+    pub fn domains(&self) -> std::collections::BTreeSet<String> {
+        let state = self.state();
+        let cookies = state.cookies.iter().map(|cookie| match &cookie.partition {
+            Some(site) => site.split_once("://").map_or("", |(_, host)| host),
+            None => registrable(&cookie.domain).unwrap_or(&cookie.domain),
+        });
+        cookies.map(str::to_owned).collect()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -261,7 +277,7 @@ impl CookieJar {
 
 impl State {
     fn allows(&self, context: &Context) -> bool {
-        match self.policy {
+        match context.policy.unwrap_or(self.policy) {
             CookiePolicy::PartitionThirdParty => true,
             CookiePolicy::BlockThirdParty => context.partition.is_none(),
             CookiePolicy::BlockAll => false,
@@ -510,11 +526,11 @@ mod tests {
     }
 
     fn set(jar: &CookieJar, request: &Request, line: &str) {
-        jar.store(&Context::of(request, false), line, NOW);
+        jar.store(&Context::of(request, false, None), line, NOW);
     }
 
     fn sent(jar: &CookieJar, request: &Request) -> String {
-        jar.header(&Context::of(request, false), NOW)
+        jar.header(&Context::of(request, false, None), NOW)
             .unwrap_or_default()
     }
 

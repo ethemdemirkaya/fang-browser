@@ -30,6 +30,8 @@ pub enum Error {
     InsecureForm,
     /// The guard of the client refused this address.
     Blocked,
+    /// The guard only allows secure connections here.
+    Insecure,
     Cancelled,
     /// The server broke the rules of HTTP.
     Protocol(String),
@@ -71,6 +73,7 @@ impl fmt::Display for Error {
                 f.write_str("The server wanted to send the form on without protection")
             }
             Self::Blocked => f.write_str("The request was blocked"),
+            Self::Insecure => f.write_str("The site has no secure connection"),
             Self::Cancelled => f.write_str("Loading was stopped"),
             Self::Protocol(why) => write!(f, "The server sent a broken answer: {why}"),
             Self::Io(why) => write!(f, "The connection broke: {why}"),

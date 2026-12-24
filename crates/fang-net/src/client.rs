@@ -6,6 +6,7 @@ use crate::cookie::{Context, CookieJar, CookiePolicy};
 use crate::date;
 use crate::error::{Error, Result};
 use crate::h2;
+use crate::hsts::Hsts;
 use crate::http::{self, Headers, Parts};
 use crate::pool::{Connection, Key, Pool, PoolLimits, Slot, Turn};
 use crate::request::{Cancel, Kind, Request, check_url};
@@ -62,6 +63,14 @@ pub struct Partial<'a> {
 /// Looks at every address before anything is sent to it, also after redirects.
 pub trait Guard: Send + Sync {
     fn check(&self, request: &Request) -> Verdict;
+
+    /// The rule for the cookies of this request. Nothing means the rule of the cookie jar.
+    fn cookies(&self, _request: &Request) -> Option<CookiePolicy> {
+        None
+    }
+
+    /// The server wanted to set cookies, but the rule did not allow it.
+    fn cookies_refused(&self, _request: &Request) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +79,11 @@ pub enum Verdict {
     Block,
     /// Load this address instead. It is not checked again.
     Replace(Url),
+    /// Like `Replace`, but nobody knows if a server is there. The request ends with
+    /// [`Error::Timeout`] when no answer starts within [`Config::try_time`].
+    Try(Url),
+    /// Nothing may be sent, because everybody on the way could read and change it.
+    Insecure,
 }
 
 pub struct Config {
@@ -82,6 +96,8 @@ pub struct Config {
     pub cache_dir: Option<PathBuf>,
     /// How long a connection from [`Client::preconnect`] waits for a request.
     pub early_time: Duration,
+    /// How long to wait for an answer after [`Verdict::Try`].
+    pub try_time: Duration,
 }
 
 impl Default for Config {
@@ -93,6 +109,7 @@ impl Default for Config {
             cache: 8 * 1024 * 1024,
             cache_dir: None,
             early_time: Duration::from_secs(10),
+            try_time: Duration::from_secs(3),
         }
     }
 }
@@ -106,12 +123,14 @@ struct Inner {
     pool: Pool,
     guard: Option<Arc<dyn Guard>>,
     cookies: CookieJar,
+    hsts: Hsts,
     cache: Cache,
     /// Newest last.
     tls: Mutex<Vec<(Site, Arc<ClientConfig>)>>,
     /// By host and port, newest last.
     certificates: Mutex<Vec<(String, Certificate)>>,
     early_time: Duration,
+    try_time: Duration,
     /// Connections that are being opened early right now.
     early: Mutex<Vec<Key>>,
 }
@@ -141,10 +160,12 @@ impl Client {
             pool: Pool::new(config.pool),
             guard: config.guard,
             cookies: CookieJar::new(config.cookies),
+            hsts: Hsts::default(),
             cache: Cache::new(config.cache, config.cache_dir),
             tls: Mutex::default(),
             certificates: Mutex::default(),
             early_time: config.early_time,
+            try_time: config.try_time,
             early: Mutex::default(),
         }))
     }
@@ -176,9 +197,24 @@ impl Client {
         &self.0.cookies
     }
 
+    /// Hosts that only want secure connections.
+    pub fn hsts(&self) -> &Hsts {
+        &self.0.hsts
+    }
+
+    /// The address to use for a page whose host only wants secure connections.
+    fn secure(&self, request: &Request) -> Option<Url> {
+        let page = request.kind == Kind::Document;
+        page.then(|| self.0.hsts.upgrade(&request.url, date::now()))?
+    }
+
     fn follow(&self, hop: &mut Hop) -> Result<Response> {
         for _ in 0..=MAX_REDIRECTS {
             hop.request.check()?;
+            hop.request.cancel = hop.request.cancel.without_limit();
+            if let Some(url) = self.secure(&hop.request) {
+                hop.go_to(url);
+            }
             match self.0.guard.as_ref().map(|guard| guard.check(&hop.request)) {
                 None | Some(Verdict::Allow) => {}
                 Some(Verdict::Block) => return Err(Error::Blocked),
@@ -186,12 +222,25 @@ impl Client {
                     hop.go_to(url);
                     hop.request.check()?;
                 }
+                Some(Verdict::Try(url)) => {
+                    hop.go_to(url);
+                    hop.request.check()?;
+                    hop.request.cancel = hop.request.cancel.within(self.0.try_time);
+                }
+                Some(Verdict::Insecure) => return Err(Error::Insecure),
             }
             // Only now, because the guard can turn http into https.
             hop.request.check_mixed()?;
             hop.request.check_body(hop.was_secure)?;
             hop.was_secure |= hop.request.url.scheme() == "https";
             let parts = self.load(hop)?;
+            // Only pages count. As a picture on other sites, a host could store a number in
+            // this list and know the person again.
+            if hop.request.kind == Kind::Document
+                && let Some(line) = http::header(&parts.headers, "strict-transport-security")
+            {
+                self.0.hsts.store(&hop.request.url, line, date::now());
+            }
             let next = match parts.status {
                 301 | 302 | 303 | 307 | 308 => http::header(&parts.headers, "location"),
                 _ => None,
@@ -250,17 +299,23 @@ impl Client {
     fn exchange(&self, hop: &Hop, mut headers: Headers) -> Result<Parts> {
         let request = &hop.request;
         let key = Key::new(&request.url, request.top_site());
+        let guard = self.0.guard.as_ref();
+        let policy = guard.and_then(|guard| guard.cookies(request));
         if request.credentials {
-            let context = Context::of(request, hop.cross_site);
+            let context = Context::of(request, hop.cross_site, policy);
             if let Some(cookies) = self.0.cookies.header(&context, date::now()) {
                 headers.push(("Cookie".into(), cookies));
             }
         }
         let parts = self.transfer(hop, &key, &headers)?;
         if request.credentials {
-            let context = Context::of(request, hop.cross_site);
+            let context = Context::of(request, hop.cross_site, policy);
+            let mut refused = false;
             for line in http::all(&parts.headers, "set-cookie") {
-                self.0.cookies.store(&context, line, date::now());
+                refused |= !self.0.cookies.store(&context, line, date::now());
+            }
+            if let Some(guard) = guard.filter(|_| refused) {
+                guard.cookies_refused(request);
             }
         }
         Ok(parts)
@@ -369,10 +424,14 @@ impl Client {
         if request.check().is_err() {
             return;
         }
+        request.page = 0;
+        if let Some(url) = self.secure(&request) {
+            request.go_to(url);
+        }
         match self.0.guard.as_ref().map(|guard| guard.check(&request)) {
             None | Some(Verdict::Allow) => {}
-            Some(Verdict::Block) => return,
-            Some(Verdict::Replace(url)) => request.go_to(url),
+            Some(Verdict::Block | Verdict::Insecure) => return,
+            Some(Verdict::Replace(url) | Verdict::Try(url)) => request.go_to(url),
         }
         let key = Key::new(&request.url, request.top_site());
         if request.check().is_err() || request.check_mixed().is_err() || self.0.pool.has(&key) {
@@ -459,9 +518,12 @@ impl Client {
         self.0.cache.size()
     }
 
-    /// Forgets the cookies, files and connections of a site.
+    /// Forgets the cookies, files, connections and security rules of a site.
     pub fn clear_site(&self, url: &Url) {
         self.0.cookies.clear_site(url);
+        let host = url.host_str().unwrap_or("");
+        let domain = crate::site::registrable(host).unwrap_or(host);
+        self.0.hsts.clear_domain(domain);
         for scheme in ["http", "https"] {
             let mut url = url.clone();
             if url.set_scheme(scheme).is_ok() {
@@ -486,6 +548,7 @@ fn utf8(text: &str) -> String {
 impl Hop<'_> {
     /// Shows a piece of the final answer, not of redirects.
     fn show(&self, status: u16, headers: &Headers, body: &[u8]) {
+        self.request.cancel.lift_limit();
         if !(300..400).contains(&status) {
             (self.watch.borrow_mut())(Partial {
                 url: &self.request.url,

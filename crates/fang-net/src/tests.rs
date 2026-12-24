@@ -616,3 +616,103 @@ fn talks_http2_with_real_servers() {
         assert_eq!(client.idle_connections(), 1, "{url}");
     }
 }
+
+/// Sends every page to another address first, and has its own rule for cookies.
+struct Trier(Url, CookiePolicy, AtomicUsize);
+
+impl Guard for Trier {
+    fn check(&self, request: &Request) -> Verdict {
+        match request.url.path() {
+            "/first" => Verdict::Try(self.0.clone()),
+            "/plain" => Verdict::Insecure,
+            _ => Verdict::Allow,
+        }
+    }
+
+    fn cookies(&self, _: &Request) -> Option<CookiePolicy> {
+        Some(self.1)
+    }
+
+    fn cookies_refused(&self, request: &Request) {
+        self.2.fetch_add(request.page as usize, Ordering::SeqCst);
+    }
+}
+
+fn trier(url: Url, policy: CookiePolicy) -> (Client, Arc<Trier>) {
+    let guard = Arc::new(Trier(url, policy, AtomicUsize::new(0)));
+    let client = Client::new(Config {
+        guard: Some(guard.clone()),
+        try_time: Duration::from_millis(300),
+        ..Config::default()
+    });
+    (client, guard)
+}
+
+#[test]
+fn waits_only_a_short_time_for_a_guess() {
+    // Accepts connections and never says anything.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let guess = format!("https://{}/", silent.local_addr().unwrap());
+    let (client, _) = trier(Url::parse(&guess).unwrap(), CookiePolicy::BlockAll);
+    let server = Server::start(|_| ok("", "x"));
+    let start = Instant::now();
+    let request = Request::page(server.at("/first"));
+    assert_eq!(client.send(&request).unwrap_err(), Error::Timeout);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // The limit is only for the guess.
+    assert!(client.send(&Request::page(server.url.clone())).is_ok());
+    let plain = Request::page(server.at("/plain"));
+    assert_eq!(client.send(&plain).unwrap_err(), Error::Insecure);
+    assert_eq!(server.seen().len(), 1);
+}
+
+#[test]
+fn a_slow_body_is_no_reason_to_give_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 4096]);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na");
+        std::thread::sleep(Duration::from_millis(600));
+        let _ = stream.write_all(b"b");
+    });
+    let slow = Url::parse(&slow).unwrap();
+    let (client, _) = trier(slow.clone(), CookiePolicy::BlockAll);
+    let request = Request::page(slow.join("/first").unwrap());
+    assert_eq!(client.send(&request).unwrap().body, b"ab");
+}
+
+#[test]
+fn the_guard_decides_about_cookies() {
+    let server = Server::start(|_| ok("Set-Cookie: a=1\r\nSet-Cookie: b=1\r\n", ""));
+    for (policy, sent, refused) in [
+        (CookiePolicy::BlockAll, 0, 21),
+        (CookiePolicy::BlockThirdParty, 1, 7),
+        (CookiePolicy::PartitionThirdParty, 1, 0),
+    ] {
+        let (client, guard) = trier(server.url.clone(), policy);
+        let page = Request {
+            page: 7,
+            cache: CacheMode::Off,
+            ..Request::page(server.url.clone())
+        };
+        client.send(&page).unwrap();
+        let before = server.seen().len();
+        let top = Url::parse("http://a.test/").unwrap();
+        let foreign = Request {
+            top: Some(top),
+            kind: Kind::Image,
+            ..page.clone()
+        };
+        client.send(&foreign).unwrap();
+        client.send(&page).unwrap();
+        let seen = server.seen();
+        let with = seen[before..]
+            .iter()
+            .filter(|r| r.contains("Cookie: a=1; b=1"));
+        assert_eq!(with.count(), sent, "{policy:?}");
+        // The page asks twice, and the picture once.
+        assert_eq!(guard.2.load(Ordering::SeqCst), refused, "{policy:?}");
+    }
+}
