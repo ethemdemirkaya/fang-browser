@@ -293,6 +293,8 @@ impl Loader {
     ) -> Result<Response, Error> {
         self.client.send(&Request {
             page: page.id(),
+            // Another site only learns that somebody wants its font.
+            credentials: kind != Kind::Font || url.origin() == top.origin(),
             cache,
             cancel: cancel.clone(),
             ..Request::resource(kind, url, top)
@@ -617,7 +619,7 @@ mod tests {
             paths.lock().unwrap().push(path.to_owned());
             "text".into()
         });
-        let loader = Loader::with_rules("/banner/*$image\n");
+        let loader = Loader::with_rules("/banner/*$image\n||fonts.test^$font\n");
         let top = Url::parse(&site).unwrap();
         let (log, other) = (loader.shields.start_page(), loader.shields.start_page());
         let load = |path: &str| {
@@ -631,7 +633,13 @@ mod tests {
         assert!(load("/banner/1").is_err());
         assert!(load("/banner/1").is_err());
         assert!(load("/picture").is_ok());
-        assert_eq!((log.count(), other.count()), (2, 0));
+        let font = |url: &str| {
+            let (url, cancel) = (Url::parse(url).unwrap(), Cancel::default());
+            loader.resource(Kind::Font, url, (&top, &log), &cancel, CacheMode::Off)
+        };
+        let blocked = font("https://fonts.test/a.woff2");
+        assert!(matches!(blocked, Err(Error::Blocked)), "{blocked:?}");
+        assert_eq!((log.count(), other.count()), (3, 0));
         let off = SiteRules {
             off: true,
             ..SiteRules::default()
