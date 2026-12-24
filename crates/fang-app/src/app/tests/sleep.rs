@@ -312,6 +312,26 @@ fn entered_text_and_sent_forms_stay_awake() {
 }
 
 #[test]
+fn an_address_with_a_password_is_not_sent_again() {
+    let site = serve_all(|asked| {
+        let html = "200 OK\r\nContent-Type: text/html";
+        let form = "<style>* { margin: 0 } input, button { display: block; height: 30px }</style>\
+            <form action=/in><input type=password name=p value=x><button>Go</button></form>";
+        (html.into(), format!("<title>{}</title>{form}", asked.path))
+    });
+    let dir = TempDir::new();
+    let mut browser = Browser::with_tabs(&dir, &site, &["/login", "/b"]);
+    let top = browser.app.top();
+    browser.click(browser.tab(0), Button::Left);
+    browser.click((10.0, top + 45.0), Button::Left);
+    assert_eq!(browser.address(), format!("{site}/in?p=x"));
+    assert!(browser.app.tabs.current().is_secret());
+    browser.click(browser.tab(1), Button::Left);
+    browser.wait(600 * MINUTE);
+    assert_eq!(browser.states(), "pp");
+}
+
+#[test]
 fn a_sleeping_site_is_not_forgotten() {
     if !alone() {
         return;

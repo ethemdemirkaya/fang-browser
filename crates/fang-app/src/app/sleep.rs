@@ -69,6 +69,8 @@ impl App {
             // What was typed would be lost, and the answer to a form would need it once more.
             && !tab.loaded.as_ref().is_some_and(|page| page.has_input())
             && !tab.would_send()
+            // Waking up must not send a password that nobody entered again.
+            && !tab.is_secret()
             && !tab.url().is_some_and(|url| self.keeps_awake(url))
     }
 
