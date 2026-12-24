@@ -2,8 +2,10 @@
 //! be able to do. The same attempts also run without the sandbox, to prove that they would
 //! work there. Not a normal test, because the first thread of the program has to be ours.
 
-use fang_sandbox::message::MAX_SIDE;
-use fang_sandbox::{Canvas, Frame, Mode, Started, lock_down, memory, pipes, start};
+use fang_sandbox::message::{FileHandle, MAX_SIDE};
+use fang_sandbox::{
+    Canvas, Frame, Mode, SharedFile, Started, lock_down, memory, pipes, share_file, start,
+};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,8 +19,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile,
+    PAGE_EXECUTE_READWRITE, VirtualAlloc,
 };
+use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -48,6 +52,10 @@ fn main() -> ExitCode {
     for (name, test) in [
         ("takes_all_rights_away", takes_all_rights_away as fn()),
         ("shares_pixels", shares_pixels),
+        (
+            "shares_files_only_for_reading",
+            shares_files_only_for_reading,
+        ),
         ("ends_with_its_owner", ends_with_its_owner),
         ("limits_memory", limits_memory),
         ("starts_reliably", starts_reliably),
@@ -102,6 +110,36 @@ fn page(task: &str, from: File, mut to: File) {
             .unwrap();
             canvas.pixels().copy_from_slice(&[1, 2, 3, 4, 5, 6]);
             writeln!(to, "painted").unwrap();
+        }
+        "read-file" => {
+            for line in BufReader::new(from).lines().map(Result::unwrap) {
+                let (handle, length) = line.split_once(' ').unwrap();
+                let file = FileHandle {
+                    handle: handle.parse().unwrap(),
+                    length: length.parse().unwrap(),
+                };
+                let raw = file.handle as usize as *mut c_void;
+                let refused = [FILE_MAP_WRITE, FILE_MAP_READ | FILE_MAP_EXECUTE].map(|access| {
+                    // SAFETY: the handle is valid until `open` takes it over.
+                    unsafe { MapViewOfFile(raw, access, 0, 0, 0) }
+                        .Value
+                        .is_null()
+                });
+                let file = SharedFile::open(file).unwrap();
+                let bytes: &[u8] = file.as_ref();
+                let mut name = [0; 300];
+                // SAFETY: the buffer has the given size.
+                let has_name = unsafe {
+                    K32GetMappedFileNameW(
+                        GetCurrentProcess(),
+                        bytes.as_ptr().cast(),
+                        name.as_mut_ptr(),
+                        name.len() as u32,
+                    )
+                } > 0;
+                let text = str::from_utf8(bytes).unwrap();
+                writeln!(to, "{text} {refused:?} {has_name}").unwrap();
+            }
         }
         "hang" => loop {
             std::hint::spin_loop();
@@ -269,6 +307,36 @@ fn shares_pixels() {
     assert_eq!(row, [4, 5, 6, 0, 0]);
     frame.read_row(2, &mut row);
     assert_eq!(row, [4, 5, 6, 0, 0], "there is no such row");
+}
+
+fn shares_files_only_for_reading() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shared.txt");
+    fs::write(&path, "content").unwrap();
+    let file = File::open(&path).unwrap();
+    let mut started = begin("read-file", Mode::Locked);
+    let mut from = BufReader::new(started.from).lines().map(Result::unwrap);
+    assert_eq!(from.next().as_deref(), Some("ready"));
+    // A page could learn the name of the person from the path of a file.
+    for private in [false, true] {
+        let given = share_file(&file, private, Some(&started.process)).unwrap();
+        writeln!(started.to, "{} {}", given.handle, given.length).unwrap();
+        let answer = from.next().unwrap();
+        if private {
+            // It may write to a copy, because nobody else has that one.
+            assert!(
+                answer.starts_with("content ") && answer.ends_with(" false"),
+                "{answer}"
+            );
+        } else {
+            assert_eq!(answer, "content [true, true] true");
+        }
+    }
+    let empty = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty.txt");
+    let empty = File::create_new(&empty)
+        .or_else(|_| File::open(&empty))
+        .unwrap();
+    assert!(share_file(&empty, false, None).is_err());
+    assert!(share_file(&empty, true, None).is_err());
 }
 
 /// Waits until the pipe breaks, which happens when the process has ended.

@@ -46,6 +46,13 @@ pub struct FrameHandle {
     pub height: u32,
 }
 
+/// A file as shared memory. The handle already belongs to the page process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHandle {
+    pub handle: u64,
+    pub length: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wanted {
     Style,
