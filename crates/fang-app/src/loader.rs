@@ -12,9 +12,17 @@ use std::{fs, io};
 /// The authors of the lists ask people not to download them more often.
 const LIST_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 
+/// Files of visited sites on disk, in bytes.
+const CACHE: usize = 256 << 20;
+
 /// Shared by all tabs.
 static SHARED: LazyLock<Loader> = LazyLock::new(|| {
-    let loader = Loader::new();
+    let config = Config {
+        cache: CACHE,
+        cache_dir: rules_file().map(|file| file.with_file_name("cache")),
+        ..Config::default()
+    };
+    let loader = Loader::with(config);
     if let Some(data) = rules_file().and_then(|file| fs::read(file).ok()) {
         // Rules of another version are refused and downloaded again.
         let _ = loader.shields.restore(&data);
@@ -58,11 +66,16 @@ impl Guard for ShieldGuard {
 }
 
 impl Loader {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with(Config::default())
+    }
+
+    fn with(config: Config) -> Self {
         let shields = Arc::new(Shields::default());
         let client = Client::new(Config {
             guard: Some(Arc::new(ShieldGuard(shields.clone()))),
-            ..Config::default()
+            ..config
         });
         Self { client, shields }
     }

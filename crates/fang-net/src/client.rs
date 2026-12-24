@@ -13,6 +13,7 @@ use crate::stream;
 use rustls::ClientConfig;
 use std::cell::RefCell;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use url::Url;
@@ -66,8 +67,10 @@ pub struct Config {
     pub pool: PoolLimits,
     pub guard: Option<Arc<dyn Guard>>,
     pub cookies: CookiePolicy,
-    /// In bytes. Zero turns the cache off.
+    /// Size of the cache in bytes. Zero turns it off.
     pub cache: usize,
+    /// A folder for the cache. Without one it is in memory, as private windows need it.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -77,6 +80,7 @@ impl Default for Config {
             guard: None,
             cookies: CookiePolicy::default(),
             cache: 8 * 1024 * 1024,
+            cache_dir: None,
         }
     }
 }
@@ -118,7 +122,7 @@ impl Client {
             pool: Pool::new(config.pool),
             guard: config.guard,
             cookies: CookieJar::new(config.cookies),
-            cache: Cache::new(config.cache),
+            cache: Cache::new(config.cache, config.cache_dir),
             tls: Mutex::default(),
         }))
     }
@@ -322,7 +326,7 @@ impl Client {
         self.0.cache.clear();
     }
 
-    /// Bytes in the cache.
+    /// Bytes in the cache. Slow when it is on disk.
     pub fn cache_size(&self) -> usize {
         self.0.cache.size()
     }

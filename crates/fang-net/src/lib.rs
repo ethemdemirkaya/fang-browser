@@ -4,6 +4,7 @@ mod cache;
 mod client;
 mod cookie;
 mod date;
+mod disk;
 mod error;
 mod h2;
 mod hpack;

@@ -557,6 +557,7 @@ dependencies = [
 name = "fang-net"
 version = "0.0.1"
 dependencies = [
+ "aws-lc-rs",
  "brotli-decompressor",
  "flate2",
  "psl",

@@ -1,12 +1,14 @@
-//! An HTTP cache in memory with a strict size limit.
+//! An HTTP cache in memory or on disk with a strict size limit.
 //!
 //! Every top-level site has its own part. Otherwise a page could measure what a person
 //! visited before by how fast a file loads.
 
 use crate::date;
+use crate::disk::Disk;
 use crate::http::{self, Headers, Parts};
 use crate::request::Request;
 use crate::site::Site;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// One file may use this part of the cache.
@@ -27,21 +29,21 @@ pub enum CacheMode {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Key {
-    top: Site,
-    url: String,
+pub(crate) struct Key {
+    pub top: Site,
+    pub url: String,
     /// Answers for a request with cookies can be personal.
-    credentials: bool,
+    pub credentials: bool,
 }
 
 #[derive(Debug)]
 pub(crate) struct Entry {
-    key: Key,
+    pub key: Key,
     /// The request headers that the answer depends on, with the values they had.
-    vary: Vec<(String, Option<String>)>,
-    headers: Headers,
-    body: Box<[u8]>,
-    fresh_until: u64,
+    pub vary: Vec<(String, Option<String>)>,
+    pub headers: Headers,
+    pub body: Box<[u8]>,
+    pub fresh_until: u64,
 }
 
 impl Entry {
@@ -81,6 +83,8 @@ impl Entry {
 pub(crate) struct Cache {
     limit: usize,
     state: Mutex<State>,
+    /// Used instead of `state` if there is one.
+    disk: Option<Disk>,
 }
 
 #[derive(Default)]
@@ -91,10 +95,11 @@ struct State {
 }
 
 impl Cache {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, dir: Option<PathBuf>) -> Self {
         Self {
             limit,
             state: Mutex::default(),
+            disk: dir.map(|dir| Disk::new(dir, limit as u64)),
         }
     }
 
@@ -104,10 +109,10 @@ impl Cache {
             return None;
         }
         let key = key(request);
-        let mut state = self.state();
-        let at = state.entries.iter().position(|entry| entry.key == key)?;
-        let entry = state.entries.remove(at);
-        state.entries.push(entry.clone());
+        let entry = match &self.disk {
+            Some(disk) => Arc::new(disk.get(&key)?),
+            None => self.state().find(&key)?,
+        };
         let same = entry
             .vary
             .iter()
@@ -123,7 +128,7 @@ impl Cache {
         if !request.is_safe() {
             // The server was changed, so what we know about this address is old.
             if parts.status < 400 {
-                self.state().remove(&request.url);
+                self.forget(request);
             }
             return;
         }
@@ -132,18 +137,17 @@ impl Cache {
             return;
         }
         let key = key(request);
-        self.state().retain(|entry| entry.key != key);
         let vary = vary(&parts.headers, sent);
         let fresh_until = fresh_until(&parts.headers, now);
         let (Some(vary), Some(fresh_until)) = (vary, fresh_until) else {
-            return;
+            return self.remove(&key);
         };
         let known = |name| http::header(&parts.headers, name).is_some();
         if fresh_until <= now && !known("etag") && !known("last-modified") {
-            return;
+            return self.remove(&key);
         }
         if parts.body.len() > self.limit / SHARE {
-            return;
+            return self.remove(&key);
         }
         let entry = Entry {
             key,
@@ -152,7 +156,7 @@ impl Cache {
             body: parts.body.as_slice().into(),
             fresh_until,
         };
-        self.state().insert(entry, self.limit);
+        self.insert(entry);
     }
 
     /// The server answered 304: the old body is right, but the headers can be new.
@@ -170,8 +174,6 @@ impl Cache {
             .headers
             .retain(|(name, _)| http::header(&new, name).is_none());
         parts.headers.extend(new);
-        let mut state = self.state();
-        state.retain(|entry| entry.key != old.key);
         if let Some(fresh_until) = fresh_until(&parts.headers, now) {
             let entry = Entry {
                 key: Key {
@@ -184,21 +186,59 @@ impl Cache {
                 body: old.body.clone(),
                 fresh_until,
             };
-            state.insert(entry, self.limit);
+            self.insert(entry);
+        } else {
+            self.remove(&old.key);
         }
         parts
     }
 
     pub fn clear(&self) {
         *self.state() = State::default();
+        if let Some(disk) = &self.disk {
+            disk.clear();
+        }
     }
 
     pub fn clear_site(&self, site: &Site) {
         self.state().retain(|entry| entry.key.top != *site);
+        if let Some(disk) = &self.disk {
+            disk.clear_site(site);
+        }
     }
 
     pub fn size(&self) -> usize {
-        self.state().size
+        match &self.disk {
+            Some(disk) => disk.size() as usize,
+            None => self.state().size,
+        }
+    }
+
+    /// Replaces the old answer.
+    fn insert(&self, entry: Entry) {
+        if let Some(disk) = &self.disk {
+            return disk.put(&entry);
+        }
+        let mut state = self.state();
+        state.retain(|old| old.key != entry.key);
+        state.insert(entry, self.limit);
+    }
+
+    fn remove(&self, key: &Key) {
+        match &self.disk {
+            Some(disk) => disk.remove(key),
+            None => self.state().retain(|entry| entry.key != *key),
+        }
+    }
+
+    /// Forgets the address of a request for the site that it belongs to.
+    fn forget(&self, request: &Request) {
+        for credentials in [false, true] {
+            self.remove(&Key {
+                credentials,
+                ..key(request)
+            });
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -220,9 +260,12 @@ impl State {
         self.entries.push(Arc::new(entry));
     }
 
-    fn remove(&mut self, url: &url::Url) {
-        let url = address(url);
-        self.retain(|entry| entry.key.url != url);
+    /// The entry is also marked as used.
+    fn find(&mut self, key: &Key) -> Option<Arc<Entry>> {
+        let at = self.entries.iter().position(|entry| entry.key == *key)?;
+        let entry = self.entries.remove(at);
+        self.entries.push(entry.clone());
+        Some(entry)
     }
 
     fn retain(&mut self, keep: impl Fn(&Entry) -> bool) {
@@ -377,7 +420,7 @@ mod tests {
     #[test]
     fn stores_only_what_can_be_reused() {
         let kept = |text| {
-            let cache = Cache::new(1 << 20);
+            let cache = Cache::new(1 << 20, None);
             store(&cache, "https://a.test/", text, 9);
             cache.size() > 0
         };
@@ -392,7 +435,7 @@ mod tests {
 
     #[test]
     fn compares_varying_headers() {
-        let cache = Cache::new(1 << 20);
+        let cache = Cache::new(1 << 20, None);
         let url = "https://a.test/";
         store(
             &cache,
@@ -408,7 +451,7 @@ mod tests {
 
     #[test]
     fn never_grows_over_the_limit() {
-        let cache = Cache::new(100_000);
+        let cache = Cache::new(100_000, None);
         let rule = "Cache-Control: max-age=9";
         store(&cache, "https://a.test/large", rule, 25_001);
         assert_eq!(cache.size(), 0);
