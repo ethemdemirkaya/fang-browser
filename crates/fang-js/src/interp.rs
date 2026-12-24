@@ -2159,6 +2159,7 @@ impl Vm {
                 len: 0,
                 ctor: false,
                 f: |_, _| Ok(Value::UNDEFINED),
+                extra: "",
             },
             name: self.heap.empty,
             data: keys,

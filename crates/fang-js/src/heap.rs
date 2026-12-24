@@ -835,7 +835,11 @@ impl Heap {
     // Garbage collection
 
     /// Frees everything that `roots` does not lead to.
-    pub(crate) fn collect(&mut self, roots: impl FnOnce(&mut Marker)) {
+    pub(crate) fn collect(
+        &mut self,
+        roots: impl FnOnce(&mut Marker),
+        groups: &[crate::Group],
+    ) -> Vec<bool> {
         self.gc_count += 1;
         let mut m = Marker {
             round: self.gc_count,
@@ -844,6 +848,7 @@ impl Heap {
             envs: Vec::new(),
             shapes: Vec::new(),
             weak: Vec::new(),
+            hosts: Vec::new(),
         };
         roots(&mut m);
         let units = std::mem::take(&mut m.heap.units);
@@ -860,10 +865,17 @@ impl Heap {
             m.value(Value::sym(v));
         }
         m.drain();
-        m.ephemerons();
+        let alive = m.outside(groups);
         let weak = std::mem::take(&mut m.weak);
         self.clear_weak(&weak);
         self.sweep();
+        alive
+    }
+
+    /// Whether a script could notice that an object of the host was made again.
+    pub(crate) fn is_special(&self, id: ObjId) -> bool {
+        let o = self.obj(id);
+        !o.slots.is_empty() || o.elems.is_some() || o.has(flag::NO_NEW)
     }
 
     pub(crate) fn alive(&self, v: Value) -> bool {
@@ -990,10 +1002,17 @@ pub(crate) struct Marker<'a> {
     envs: Vec<EnvId>,
     shapes: Vec<ShapeId>,
     /// Marked objects with weak contents.
-    weak: Vec<ObjId>,
+    pub weak: Vec<ObjId>,
+    /// Marked objects of the host that nobody has looked at yet.
+    pub hosts: Vec<ObjId>,
 }
 
 impl Marker<'_> {
+    pub fn is_done(&self) -> bool {
+        let open = self.grey.len() + self.envs.len() + self.shapes.len();
+        open + self.hosts.len() == 0
+    }
+
     #[inline]
     pub fn value(&mut self, v: Value) {
         match v.unpack() {
@@ -1198,8 +1217,8 @@ impl Marker<'_> {
             | Kind::Vars
             | Kind::Date(_)
             | Kind::Buffer(_)
-            | Kind::Namespace(_)
-            | Kind::Host(_) => {}
+            | Kind::Namespace(_) => {}
+            Kind::Host(_) => self.hosts.push(id),
             Kind::Function { env, info } => {
                 self.env(*env);
                 self.info(info);
@@ -1266,7 +1285,7 @@ impl Marker<'_> {
 
     /// The value of a weak map entry stays only while both the map and the key are in use.
     /// A value may lead to the key of another entry, so this repeats until nothing changes.
-    fn ephemerons(&mut self) {
+    pub fn ephemerons(&mut self) {
         loop {
             let mut found = false;
             let mut i = 0;

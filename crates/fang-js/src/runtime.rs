@@ -4,7 +4,9 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
+use crate::bind::{Interface, Keeper};
 use crate::builtins::Intrinsics;
 use crate::generator::Outcome;
 use crate::heap::Heap;
@@ -121,6 +123,7 @@ impl Runtime {
             depth: 0,
             fuel: 0,
             budget: None,
+            deadline: None,
             interrupt: Arc::default(),
             pc: 0,
             outcome: Outcome::Return,
@@ -140,6 +143,8 @@ impl Runtime {
             joining: Vec::new(),
             internal: Vec::new(),
             patterns: Default::default(),
+            classes: Default::default(),
+            keeper: None,
         };
         Runtime { vm }
     }
@@ -152,6 +157,23 @@ impl Runtime {
 
     pub fn budget(&self) -> Option<u64> {
         self.vm.budget
+    }
+
+    /// Scripts are stopped at this time, as if their budget was used up.
+    pub fn set_deadline(&mut self, end: Option<Instant>) {
+        self.vm.deadline = end;
+        self.vm.fuel = 0;
+    }
+
+    /// Adds the classes of the host. Must come before everything else. `global` is the place
+    /// of the class for the global object.
+    pub fn add_classes(&mut self, table: &'static [Interface], global: u16) {
+        self.vm.add_classes(table, global);
+    }
+
+    /// Lets the host tell which of its objects belong together.
+    pub fn set_keeper(&mut self, keeper: Keeper) {
+        self.vm.keeper = Some(keeper);
     }
 
     pub fn interrupter(&self) -> Interrupter {

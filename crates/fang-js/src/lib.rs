@@ -10,6 +10,7 @@
 
 mod ast;
 mod bigint;
+mod bind;
 mod builtins;
 mod code;
 mod convert;
@@ -37,6 +38,7 @@ mod tests;
 mod value;
 mod vm;
 
+pub use bind::{Group, Interface, Keeper, Member, accessor, accessor_of, getter, method, native};
 pub(crate) use builtins::regexp::object as regexp_object;
 pub use convert::Hint;
 pub use host::{Host, ImportId, Loaded, NoHost};

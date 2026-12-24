@@ -5,7 +5,9 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
+use crate::bind::{Classes, Keeper};
 use crate::builtins::Intrinsics;
 use crate::builtins::promise::Job;
 use crate::code::*;
@@ -31,7 +33,7 @@ pub enum Abrupt {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StopReason {
-    /// The execution budget is used up.
+    /// The execution budget is used up, or its time is over.
     Budget,
     /// The host asked for it.
     Interrupt,
@@ -55,6 +57,8 @@ pub struct NativeDef {
     /// Can be used with `new`.
     pub ctor: bool,
     pub f: NativeFn,
+    /// A text that the function can read, see `Vm::extra`.
+    pub extra: &'static str,
 }
 
 /// What a native function was called with. The values stay on the stack of the runtime, so
@@ -125,6 +129,8 @@ pub struct Vm {
     pub(crate) fuel: i64,
     /// Steps left in the budget.
     pub(crate) budget: Option<u64>,
+    /// Scripts are stopped after this time.
+    pub(crate) deadline: Option<Instant>,
     pub(crate) interrupt: Arc<AtomicBool>,
     /// The instruction after the one that runs now.
     pub(crate) pc: usize,
@@ -155,6 +161,8 @@ pub struct Vm {
     /// Functions of the engine that are written in the language itself.
     pub(crate) internal: Vec<(&'static str, Value)>,
     pub(crate) patterns: crate::builtins::regexp::Cache,
+    pub(crate) classes: Classes,
+    pub(crate) keeper: Option<Keeper>,
 }
 
 impl Vm {
@@ -164,6 +172,7 @@ impl Vm {
         }
         self.syms.trace(m);
         self.intr.trace(m);
+        self.classes.trace(m);
         m.obj(self.global);
         m.obj(self.lexical);
         m.values(&self.stack);
@@ -194,12 +203,17 @@ impl Vm {
     /// holds values.
     pub(crate) fn gc(&mut self) {
         let mut heap = std::mem::replace(&mut self.heap, Heap::empty());
-        heap.collect(|m| self.roots(m));
+        let keeper = self.keeper;
+        let groups = keeper.map_or(Vec::new(), |k| (k.groups)(&mut *self.data));
+        let alive = heap.collect(|m| self.roots(m), &groups);
         self.heap = heap;
         for (class, id) in std::mem::take(&mut self.heap.dropped) {
             if let Some(f) = class.drop {
                 f(&mut *self.data, id);
             }
+        }
+        if let Some(keeper) = keeper {
+            (keeper.done)(&mut *self.data, &alive);
         }
     }
 
@@ -251,6 +265,9 @@ impl Vm {
         self.fuel = SLICE;
         if self.interrupt.load(Ordering::Relaxed) {
             return Err(Abrupt::Stop(StopReason::Interrupt));
+        }
+        if self.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Abrupt::Stop(StopReason::Budget));
         }
         if let Some(b) = &mut self.budget {
             let step = SLICE as u64 + used;
@@ -427,6 +444,7 @@ impl Vm {
             len,
             ctor: false,
             f,
+            extra: "",
         };
         let c = Kind::Closure(Box::new(NativeClosure { def, name, data }));
         let o = self.object_of(self.intr.function_proto, c);

@@ -93,6 +93,7 @@ pub(crate) const fn def(name: &'static str, len: u8, f: NativeFn) -> NativeDef {
         len,
         ctor: false,
         f,
+        extra: "",
     }
 }
 
@@ -102,6 +103,7 @@ pub(crate) const fn ctor(name: &'static str, len: u8, f: NativeFn) -> NativeDef 
         len,
         ctor: true,
         f,
+        extra: "",
     }
 }
 
@@ -389,7 +391,9 @@ impl Intrinsics {
 /// Fills a built-in object. Does nothing for others.
 pub(crate) fn fill(vm: &mut Vm, id: ObjId) {
     let n = id.0.wrapping_sub(vm.intr.object_proto.0) as usize;
-    let Some(spec) = SPECS.get(n) else { return };
+    let Some(spec) = SPECS.get(n) else {
+        return crate::bind::fill(vm, id);
+    };
     let parent = vm.heap.proto(id);
     if spec.items.len() > 4 {
         // Nobody else will have this layout.
