@@ -360,6 +360,44 @@ fn keeps_cookies_to_their_site() {
     assert!(!seen[3].contains("Cookie"));
 }
 
+#[test]
+fn caches_answers() {
+    let server = Server::start(|request| match path(request) {
+        "/fresh" => ok("Cache-Control: max-age=60\r\nSet-Cookie: a=b\r\n", "fresh"),
+        _ if request.contains("If-None-Match: \"1\"\r\n") => {
+            "HTTP/1.1 304 Not Modified\r\nX-New: 1\r\nContent-Length: 99\r\n\r\n".into()
+        }
+        _ => ok("Cache-Control: no-cache\r\nETag: \"1\"\r\n", "tagged"),
+    });
+    let client = Client::default();
+    let fresh = Request::page(server.at("/fresh#x"));
+    for _ in 0..2 {
+        assert_eq!(client.send(&fresh).unwrap().body, b"fresh");
+    }
+    assert_eq!(server.seen().len(), 1);
+    // Another top-level site cannot find out that the file was loaded before.
+    let top = Url::parse("http://other.test/").unwrap();
+    let image = Request::resource(Kind::Image, server.at("/fresh"), &top);
+    client.send(&image).unwrap();
+    assert_eq!(server.seen().len(), 2);
+    let mut reload = fresh.clone();
+    reload.cache = CacheMode::Reload;
+    client.send(&reload).unwrap();
+    assert_eq!(server.seen().len(), 3);
+
+    let tagged = Request::page(server.at("/tagged"));
+    client.send(&tagged).unwrap();
+    let again = client.send(&tagged).unwrap();
+    assert_eq!((again.status, &again.body[..]), (200, &b"tagged"[..]));
+    assert_eq!(again.header("x-new"), Some("1"));
+    assert_eq!(again.header("content-length"), Some("6"));
+    assert_eq!(server.seen().len(), 5);
+    client.clear_site(&server.url);
+    assert!(client.cache_size() > 0);
+    client.clear_site(&top);
+    assert_eq!(client.cache_size(), 0);
+}
+
 /// Needs the internet: `cargo test -p fang-net -- --ignored`.
 #[test]
 #[ignore]

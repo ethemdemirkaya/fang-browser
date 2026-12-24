@@ -1,5 +1,6 @@
 //! What to load, for whom, and within which limits.
 
+use crate::cache::CacheMode;
 use crate::error::{Error, Result};
 use crate::site::{self, Site};
 use std::sync::Arc;
@@ -64,6 +65,7 @@ pub struct Request {
     pub referrer: Option<Url>,
     /// Send and store cookies.
     pub credentials: bool,
+    pub cache: CacheMode,
     /// Send `Sec-GPC: 1`: do not sell or share my data.
     pub gpc: bool,
     /// For the whole request, including redirects.
@@ -86,6 +88,7 @@ impl Request {
             initiator: None,
             referrer: None,
             credentials: true,
+            cache: CacheMode::Default,
             gpc: true,
             timeout: Duration::from_secs(60),
             max_body: None,

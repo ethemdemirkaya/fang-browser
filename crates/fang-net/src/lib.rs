@@ -1,5 +1,6 @@
 //! Loads things from the web: connections, TLS, redirects and limits.
 
+mod cache;
 mod client;
 mod cookie;
 mod date;
@@ -12,6 +13,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+pub use cache::CacheMode;
 pub use client::{Client, Config, Guard, Response, Verdict};
 pub use cookie::{Cookie, CookieJar, CookiePolicy, SameSite};
 pub use error::{CertificateProblem, Error, Result};
@@ -29,10 +31,11 @@ pub fn parse_address(text: &str) -> std::result::Result<Url, url::ParseError> {
     }
 }
 
-/// Loads `url` with GET, without cookies. For anything more use a [`Client`].
+/// Loads `url` with GET, without cookies or cache. For anything more use a [`Client`].
 pub fn get(url: &Url) -> Result<Response> {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     let mut request = Request::page(url.clone());
     request.credentials = false;
+    request.cache = CacheMode::Off;
     CLIENT.get_or_init(Client::default).send(&request)
 }

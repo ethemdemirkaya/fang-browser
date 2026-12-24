@@ -1,5 +1,6 @@
 //! Sends requests: redirects, connection reuse and the headers of the browser.
 
+use crate::cache::{Cache, CacheMode};
 use crate::cookie::{Context, CookieJar, CookiePolicy};
 use crate::date;
 use crate::error::{Error, Result};
@@ -46,11 +47,23 @@ pub enum Verdict {
     Replace(Url),
 }
 
-#[derive(Default)]
 pub struct Config {
     pub pool: PoolLimits,
     pub guard: Option<Arc<dyn Guard>>,
     pub cookies: CookiePolicy,
+    /// In bytes. Zero turns the cache off.
+    pub cache: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            pool: PoolLimits::default(),
+            guard: None,
+            cookies: CookiePolicy::default(),
+            cache: 8 * 1024 * 1024,
+        }
+    }
 }
 
 /// Loads things. Cheap to clone; clones share everything. Use one client per profile
@@ -62,6 +75,7 @@ struct Inner {
     pool: Pool,
     guard: Option<Arc<dyn Guard>>,
     cookies: CookieJar,
+    cache: Cache,
     /// Newest last.
     tls: Mutex<Vec<(Site, Arc<ClientConfig>)>>,
 }
@@ -88,6 +102,7 @@ impl Client {
             pool: Pool::new(config.pool),
             guard: config.guard,
             cookies: CookieJar::new(config.cookies),
+            cache: Cache::new(config.cache),
             tls: Mutex::default(),
         }))
     }
@@ -118,7 +133,7 @@ impl Client {
                     hop.request.check()?;
                 }
             }
-            let parts = self.exchange(hop)?;
+            let parts = self.load(hop)?;
             let next = match parts.status {
                 301 | 302 | 303 | 307 | 308 => http::header(&parts.headers, "location"),
                 _ => None,
@@ -149,11 +164,33 @@ impl Client {
         Err(Error::TooManyRedirects)
     }
 
+    /// Answers from the cache, or asks the server.
+    fn load(&self, hop: &Hop) -> Result<Parts> {
+        let request = &hop.request;
+        let mut headers = hop.headers();
+        let cache = &self.0.cache;
+        let known = cache.find(request, &headers);
+        if let Some(entry) = &known {
+            if entry.is_fresh(date::now()) {
+                return Ok(entry.parts());
+            }
+            headers.extend(entry.conditions());
+        }
+        if request.cache == CacheMode::Reload {
+            headers.push(("Cache-Control".into(), "no-cache".into()));
+        }
+        let parts = self.exchange(hop, headers.clone())?;
+        if let Some(entry) = known.filter(|_| parts.status == 304) {
+            return Ok(cache.renew(&entry, &parts.headers, date::now()));
+        }
+        cache.store(request, &headers, &parts, date::now());
+        Ok(parts)
+    }
+
     /// One request and its answer, over an open connection if possible.
-    fn exchange(&self, hop: &Hop) -> Result<Parts> {
+    fn exchange(&self, hop: &Hop, mut headers: Headers) -> Result<Parts> {
         let request = &hop.request;
         let key = Key::new(&request.url, request.top_site());
-        let mut headers = hop.headers();
         if request.credentials {
             let context = Context::of(request, hop.cross_site);
             if let Some(cookies) = self.0.cookies.header(&context, date::now()) {
@@ -221,6 +258,27 @@ impl Client {
     pub fn close_idle(&self) {
         self.0.pool.close_idle();
         *self.0.tls.lock().unwrap_or_else(PoisonError::into_inner) = Vec::new();
+    }
+
+    pub fn clear_cache(&self) {
+        self.0.cache.clear();
+    }
+
+    /// Bytes in the cache.
+    pub fn cache_size(&self) -> usize {
+        self.0.cache.size()
+    }
+
+    /// Forgets the cookies, files and connections of a site.
+    pub fn clear_site(&self, url: &Url) {
+        self.0.cookies.clear_site(url);
+        for scheme in ["http", "https"] {
+            let mut url = url.clone();
+            if url.set_scheme(scheme).is_ok() {
+                self.0.cache.clear_site(&Site::of(&url));
+            }
+        }
+        self.close_idle();
     }
 
     /// Open connections that wait for the next request.
