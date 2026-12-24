@@ -55,6 +55,17 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - `https` sayfadan `http` adrese form göndermeden önce sorulur. Yönlendirme formu şifresiz bir adrese taşıyorsa istek durdurulur.
 - Eksik: sayfadaki şifre alanı, ele geçirilmiş kendi sayfasından korunamaz. Bir sayfa "şifre var" demezse tarayıcı bunu bilemez.
 
+## Kalkanlar
+- Neyin engelleneceğine yalnızca tarayıcı süreci karar verir. Sayfa hiçbir mesajla kalkan ayarını değiştiremez, okuyamaz.
+- Filtre listeleri başkalarından gelir. Bu yüzden onları da yetkisiz, ayrı bir süreç okur ve iş bitince kapanır (`crates/fang-app/src/compile.rs`). Tarayıcı süreci yalnızca derlenmiş kuralları, yapısını doğruladıktan sonra kullanır.
+- Listeler yalnızca `https` ile, çerezsiz indirilir. Bir liste en çok 16 MB, hepsi 48 MB olabilir. Liste olmayan ya da birden yarısından fazlası eksilen dosya alınmaz, eskisi kalır.
+- Bir listenin imzası yoktur. Listeyi yayımlayan kişi istediği siteyi engelleyebilir, ama sayfaya kod ekleyemez.
+- `http` adresi önce `https` ile denenir. Standart kipte yaklaşık 3 saniye yanıt gelmezse `http` açılır; yani ağı kontrol eden biri yükseltmeyi durdurabilir. Sıkı kip bunun yerine sorar. HSTS isteyen sitede geri dönüş yoktur.
+- HSTS yalnızca açılan sayfalardan öğrenilir ve yalnızca onlara uygulanır; yoksa siteler onu kalıcı bir çerez gibi kullanabilir.
+- Üçüncü taraf çerezleri varsayılan olarak engellenir. "İzin ver" seçilse bile her sitenin altında ayrı tutulur.
+- Bir form yalnızca sunucu onu kesinlikle almadıysa (bağlantı hiç kurulamadıysa) `http` ile yeniden denenir. Zaman aşımından ya da kopan bağlantıdan sonra denenmez. Sıkı kip, formu `http` ile göndermeden önce uyarı sayfasını gösterir.
+- Adresinde şifre olan sayfada engellenenler listesine yalnızca site adları yazılır.
+
 ## Sorun olursa
 - Sayfa çökerse yalnızca o sekme etkilenir, "Yenile" düğmesi çıkar.
 - 5 saniye yanıt vermeyen sayfa için "Sayfayı durdur" düğmesi çıkar.
@@ -73,7 +84,7 @@ Pencere boyundaki paylaşılan piksel belleği (yaklaşık 3 MB) bu sayılara da
 
 ## Neyi durdurmaz?
 - **Windows çekirdeğindeki açıklar.** win32k kapalı olduğu için yüzey küçük, ama sıfır değil.
-- **Tarayıcı sürecindeki açıklar.** HTTP, TLS, sıkıştırma açma, çerez, önbellek ve filtre listeleri hâlâ yetkili süreçte işlenir.
+- **Tarayıcı sürecindeki açıklar.** HTTP, TLS, sıkıştırma açma, çerez ve önbellek hâlâ yetkili süreçte işlenir. Derlenmiş filtre kuralları da orada kullanılır; bozuk kurallar en kötü durumda tarayıcıyı kapatmalıdır.
 - **Kendi sayfasının verisi.** Ele geçirilen süreç, açtığı sayfayı ve o sayfanın resimlerini okuyabilir.
 - **Sahte siteler.** Yalıtım, kandırılmayı engellemez.
 - **Dışarı bilgi sızdırma.** Sayfa, resim adresinin içine bilgi koyup kendi sunucusuna gönderebilir.

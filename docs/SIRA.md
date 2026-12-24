@@ -13,7 +13,7 @@ Bitti.
 |---|---|---|---|---|---|
 | 1 | Tablo, flex, grid, konumlandırma, stil kuralları | ENG-03…04 | Şart | - | Bitti (eksik: kutu içi kaydırma, sabit öğeler, arka plan resmi) |
 | 2 | Standarda uygun HTML ayrıştırıcı | ENG-02 | Şart | - | Bitti |
-| 3 | Ağ: açık bağlantı, çerez, önbellek, HTTP/2; engelleme motoru | ENG-01, SHD-01, SHD-16…17, SHD-22 | Şart | - | Bitti (eksik: HTTP/3, CORS, CSP, HSTS) |
+| 3 | Ağ: açık bağlantı, çerez, önbellek, HTTP/2; engelleme motoru | ENG-01, SHD-01, SHD-16…17, SHD-22 | Şart | - | Bitti (eksik: HTTP/3, CORS, CSP) |
 | 4 | Resim çözme ve yerel veritabanı | ENG-07 | Şart | - | Bitti (AVIF ve hareketli PNG eksik; SVG yazısız) |
 
 ## Dalga 2: günlük tarayıcı
@@ -26,7 +26,7 @@ JavaScript istemeyen sitelerde rahat gezinme.
 | 7 | Formlar: giriş alanı, seçim, dosya, gönderme | ENG-08 | Şart | 5 | Büyük bölümü bitti (eksik: tarih, renk ve sürgü alanları, IME önizlemesi, sağdan sola yazıda imleç, `::placeholder`, yeniden açılan sekmede alan metni) |
 | 8 | Yer imi, geçmiş, oturum, sayfada bul, veri silme, sekme işlemleri | COR-01…03, COR-05, COR-10, TAB-01, TAB-11, TAB-13, TAB-15 | Şart | 4 | Bitti (eksik: geçmişte konu kümeleri, sekmeyi sessize alma, çubuktaki yer imlerini sürükleme) |
 | 9 | Adres çubuğu önerileri, arama motorları, site bilgisi | OMN-01…03, OMN-07 | Şart | 8 | Bitti (eksik: Qwant ve elle eklenen motorlarda arama önerisi, listelerde sayfa başına ayrı simge, sayfa tümüyle diskten geldiyse sertifika bilgisi) |
-| 10 | Kalkan düğmesi ve paneli, liste güncelleme, HTTPS, çerez denetimi | SHD-02…03, SHD-10…12, SHD-25…26 | Şart | 3, 5 | Bekliyor |
+| 10 | Kalkan düğmesi ve paneli, liste güncelleme, HTTPS, çerez denetimi | SHD-02…03, SHD-10…12, SHD-25…26 | Şart | 3, 5 | Büyük bölümü bitti (eksik: SHD-11 yalnızca ayar olarak saklanıyor, JavaScript bağlanınca çalışacak ve tek tek scripte izin o zaman gelecek; parmak izi ayarı da öyle; sıkı kipte verilen izinler kalıcı değil; geliştirici modu yok) |
 | 11 | Yeni sekme sayfası: çizimler, saat, istatistik, sık siteler | NTP-01…03 | Önemli | 4, 10 | Büyük bölümü bitti (eksik: kendi resmini seçme, renk seçimi, elle site ekleme) |
 | 12 | Sayfaları yetkisiz ayrı süreçte çalıştırma | ENG-20 | Şart | 5 | Bitti (eksik: ağ hâlâ ana süreçte; [GUVENLIK.md](GUVENLIK.md)) |
 | 13 | Uyumluluk testleri ve RAM ölçümü, her sürümde | ENG-21 | Şart | 5 | Bekliyor |
