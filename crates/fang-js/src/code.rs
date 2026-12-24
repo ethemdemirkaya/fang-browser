@@ -228,6 +228,8 @@ pub(crate) mod code_flag {
     pub const MAPPED: u8 = 32;
     /// `arguments` has the property `callee`.
     pub const HAS_CALLEE: u8 = 64;
+    /// The value of a field is a function without a name.
+    pub const UNNAMED: u8 = 128;
 }
 
 impl Code {

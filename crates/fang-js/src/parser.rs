@@ -1775,7 +1775,16 @@ impl<'a> Parser<'a> {
 
     fn to_default(&mut self, e: Expr) -> PResult<(Pat, Option<Expr>)> {
         match e.ex {
-            Ex::Assign(T::Assign, target, value) => Ok((*target, Some(*value))),
+            Ex::Assign(T::Assign, target, value) => {
+                // Old pages need `f() = 1` to fail only when it runs, but not in a pattern.
+                if let Pat::Member(m) = &*target
+                    && let Ex::Chain(_, links) = &bare(m).ex
+                    && let Some(LinkKind::Call(_)) = links.last().map(|l| &l.kind)
+                {
+                    return error("this cannot be assigned to", m.pos);
+                }
+                Ok((*target, Some(*value)))
+            }
             _ => Ok((self.to_target(e, true)?, None)),
         }
     }
@@ -2189,7 +2198,7 @@ impl<'a> Parser<'a> {
                     self.cover = outer;
                     if links.is_empty()
                         && !optional
-                        && matches!(base.ex, Ex::Ident(a) if a == self.n.eval)
+                        && matches!(bare(&base).ex, Ex::Ident(a) if a == self.n.eval)
                     {
                         self.f.has_eval = true;
                         self.use_hidden();
@@ -2226,6 +2235,10 @@ impl<'a> Parser<'a> {
                 return self.unexpected();
             }
             return Ok(base);
+        }
+        // `{a = 1}.b` is no pattern any more.
+        if matches!(base.ex, Ex::Object(..) | Ex::Array(..)) && self.cover >= Some(start) {
+            self.check_cover()?;
         }
         Ok(self.e(start, Ex::Chain(Box::new(base), links)))
     }
@@ -3466,13 +3479,6 @@ impl<'a> Parser<'a> {
                     // A variable may have been declared before.
                     names.clear();
                     list.iter().for_each(|(p, _)| pattern_names(p, &mut names));
-                    let mut seen = Vec::new();
-                    names.retain(|n| {
-                        !seen.contains(n) && {
-                            seen.push(*n);
-                            true
-                        }
-                    });
                 }
                 for name in names {
                     self.add_export(name, name, pos)?;

@@ -1277,8 +1277,19 @@ impl Vm {
         if plain {
             // The same as below for all properties at once.
             let shape = self.heap.obj(id).shape;
+            let mut private = Vec::new();
+            if let Some(d) = &self.heap.shape(shape).dict {
+                private.extend(d.entries.iter().map(|e| e.0).filter(|&k| {
+                    k != GONE &&
+                    matches!(Key::unpack(k), Key::Sym(s) if !s.is_none() && self.heap.sym(s).private)
+                }));
+            }
             if let Some(d) = &mut self.heap.shapes.get_mut(shape.0).dict {
                 for e in &mut d.entries {
+                    // Private names are not properties.
+                    if private.contains(&e.0) {
+                        continue;
+                    }
                     e.1 &= if frozen && e.1 & attr::ACCESSOR == 0 {
                         !(attr::C | attr::W)
                     } else {

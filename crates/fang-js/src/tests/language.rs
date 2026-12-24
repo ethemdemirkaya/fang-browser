@@ -1,6 +1,39 @@
 use super::{check, run};
 
 #[test]
+fn values_remembered_for_a_place() {
+    // An object in the middle of the prototype chain gets its own property.
+    check(
+        "let a = { x: 1 }, b = { __proto__: a }, c = { __proto__: b }, s = '';
+        for (let o of [{ __proto__: a }, { __proto__: a }, b, { __proto__: a }]) { s += c.x; o.x = 2 }
+        s + c.x",
+        "11122",
+    );
+}
+
+#[test]
+fn returns_that_get_lost() {
+    check(
+        "(function () { try { return 1 } finally { do try { return 2 } finally { break } while (0) } })()",
+        "1",
+    );
+}
+
+#[test]
+fn fields() {
+    check(
+        "class A { #x = 'f'; constructor(o = this.#x) { this.v = o } } new A().v",
+        "f",
+    );
+    check("class A { ['a' + 1] = () => 1 } new A().a1.name", "a1");
+    check(
+        "class B { constructor(o) { return o } } class A extends B { #n = 1; static up(o) { return ++o.#n } }
+        let o = {}; new A(o); Object.freeze(o); A.up(o)",
+        "2",
+    );
+}
+
+#[test]
 fn static_blocks() {
     check(
         "var n = 0; class A { static #x = 2; static { for (let i = 0; i < 3; i++) n += this.#x } } n",

@@ -97,7 +97,14 @@ pub(super) fn equivalents(c: u32, unicode: bool) -> impl Iterator<Item = u32> {
     } else {
         GROUPS.iter().find(|g| g.contains(&c))
     };
-    let near = [upper(c), lower(c), lower(upper(c)), upper(lower(c))];
+    // Greek letters with a small iota below: their capitals are 8 places further.
+    let greek = match c {
+        0x1F80..=0x1FAF => c ^ 8,
+        0x1FB3 | 0x1FC3 | 0x1FF3 => c + 9,
+        0x1FBC | 0x1FCC | 0x1FFC => c - 9,
+        _ => c,
+    };
+    let near = [upper(c), lower(c), lower(upper(c)), upper(lower(c)), greek];
     let me = canonical(c, unicode);
     near.into_iter()
         .chain(group.into_iter().flat_map(|g| g.iter().copied()))

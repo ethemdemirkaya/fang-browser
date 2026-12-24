@@ -324,11 +324,11 @@ impl Vm {
                 return self.throw_syntax(&part, &e);
             }
         }
-        let mut text = format!("({start} anonymous(").into_bytes();
+        let mut text = format!("{start} anonymous(").into_bytes();
         text.extend(&params);
         text.extend(b"\n) {\n");
         text.extend(&body);
-        text.extend(b"\n})");
+        text.extend(b"\n}");
         let script = self.new_script("Function", &text, false);
         let (_, out, _) = self.compile_script(&script, FnKind::Script, false, 0, None)?;
         let Some(info) = out.code.funcs.first().cloned() else {

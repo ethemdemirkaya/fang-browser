@@ -98,7 +98,7 @@ ops! {
     DELETE,
     /// name: `[] -> [bool]`
     DELETE_GLOBAL,
-    /// `[home] -> [parent of home]`: where `super.x` looks.
+    /// `[home key] -> [parent-of-home key]`: where `super.x` looks.
     SUPER_BASE,
     /// `[this parent key] -> [value]`
     GET_SUPER,

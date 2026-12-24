@@ -35,7 +35,15 @@ pub(crate) const ITEMS: &[Item] = &[
     }),
     m("atan", 1, |vm, a| one(vm, a, f64::atan)),
     m("atanh", 1, |vm, a| {
-        one(vm, a, |x| if x == 0.0 { x } else { x.atanh() })
+        one(vm, a, |x| {
+            if x == 0.0 {
+                x
+            } else {
+                // More exact near 1 than the function of the standard library.
+                let a = x.abs();
+                (0.5 * (2.0 * a / (1.0 - a)).ln_1p()).copysign(x)
+            }
+        })
     }),
     m("atan2", 2, |vm, a| {
         let (y, x) = (vm.arg(a, 0), vm.arg(a, 1));

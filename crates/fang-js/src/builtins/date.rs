@@ -558,6 +558,7 @@ fn parse_words(s: &str) -> Option<(f64, bool)> {
     let mut time: Option<[f64; 3]> = None;
     let mut zone: Option<f64> = None;
     let mut pm = None;
+    let mut ms = 0.0;
     let mut numbers: Vec<(f64, usize)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -595,10 +596,13 @@ fn parse_words(s: &str) -> Option<(f64, bool)> {
                     *slot = s[from..i].parse().ok()?;
                 }
                 if b.get(i) == Some(&b'.') {
+                    let from = i;
                     i += 1;
                     while i < b.len() && b[i].is_ascii_digit() {
                         i += 1;
                     }
+                    let part = format!("0{}", &s[from..i]).parse::<f64>().ok()?;
+                    ms = (part * 1000.0 + 1e-7).floor();
                 }
                 time = Some(t);
             } else {
@@ -675,8 +679,8 @@ fn parse_words(s: &str) -> Option<(f64, bool)> {
     } else {
         // Only numbers: the American order, or the year first.
         let [x, y, z] = numbers[..] else { return None };
-        if x.1 > 2 {
-            (year, month, day) = (Some(x.0), Some(y.0 - 1.0), Some(z.0));
+        if x.1 > 2 || x.0 > 31.0 {
+            (year, month, day) = (Some(full(x)), Some(y.0 - 1.0), Some(z.0));
         } else {
             (month, day, year) = (Some(x.0 - 1.0), Some(y.0), Some(full(z)));
         }
@@ -697,6 +701,6 @@ fn parse_words(s: &str) -> Option<(f64, bool)> {
     {
         return None;
     }
-    let ms = make(&[year, month, day, t[0], t[1], t[2], 0.0]);
-    Some((ms - zone.unwrap_or(0.0) * 60_000.0, zone.is_none()))
+    let at = make(&[year, month, day, t[0], t[1], t[2], ms]);
+    Some((at - zone.unwrap_or(0.0) * 60_000.0, zone.is_none()))
 }

@@ -784,6 +784,10 @@ impl Gen<'_> {
                 self.init(pre.name, 0);
             }
         }
+        // Default values of parameters can use the fields already.
+        if kind == FnKind::Ctor && pre.ctx & ctx::FIELDS != 0 {
+            self.run_fields(op::THIS);
+        }
         if ast.simple {
             for d in &top.decls {
                 if d.kind == DeclKind::Param
@@ -859,11 +863,11 @@ impl Gen<'_> {
             // connected to them.
             self.op(op::START);
         }
-        if kind == FnKind::Ctor && pre.ctx & ctx::FIELDS != 0 {
-            self.run_fields(op::THIS);
-        }
         if let Some(e) = &ast.value {
             let name = self.info.name.get();
+            if kind == FnKind::Field && name.is_none() && is_anonymous(e) {
+                self.flags |= code_flag::UNNAMED;
+            }
             if kind == FnKind::Field && !name.is_none() {
                 self.named(e, name)?;
             } else {
@@ -1663,7 +1667,16 @@ impl Gen<'_> {
             self.reset_completion();
             tmp
         });
+        // A `return` in here that gets lost again must not change the value of one outside.
+        let value = self.return_local;
+        if value.is_some() {
+            self.return_local = Some(self.local());
+        }
         self.block(finally)?;
+        if value.is_some() {
+            self.return_local = value;
+            self.next_local -= 1;
+        }
         if let (Some(c), Some(tmp)) = (self.completion, before) {
             self.op1(op::GET_LOC, tmp);
             self.op1(op::SET_LOC, c);
@@ -2436,12 +2449,13 @@ impl Gen<'_> {
             self.n.home
         };
         self.get_static(home, u32::MAX - 1);
-        self.op(op::SUPER_BASE);
         match kind {
             LinkKind::Member(a) => self.push_const(Value::str(*a)),
             LinkKind::Index(e) => self.expr(e)?,
             _ => {}
         }
+        // The expression may have changed the prototype.
+        self.op(op::SUPER_BASE);
         Ok(())
     }
 
@@ -2760,7 +2774,7 @@ impl Gen<'_> {
         } else {
             self.expr(base)?;
         }
-        let is_eval = matches!(base.ex, Ex::Ident(a) if a == self.n.eval);
+        let is_eval = matches!(bare(base).ex, Ex::Ident(a) if a == self.n.eval);
         while i < links.len() {
             let link = &links[i];
             let last = i + 1 == links.len();

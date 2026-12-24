@@ -468,6 +468,16 @@ fn same<S: Source>(
     if from + n > t.len() as u32 {
         return None;
     }
+    // The group cannot end in the middle of a pair, and neither can this.
+    let cuts = |i: u32| {
+        i > 0
+            && (i as usize) < t.len()
+            && (0xDC00..0xE000).contains(&t.at(i as usize))
+            && (0xD800..0xDC00).contains(&t.at(i as usize - 1))
+    };
+    if S::WIDE && unicode && (cuts(from) || cuts(from + n)) {
+        return None;
+    }
     let (mut i, mut j) = (a, from);
     while i < b {
         if !ignore {

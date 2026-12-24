@@ -565,10 +565,14 @@ impl Like {
 
 fn copy(vm: &mut Vm, o: ObjId) -> ObjId {
     let new = vm.object_of(vm.intr.set_proto, Kind::Set(Box::default()));
+    fill_from(vm, new, o);
+    new
+}
+
+fn fill_from(vm: &mut Vm, new: ObjId, o: ObjId) {
     for (k, _) in entries(vm, o) {
         map_set(vm, new, k, k);
     }
-    new
 }
 
 fn union(vm: &mut Vm, a: &Args) -> Res<Value> {
@@ -576,16 +580,15 @@ fn union(vm: &mut Vm, a: &Args) -> Res<Value> {
     let other = like(vm, a)?;
     let mut extra = Vec::new();
     let new = vm.object_of(vm.intr.set_proto, Kind::Set(Box::default()));
-    let start = |vm: &mut Vm| {
-        for (k, _) in entries(vm, o) {
-            map_set(vm, new, k, k);
-        }
-    };
-    other.each_after(vm, start, |vm, v| {
-        vm.hold(v);
-        extra.push(v);
-        Ok(true)
-    })?;
+    other.each_after(
+        vm,
+        |vm| fill_from(vm, new, o),
+        |vm, v| {
+            vm.hold(v);
+            extra.push(v);
+            Ok(true)
+        },
+    )?;
     for k in extra {
         let k = canonical(vm, new, k);
         map_set(vm, new, k, k);
@@ -620,12 +623,15 @@ fn pick(vm: &mut Vm, a: &Args, both: bool) -> Res<Value> {
     }
     let new = copy(vm, o);
     if small {
-        each(vm, o, |vm, k, _| {
+        // What `has` does to this set does not matter any more.
+        let all = entries(vm, o);
+        vm.temp.extend(all.iter().map(|e| e.0));
+        for (k, _) in all {
             if other.has(vm, k)? {
                 map_delete(vm, new, k);
             }
-            Ok(true)
-        })?;
+            vm.tick(1)?;
+        }
     } else {
         other.each(vm, |vm, k| {
             map_delete(vm, new, k);
@@ -638,16 +644,20 @@ fn pick(vm: &mut Vm, a: &Args, both: bool) -> Res<Value> {
 fn symmetric(vm: &mut Vm, a: &Args) -> Res<Value> {
     let o = this_set(vm, a)?;
     let other = like(vm, a)?;
-    let new = copy(vm, o);
-    other.each(vm, |vm, k| {
-        let k = canonical(vm, new, k);
-        if map_has(vm, o, k) {
-            map_delete(vm, new, k);
-        } else {
-            map_set(vm, new, k, k);
-        }
-        Ok(true)
-    })?;
+    let new = vm.object_of(vm.intr.set_proto, Kind::Set(Box::default()));
+    other.each_after(
+        vm,
+        |vm| fill_from(vm, new, o),
+        |vm, k| {
+            let k = canonical(vm, new, k);
+            if map_has(vm, o, k) {
+                map_delete(vm, new, k);
+            } else {
+                map_set(vm, new, k, k);
+            }
+            Ok(true)
+        },
+    )?;
     Ok(Value::obj(new))
 }
 

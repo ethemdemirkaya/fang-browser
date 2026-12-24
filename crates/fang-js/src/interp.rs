@@ -497,7 +497,9 @@ impl Vm {
                                 if c.holder == 0 {
                                     self.heap.obj_mut(o).slots[c.slot as usize] = v;
                                     true
-                                } else if c.epoch == self.heap.epoch {
+                                } else if c.epoch == self.heap.epoch
+                                    && !self.heap.obj(o).has(flag::IS_PROTO)
+                                {
                                     // The property is new, and it is known how the layout
                                     // looks after that.
                                     self.heap.obj_mut(o).shape = ShapeId(c.holder);
@@ -567,13 +569,14 @@ impl Vm {
                         self.set_top(Value::bool(ok));
                     }
                     op::SUPER_BASE => {
-                        if let Some(h) = self.peek(0).as_obj() {
+                        if let Some(h) = self.peek(1).as_obj() {
                             let p = slow!(self.proto_of(h));
-                            self.set_top(if p.is_none() {
+                            let at = self.stack.len() - 2;
+                            self.stack[at] = if p.is_none() {
                                 Value::NULL
                             } else {
                                 Value::obj(p)
-                            });
+                            };
                         }
                     }
                     op::GET_SUPER => {
@@ -2058,15 +2061,32 @@ impl Vm {
                     self.add_private(o, s, v, attr::W)?;
                 }
                 FieldKey::Public(k) => {
-                    let v = if is_fn {
-                        self.call(init, this, &[])?
-                    } else {
-                        init
-                    };
+                    let mut v = init;
+                    if is_fn {
+                        v = self.call(init, this, &[])?;
+                        self.name_field(init, k, v)?;
+                    }
                     self.create(o, k, v)?;
                 }
             }
         }
+    }
+
+    /// A function in `[key] = () => 1` gets its name from a key that only now is known.
+    fn name_field(&mut self, init: Value, k: Key, v: Value) -> Res<()> {
+        let unnamed = init.as_obj().is_some_and(|o| match &self.heap.obj(o).kind {
+            Kind::Function { info, .. } => info
+                .code
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.flags & code_flag::UNNAMED != 0),
+            _ => false,
+        });
+        if unnamed {
+            let key = self.key_value(k);
+            self.name_function(key, v)?;
+        }
+        Ok(())
     }
 
     fn add_private(&mut self, o: ObjId, s: SymId, v: Value, attrs: u8) -> Res<()> {
