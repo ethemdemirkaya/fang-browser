@@ -100,7 +100,11 @@ pub fn serve_pieces(answers: Vec<Vec<Vec<u8>>>, next: Receiver<()>) -> Url {
             let mut stream = loop {
                 let (mut stream, _) = server.accept().unwrap();
                 let mut request = [0; 4096];
-                let length = stream.read(&mut request).unwrap();
+                let length = stream.read(&mut request).unwrap_or(0);
+                // On a busy computer the client tries twice and closes the second connection.
+                if length == 0 {
+                    continue;
+                }
                 if !request[..length].starts_with(b"GET /favicon.ico ") {
                     break stream;
                 }
