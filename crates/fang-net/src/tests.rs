@@ -345,7 +345,11 @@ fn explains_bad_certificates() {
         ("untrusted-root", Problem::UnknownIssuer),
     ] {
         let url = Url::parse(&format!("https://{host}.badssl.com/")).unwrap();
-        assert_eq!(get(&url).unwrap_err(), Error::Certificate(want), "{host}");
+        // This public test server is slow at times.
+        let error = (0..5)
+            .map(|_| get(&url).unwrap_err())
+            .find(|error| *error != Error::Timeout);
+        assert_eq!(error, Some(Error::Certificate(want)), "{host}");
     }
     let url = Url::parse("https://no-such-host.invalid/").unwrap();
     assert!(matches!(get(&url), Err(Error::Dns(_))));

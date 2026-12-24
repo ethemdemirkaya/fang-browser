@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 
-/// How long to try one address of a host before the next one.
+/// How long to try one address of a host if there is another one.
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A server that sends nothing for this long is given up.
@@ -214,13 +214,18 @@ fn try_all(target: Target, cancel: &Cancel, deadline: Instant) -> Result<TcpStre
         },
     };
     let mut last = Error::Connect("the host has no address".into());
-    for address in addresses {
+    for (at, address) in addresses.iter().enumerate() {
         cancel.check()?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Error::Timeout);
         }
-        match TcpStream::connect_timeout(&address, left.min(ADDRESS_TIMEOUT)) {
+        let patience = if at + 1 < addresses.len() {
+            left.min(ADDRESS_TIMEOUT)
+        } else {
+            left
+        };
+        match TcpStream::connect_timeout(address, patience) {
             Ok(stream) => return Ok(stream),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => last = Error::Timeout,
             Err(error) => last = Error::Connect(error.to_string()),
