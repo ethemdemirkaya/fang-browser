@@ -57,6 +57,10 @@ pub mod keys {
         SEARCH_SUGGESTIONS: bool = "search.suggestions", false;
         SUGGEST_HISTORY: bool = "suggest.history", true;
         SUGGEST_BOOKMARKS: bool = "suggest.bookmarks", true;
+        /// Tabs that are already open.
+        SUGGEST_TABS: bool = "suggest.tabs", true;
+        /// The sites that are used most, before anything is typed.
+        SUGGEST_SITES: bool = "suggest.sites", true;
         /// Days to keep history; 0 keeps it forever.
         HISTORY_DAYS: i64 = "history.days", 90;
         CLEAR_ON_EXIT: bool = "history.clear_on_exit", false;

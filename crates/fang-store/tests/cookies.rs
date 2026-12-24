@@ -74,7 +74,7 @@ fn upgrades_an_older_profile() {
     store.add_visit("https://a.example/", "", 1, false).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(dir.path().join("fang.db")).unwrap();
-    db.execute_batch("DROP TABLE cookies; PRAGMA user_version = 1;")
+    db.execute_batch("DROP TABLE cookies; DROP TABLE icons; PRAGMA user_version = 1;")
         .unwrap();
     drop(db);
     let store = open(&dir);

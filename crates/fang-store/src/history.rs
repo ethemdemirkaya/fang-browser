@@ -1,4 +1,5 @@
 use crate::fold::{WORDS, fold, fold_address, words};
+use crate::icons;
 use crate::{MAX_URL, Result, Store, Time, clean_title, clean_url, keys};
 use rusqlite::{Connection, OptionalExtension, named_params};
 use std::ops::Range;
@@ -125,14 +126,22 @@ impl Store {
         if let Some(page) = page {
             recount(&change, page)?;
         }
+        icons::prune(&change)?;
         change.commit()?;
         self.erase()
     }
 
-    /// Deletes a page and all its visits, for example a suggestion that is not wanted.
+    /// Deletes a page and all its visits, for example a suggestion that is not wanted. That
+    /// includes the other spellings that the suggestions show as one.
     pub fn delete_page(&mut self, url: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM pages WHERE url = ?1", [clean_url(url)])?;
+        let address = fold_address(&clean_url(url));
+        let change = self.db.transaction()?;
+        change.execute(
+            "DELETE FROM pages WHERE rtrim(address, '/') = ?1",
+            [address.trim_end_matches('/')],
+        )?;
+        icons::prune(&change)?;
+        change.commit()?;
         self.erase()
     }
 
@@ -174,7 +183,7 @@ pub fn delete_range(db: &Connection, range: &Range<Time>) -> Result<()> {
     for page in pages {
         recount(db, page)?;
     }
-    Ok(())
+    icons::prune(db)
 }
 
 /// Brings the counters of a page up to date after a delete. A page without visits goes away.

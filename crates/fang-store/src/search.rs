@@ -7,11 +7,13 @@ pub struct SearchEngine {
     /// The value for [`keys::SEARCH_ENGINE`].
     pub id: Cow<'static, str>,
     pub name: Cow<'static, str>,
-    /// Typed before a search to use this engine once: `!ddg rust`. The `!` can be left out for
-    /// custom engines only, because "g" and "e" are also the first word of real searches.
+    /// Typed before a search to use this engine once: `:d rust`. The built-in ones start with
+    /// `:`, because "g" and "e" are also the first word of real searches.
     pub keyword: Cow<'static, str>,
     /// `%s` stands for the search words.
     pub url: Cow<'static, str>,
+    /// Gives suggestions for the words at `%s`, as a list in JSON. Empty if there is none.
+    pub suggest: &'static str,
 }
 
 /// Start of the ids of engines that the person added.
@@ -22,60 +24,131 @@ const fn engine(
     name: &'static str,
     keyword: &'static str,
     url: &'static str,
+    suggest: &'static str,
 ) -> SearchEngine {
     SearchEngine {
         id: Cow::Borrowed(id),
         name: Cow::Borrowed(name),
         keyword: Cow::Borrowed(keyword),
         url: Cow::Borrowed(url),
+        suggest,
     }
 }
 
-pub const BUILT_IN_ENGINES: [SearchEngine; 7] = [
+pub static BUILT_IN_ENGINES: [SearchEngine; 7] = [
     engine(
         "brave",
         "Brave Search",
-        "br",
+        ":br",
         "https://search.brave.com/search?q=%s",
+        "https://search.brave.com/api/suggest?q=%s",
     ),
     engine(
         "duckduckgo",
         "DuckDuckGo",
-        "ddg",
+        ":d",
         "https://duckduckgo.com/?q=%s",
+        "https://duckduckgo.com/ac/?type=list&q=%s",
     ),
     engine(
         "google",
         "Google",
-        "g",
+        ":g",
         "https://www.google.com/search?q=%s",
+        "https://www.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q=%s",
     ),
-    engine("bing", "Bing", "b", "https://www.bing.com/search?q=%s"),
+    engine(
+        "bing",
+        "Bing",
+        ":b",
+        "https://www.bing.com/search?q=%s",
+        "https://www.bing.com/osjson.aspx?query=%s",
+    ),
     engine(
         "startpage",
         "Startpage",
-        "sp",
+        ":sp",
         "https://www.startpage.com/do/search?q=%s",
+        "https://www.startpage.com/osuggestions?q=%s",
     ),
-    engine("qwant", "Qwant", "q", "https://www.qwant.com/?q=%s"),
+    engine(
+        "qwant",
+        "Qwant",
+        ":q",
+        "https://www.qwant.com/?q=%s",
+        // It answers only its own page.
+        "",
+    ),
     engine(
         "ecosia",
         "Ecosia",
-        "e",
+        ":e",
         "https://www.ecosia.org/search?q=%s",
+        "https://ac.ecosia.org/autocomplete?type=list&q=%s",
     ),
 ];
 
 impl SearchEngine {
     pub fn search(&self, words: &str) -> String {
-        let words: String = byte_serialize(words.trim().as_bytes()).collect();
-        self.url.replace("%s", &words)
+        fill(&self.url, words)
+    }
+
+    /// Where to ask for suggestions. Everything typed goes there, so only ask if the person
+    /// wants it: [`keys::SEARCH_SUGGESTIONS`].
+    pub fn suggestions(&self, words: &str) -> Option<String> {
+        (!self.suggest.is_empty()).then(|| fill(self.suggest, words))
+    }
+
+    /// Whether the person added it.
+    pub fn is_own(&self) -> bool {
+        self.id.starts_with(CUSTOM)
+    }
+}
+
+fn fill(address: &str, words: &str) -> String {
+    let words: String = byte_serialize(words.trim().as_bytes()).collect();
+    address.replace("%s", &words)
+}
+
+/// The engines and the chosen one. The address bar keeps a copy, so that it never has to wait
+/// for the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Engines {
+    /// The engines that the person added, then the built-in ones.
+    pub list: Vec<SearchEngine>,
+    /// Index of the engine for searches without a keyword.
+    pub chosen: usize,
+}
+
+impl Engines {
+    pub fn default_engine(&self) -> &SearchEngine {
+        self.list.get(self.chosen).unwrap_or(&BUILT_IN_ENGINES[0])
+    }
+
+    pub fn by_keyword(&self, word: &str) -> Option<&SearchEngine> {
+        let word = fold(word);
+        self.list.iter().find(|engine| engine.keyword == word)
+    }
+
+    /// The address to open for a search typed in the address bar.
+    pub fn search(&self, text: &str) -> String {
+        let text = text.trim();
+        if let Some((first, words)) = text.split_once(char::is_whitespace) {
+            if let Some(engine) = self.by_keyword(first) {
+                return engine.search(words);
+            }
+            // Brave Search knows thousands of these shortcuts to other sites, others may not.
+            let bang = first.strip_prefix('!');
+            if bang.is_some_and(|name| name.starts_with(char::is_alphanumeric)) {
+                return BUILT_IN_ENGINES[0].search(text);
+            }
+        }
+        self.default_engine().search(text)
     }
 }
 
 impl Store {
-    /// The engines that the person added, then the built-in ones.
-    pub fn search_engines(&self) -> Result<Vec<SearchEngine>> {
+    pub fn search_engines(&self) -> Result<Engines> {
         let mut query = self
             .db
             .prepare("SELECT id, name, keyword, url FROM engines ORDER BY id")?;
@@ -85,11 +158,19 @@ impl Store {
                 name: row.get::<_, String>(1)?.into(),
                 keyword: row.get::<_, String>(2)?.into(),
                 url: row.get::<_, String>(3)?.into(),
+                suggest: "",
             })
         })?;
         let mut engines: Vec<_> = custom.collect::<rusqlite::Result<_>>()?;
-        engines.extend(BUILT_IN_ENGINES);
-        Ok(engines)
+        engines.extend(BUILT_IN_ENGINES.iter().cloned());
+        let id = self.setting(&keys::SEARCH_ENGINE)?;
+        // The chosen engine can be one that was removed.
+        let chosen = engines.iter().position(|engine| engine.id == id);
+        let first = engines.len() - BUILT_IN_ENGINES.len();
+        Ok(Engines {
+            chosen: chosen.unwrap_or(first),
+            list: engines,
+        })
     }
 
     /// Adds an engine and returns its id. If a built-in engine has the same keyword, the new
@@ -119,24 +200,5 @@ impl Store {
             self.db.execute("DELETE FROM engines WHERE id = ?1", [id])?;
         }
         Ok(())
-    }
-
-    /// The address to open for a search typed in the address bar.
-    pub fn search_url(&self, text: &str) -> Result<String> {
-        let engines = self.search_engines()?;
-        if let Some((first, words)) = text.trim().split_once(char::is_whitespace) {
-            let bang = first.strip_prefix('!');
-            let keyword = fold(bang.unwrap_or(first));
-            let named = engines.iter().find(|engine| {
-                engine.keyword == keyword && (bang.is_some() || engine.id.starts_with(CUSTOM))
-            });
-            if let Some(engine) = named {
-                return Ok(engine.search(words));
-            }
-        }
-        let chosen = self.setting(&keys::SEARCH_ENGINE)?;
-        // The chosen engine can be one that was removed.
-        let engine = engines.iter().find(|engine| engine.id == chosen);
-        Ok(engine.unwrap_or(&BUILT_IN_ENGINES[0]).search(text))
     }
 }

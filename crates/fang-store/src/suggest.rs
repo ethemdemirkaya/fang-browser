@@ -1,13 +1,16 @@
 use crate::fold::{fold_address, words};
-use crate::{Result, Store, Time, keys};
-use rusqlite::named_params;
-use std::collections::HashMap;
+use crate::{Result, Store, Time, icon_site, keys};
+use rusqlite::{OptionalExtension, named_params};
+use std::collections::{HashMap, HashSet};
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Suggestion {
     pub url: String,
     pub title: String,
     pub bookmarked: bool,
+    /// It is in the history, so it can be deleted there.
+    pub visited: bool,
 }
 
 /// What a bookmark is worth: about as much as two visits in the last days.
@@ -64,6 +67,14 @@ pub struct TopSite {
 /// The pages that are looked at to find the best sites.
 const TOP_PAGES: i64 = 400;
 
+/// Pages whose address starts with the text, with the rank of [`PAGES`].
+const STARTS: &str = "SELECT url, title, (visits + 2 * typed) *
+        CASE WHEN last_visit > ?2 - 14 * 86400000 THEN 100
+             WHEN last_visit > ?2 - 90 * 86400000 THEN 40
+             ELSE 10 END AS score
+     FROM pages WHERE substr(address, 1, length(?1)) = ?1
+     ORDER BY score DESC, last_visit DESC LIMIT 300";
+
 impl Store {
     /// The sites that are used most, without those that a person removed.
     pub fn top_sites(&self, now: Time, limit: usize) -> Result<Vec<TopSite>> {
@@ -106,18 +117,68 @@ impl Store {
         let mut found: HashMap<String, (i64, Suggestion)> = HashMap::new();
         if self.setting(&keys::SUGGEST_HISTORY)? {
             for (url, title, score) in self.matches(PAGES, &words, rows, Some(now))? {
-                add(&mut found, score, url, title, false);
+                add(&mut found, score, url, title, Source::History);
             }
         }
         if self.setting(&keys::SUGGEST_BOOKMARKS)? {
             for (url, title, score) in self.matches(BOOKMARKS, &words, rows, None)? {
-                add(&mut found, score * BOOKMARK, url, title, true);
+                add(&mut found, score * BOOKMARK, url, title, Source::Bookmark);
             }
         }
         let mut found: Vec<_> = found.into_values().collect();
         found.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.url.cmp(&y.url)));
         found.truncate(limit);
         Ok(found.into_iter().map(|(_, found)| found).collect())
+    }
+
+    /// The address that was most likely begun with `text`, if it is known from the history: the
+    /// start page of a site, or a whole address once `text` goes past the host.
+    pub fn complete(&self, text: &str, now: Time) -> Result<Option<Suggestion>> {
+        let [start, more, ..] = words(text);
+        if start.is_empty() || !more.is_empty() || !self.setting(&keys::SUGGEST_HISTORY)? {
+            return Ok(None);
+        }
+        let mut query = self.db.prepare(STARTS)?;
+        let pages = query.query_map((&start, now), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        // All pages of a site count together. The address comes from the best of them.
+        let mut sites: HashMap<String, (i64, Url)> = HashMap::new();
+        for page in pages {
+            let (url, title, score): (String, String, i64) = page?;
+            if start.contains('/') {
+                return Ok(Some(Suggestion {
+                    url,
+                    title,
+                    bookmarked: false,
+                    visited: true,
+                }));
+            }
+            let Ok(url) = Url::parse(&url) else { continue };
+            let site = sites.entry(icon_site(url.as_str()));
+            site.or_insert((0, url)).0 += score;
+        }
+        let best = sites.into_values().max();
+        let Some((_, mut url)) = best else {
+            return Ok(None);
+        };
+        url.set_path("/");
+        url.set_query(None);
+        url.set_fragment(None);
+        let title: Option<String> = self
+            .db
+            .query_row(
+                "SELECT title FROM pages WHERE url = ?1",
+                [url.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some(Suggestion {
+            url: url.into(),
+            visited: title.is_some(),
+            title: title.unwrap_or_default(),
+            bookmarked: false,
+        }))
     }
 
     fn matches(
@@ -148,24 +209,34 @@ fn site_host(url: &str) -> Option<String> {
     Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
 }
 
+#[derive(Clone, Copy)]
+enum Source {
+    History,
+    Bookmark,
+}
+
 fn add(
     found: &mut HashMap<String, (i64, Suggestion)>,
     score: i64,
     url: String,
     title: String,
-    bookmarked: bool,
+    source: Source,
 ) {
     let key = fold_address(&url).trim_end_matches('/').to_owned();
     let entry = found.entry(key).or_insert_with(|| {
         let suggestion = Suggestion {
             url,
             title: title.clone(),
-            bookmarked,
+            bookmarked: false,
+            visited: false,
         };
         (0, suggestion)
     });
     entry.0 = entry.0.saturating_add(score);
-    entry.1.bookmarked |= bookmarked;
+    match source {
+        Source::History => entry.1.visited = true,
+        Source::Bookmark => entry.1.bookmarked = true,
+    }
     if entry.1.title.is_empty() {
         entry.1.title = title;
     }

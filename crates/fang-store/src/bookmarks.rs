@@ -1,5 +1,6 @@
 use crate::fold::{fold_address, words};
 use crate::history::search_text;
+use crate::icons;
 use crate::netscape::{self, Item};
 use crate::{Error, Result, Store, Time, clean_title, clean_url, now};
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
@@ -135,7 +136,8 @@ impl Store {
         if changed == 0 {
             return Err(Error::Invalid("no such bookmark"));
         }
-        Ok(())
+        // The old address may have been the only one of its site.
+        icons::prune(&self.db)
     }
 
     /// Moves a bookmark or folder to place `index` in `folder`, counted without itself.
@@ -171,6 +173,7 @@ impl Store {
         check_own(id)?;
         self.db
             .execute("DELETE FROM bookmarks WHERE id = ?1", [id])?;
+        icons::prune(&self.db)?;
         self.erase()
     }
 

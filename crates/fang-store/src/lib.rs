@@ -19,6 +19,7 @@ mod cookies;
 mod downloads;
 mod fold;
 mod history;
+mod icons;
 mod netscape;
 mod schema;
 mod search;
@@ -32,7 +33,8 @@ pub use cookies::{Cookie, SameSite};
 pub use downloads::{Download, DownloadState, NewDownload};
 pub use fold::fold;
 pub use history::Visit;
-pub use search::{BUILT_IN_ENGINES, SearchEngine};
+pub use icons::icon_site;
+pub use search::{BUILT_IN_ENGINES, Engines, SearchEngine};
 pub use session::{LastSession, Tab, Window};
 pub use settings::{Key, Value, keys};
 pub use sites::{Decision, Permission};
@@ -155,7 +157,8 @@ pub struct Opened {
 /// What [`Store::clear`] removes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Clear {
-    /// Visits, and the saved session, which also lists pages. Save the session again after this.
+    /// Visits with the icons of their sites, and the saved session, which also lists pages. Save
+    /// the session again after this.
     pub history: bool,
     /// The list, not the files.
     pub downloads: bool,

@@ -102,6 +102,12 @@ const MIGRATIONS: &[&str] = &["
         created INTEGER NOT NULL,
         partition TEXT
     ) STRICT;
+", "
+    CREATE TABLE icons (
+        site TEXT PRIMARY KEY,
+        image BLOB NOT NULL,
+        changed INTEGER NOT NULL
+    ) STRICT;
 "];
 
 /// The version of the file, or an error if it is newer than this program.
