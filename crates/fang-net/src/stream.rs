@@ -14,7 +14,7 @@ use url::{Host, Url};
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(4);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A server that sends nothing for this long is given up.
-const SILENCE: Duration = Duration::from_secs(20);
+pub(crate) const SILENCE: Duration = Duration::from_secs(20);
 /// How often a waiting thread looks whether it was cancelled.
 pub(crate) const POLL: Duration = Duration::from_millis(50);
 
@@ -85,6 +85,21 @@ impl Stream {
         match self {
             Self::Plain(wire) => wire,
             Self::Tls(tls) => &mut tls.sock,
+        }
+    }
+
+    /// Whether the server chose HTTP/2 during the TLS handshake.
+    pub fn is_h2(&self) -> bool {
+        matches!(self, Self::Tls(tls) if tls.conn.alpn_protocol() == Some(b"h2"))
+    }
+
+    pub fn into_parts(self) -> (TcpStream, Option<ClientConnection>) {
+        match self {
+            Self::Plain(wire) => (wire.tcp, None),
+            Self::Tls(tls) => {
+                let (connection, wire) = tls.into_parts();
+                (wire.tcp, Some(connection))
+            }
         }
     }
 
@@ -252,6 +267,7 @@ pub(crate) fn tls_config() -> Arc<ClientConfig> {
             .with_no_client_auth()
         })
         .clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config.resumption = Resumption::in_memory_sessions(16);
     Arc::new(config)
 }

@@ -51,6 +51,10 @@ fn bad(message: &str) -> io::Error {
 fn line(input: &mut impl BufRead) -> io::Result<String> {
     let mut bytes = Vec::new();
     input.take(MAX_LINE).read_until(b'\n', &mut bytes)?;
+    if bytes.is_empty() {
+        // The connection ended between two lines, or before the answer.
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     if bytes.pop() != Some(b'\n') {
         return Err(bad("incomplete or too long line"));
     }

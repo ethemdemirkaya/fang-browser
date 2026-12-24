@@ -419,3 +419,32 @@ fn explains_bad_certificates() {
     let url = Url::parse("https://no-such-host.invalid/").unwrap();
     assert!(matches!(get(&url), Err(Error::Dns(_))));
 }
+
+/// Needs the internet. Real servers check what our own test server cannot.
+#[test]
+#[ignore]
+fn talks_http2_with_real_servers() {
+    for url in [
+        "https://nghttp2.org/",
+        "https://www.google.com/",
+        "https://www.cloudflare.com/",
+        "https://en.wikipedia.org/wiki/HTTP/2",
+        "https://github.com/",
+    ] {
+        let url = Url::parse(url).unwrap();
+        let client = Client::default();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut request = Request::page(url.clone());
+                    request.cache = CacheMode::Off;
+                    let response = client.send(&request).unwrap();
+                    assert_eq!(response.status, 200, "{url}");
+                    assert!(response.body.len() > 100);
+                });
+            }
+        });
+        // HTTP/1.1 would have kept several.
+        assert_eq!(client.idle_connections(), 1, "{url}");
+    }
+}

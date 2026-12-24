@@ -5,6 +5,8 @@ mod client;
 mod cookie;
 mod date;
 mod error;
+mod h2;
+mod hpack;
 mod http;
 mod pool;
 mod request;

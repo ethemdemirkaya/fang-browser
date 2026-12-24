@@ -1,12 +1,13 @@
 //! Keeps connections open between requests.
 
 use crate::error::{Error, Result};
+use crate::h2;
 use crate::request::Cancel;
 use crate::site::Site;
 use crate::stream::{POLL, Stream};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -55,6 +56,10 @@ impl Default for PoolLimits {
     }
 }
 
+/// Remembered hosts without HTTP/2. Forgetting one only costs a little time.
+const MAX_OLD: usize = 200;
+const MAX_SHARED: usize = 16;
+
 pub(crate) struct Pool {
     limits: PoolLimits,
     state: Mutex<State>,
@@ -66,6 +71,16 @@ struct State {
     /// Oldest first.
     idle: Vec<(Key, Connection, Instant)>,
     active: HashMap<Key, usize>,
+    /// HTTP/2 connections, oldest first. Each serves many requests at the same time.
+    shared: Vec<(Key, Arc<h2::Connection>)>,
+    /// Secure hosts that are known to speak only HTTP/1.1.
+    old: VecDeque<Key>,
+}
+
+/// How a request can go on.
+pub(crate) enum Turn<'a> {
+    Shared(Arc<h2::Connection>),
+    Slot(Slot<'a>),
 }
 
 impl Pool {
@@ -77,22 +92,31 @@ impl Pool {
         }
     }
 
-    /// Waits for permission to use one connection. The slot holds an open one if there
-    /// is one, unless `fresh` asks for a new one.
-    pub fn slot(
+    /// Waits for a connection, or for permission to open one. The slot holds an open one
+    /// if there is one, unless `fresh` asks for a new one.
+    pub fn turn(
         &self,
         key: &Key,
         fresh: bool,
         cancel: &Cancel,
         deadline: Instant,
-    ) -> Result<Slot<'_>> {
+    ) -> Result<Turn<'_>> {
         let mut state = self.state();
         loop {
             cancel.check()?;
             state.drop_old(self.limits.idle_time);
+            if let Some((_, found)) = state.shared.iter().find(|(other, _)| other == key) {
+                return Ok(Turn::Shared(found.clone()));
+            }
+            // The first connection shows if one is enough. Until then others wait.
+            let limit = if key.secure && !state.old.contains(key) {
+                1
+            } else {
+                self.limits.per_origin
+            };
             let here = state.active.get(key).copied().unwrap_or(0);
             let all: usize = state.active.values().sum();
-            if here < self.limits.per_origin && all < self.limits.active {
+            if here < limit && all < self.limits.active {
                 break;
             }
             if Instant::now() >= deadline {
@@ -114,21 +138,57 @@ impl Pool {
             connection = found.get_mut().is_quiet().then_some(found);
         }
         drop(state);
-        Ok(Slot {
+        Ok(Turn::Slot(Slot {
             pool: self,
             key: key.clone(),
             connection,
-        })
+        }))
+    }
+
+    pub fn share(&self, key: &Key, connection: Arc<h2::Connection>) {
+        let mut state = self.state();
+        if state.shared.len() >= MAX_SHARED {
+            // It still finishes the requests that it has.
+            state.shared.remove(0).1.close();
+        }
+        state.shared.push((key.clone(), connection));
+        drop(state);
+        self.freed.notify_all();
+    }
+
+    pub fn mark_old(&self, key: &Key) {
+        let mut state = self.state();
+        if !state.old.contains(key) {
+            if state.old.len() == MAX_OLD {
+                state.old.pop_front();
+            }
+            state.old.push_back(key.clone());
+        }
+        drop(state);
+        self.freed.notify_all();
     }
 
     pub fn close_idle(&self) {
-        self.state().idle = Vec::new();
+        let mut state = self.state();
+        state.idle = Vec::new();
+        state.shared.retain(|(_, connection)| {
+            let idle = connection.is_idle();
+            if idle {
+                connection.close();
+            }
+            !idle
+        });
     }
 
     pub fn idle(&self) -> usize {
         let mut state = self.state();
         state.drop_old(self.limits.idle_time);
-        state.idle.len()
+        let shared = state.shared.iter().filter(|(_, shared)| shared.is_idle());
+        state.idle.len() + shared.count()
+    }
+
+    pub fn idle_time(&self) -> Duration {
+        self.limits.idle_time
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -139,6 +199,16 @@ impl Pool {
 impl State {
     fn drop_old(&mut self, limit: Duration) {
         self.idle.retain(|(_, _, since)| since.elapsed() < limit);
+        self.shared.retain(|(_, connection)| connection.is_open());
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // Their threads would wait for the idle time otherwise.
+        for (_, connection) in &self.state().shared {
+            connection.close();
+        }
     }
 }
 

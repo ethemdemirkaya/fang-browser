@@ -4,18 +4,21 @@ use crate::cache::{Cache, CacheMode};
 use crate::cookie::{Context, CookieJar, CookiePolicy};
 use crate::date;
 use crate::error::{Error, Result};
+use crate::h2;
 use crate::http::{self, Headers, Parts};
-use crate::pool::{Connection, Key, Pool, PoolLimits};
+use crate::pool::{Connection, Key, Pool, PoolLimits, Slot, Turn};
 use crate::request::{Kind, Request, check_url};
 use crate::site::{Site, origin, same_origin};
 use crate::stream;
 use rustls::ClientConfig;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 use url::Url;
 
 const MAX_REDIRECTS: usize = 20;
+/// A server that refuses again and again is not worth more tries.
+const MAX_TRIES: usize = 3;
 const MAX_TLS_SITES: usize = 16;
 const USER_AGENT: &str = concat!("Fang/", env!("CARGO_PKG_VERSION"));
 
@@ -197,46 +200,75 @@ impl Client {
                 headers.push(("Cookie".into(), cookies));
             }
         }
+        let parts = self.transfer(hop, &key, &headers)?;
+        if request.credentials {
+            let context = Context::of(request, hop.cross_site);
+            for line in http::all(&parts.headers, "set-cookie") {
+                self.0.cookies.store(&context, line, date::now());
+            }
+        }
+        Ok(parts)
+    }
+
+    /// Chooses a connection, and repeats the request if that cannot do any harm.
+    fn transfer(&self, hop: &Hop, key: &Key, headers: &Headers) -> Result<Parts> {
+        let request = &hop.request;
+        let pool = &self.0.pool;
         // A connection can close just before the request arrives. Then nobody knows if the
         // server acted on it, so only requests without effects use old connections.
         let mut fresh = !request.is_safe();
+        let mut tries = 0;
         loop {
-            let pool = &self.0.pool;
-            let mut slot = pool.slot(&key, fresh, &request.cancel, hop.deadline)?;
-            let old = slot.connection.take();
-            let reused = old.is_some();
-            let mut connection = match old {
-                Some(connection) => connection,
-                None => Connection::new(stream::open(
-                    &request.url,
-                    || self.tls(&key.top),
-                    &request.cancel,
-                    hop.deadline,
-                )?),
-            };
-            let wire = connection.get_mut().wire();
-            wire.deadline = hop.deadline;
-            wire.cancel = request.cancel.clone();
-            if let Err(error) = hop.write(&headers, &mut connection) {
-                if reused && !matches!(error, Error::Timeout | Error::Cancelled) {
-                    fresh = true;
-                    continue;
+            tries += 1;
+            match pool.turn(key, fresh, &request.cancel, hop.deadline)? {
+                Turn::Shared(connection) => {
+                    let failure = match hop.send_shared(&connection, headers) {
+                        Ok(parts) => return Ok(parts),
+                        Err(failure) => failure,
+                    };
+                    let broken = matches!(failure.error, Error::Io(_)) && request.is_safe();
+                    if tries == MAX_TRIES || !(failure.untouched || broken) {
+                        return Err(failure.error);
+                    }
                 }
-                return Err(error);
-            }
-            let (parts, keep) =
-                http::read(&mut connection, request.method == "HEAD", request.limit())?;
-            if request.credentials {
-                let context = Context::of(request, hop.cross_site);
-                for line in http::all(&parts.headers, "set-cookie") {
-                    self.0.cookies.store(&context, line, date::now());
+                Turn::Slot(mut slot) => {
+                    let old = slot.connection.take();
+                    let reused = old.is_some();
+                    let connection = match old {
+                        Some(connection) => connection,
+                        None => match self.open(hop, key)? {
+                            Some(connection) => connection,
+                            // HTTP/2: take a turn on the new shared connection.
+                            None => {
+                                tries -= 1;
+                                continue;
+                            }
+                        },
+                    };
+                    match hop.send_alone(slot, connection, headers) {
+                        Err(Error::Io(_)) if reused => fresh = true,
+                        result => return result,
+                    }
                 }
             }
-            if keep && connection.buffer().is_empty() {
-                slot.keep(connection);
-            }
-            return Ok(parts);
         }
+    }
+
+    /// Opens a connection. Nothing means that it speaks HTTP/2 and is in the pool now.
+    fn open(&self, hop: &Hop, key: &Key) -> Result<Option<Connection>> {
+        let request = &hop.request;
+        let tls = || self.tls(&key.top);
+        let stream = stream::open(&request.url, tls, &request.cancel, hop.deadline)?;
+        let pool = &self.0.pool;
+        if stream.is_h2() {
+            let (tcp, tls) = stream.into_parts();
+            pool.share(key, h2::Connection::start(tcp, tls, pool.idle_time())?);
+            return Ok(None);
+        }
+        if key.secure {
+            pool.mark_old(key);
+        }
+        Ok(Some(Connection::new(stream)))
     }
 
     fn tls(&self, site: &Site) -> Arc<ClientConfig> {
@@ -359,38 +391,96 @@ impl Hop {
         })
     }
 
-    /// Writes the request and waits for the first byte of the answer.
-    fn write(&self, headers: &Headers, connection: &mut Connection) -> Result<()> {
-        let Request {
-            method, url, body, ..
-        } = &self.request;
-        let mut head = format!("{method} {}", url.path());
-        if let Some(query) = url.query() {
-            head += "?";
-            head += query;
+    /// One request on a connection that serves nobody else at the same time.
+    fn send_alone(
+        &self,
+        slot: Slot,
+        mut connection: Connection,
+        headers: &Headers,
+    ) -> Result<Parts> {
+        let request = &self.request;
+        let wire = connection.get_mut().wire();
+        wire.deadline = self.deadline;
+        wire.cancel = request.cancel.clone();
+        self.write(headers, connection.get_mut())?;
+        let bodiless = request.method == "HEAD";
+        let (parts, keep) = http::read(&mut connection, bodiless, request.limit())?;
+        if keep && connection.buffer().is_empty() {
+            slot.keep(connection);
         }
-        head += " HTTP/1.1\r\nHost: ";
-        head += url.host_str().unwrap_or("");
-        if let Some(port) = url.port() {
-            head += &format!(":{port}");
+        Ok(parts)
+    }
+
+    fn send_shared(
+        &self,
+        connection: &Arc<h2::Connection>,
+        headers: &Headers,
+    ) -> std::result::Result<Parts, h2::Failure> {
+        let request = &self.request;
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+            .collect();
+        let length = request.body.len().to_string();
+        let (host, path) = (host(&request.url), path(&request.url));
+        let mut head = vec![
+            (":method", request.method.as_str()),
+            (":scheme", request.url.scheme()),
+            (":authority", host.as_str()),
+            (":path", path),
+        ];
+        head.extend(headers.iter().map(|(name, value)| (name.as_str(), *value)));
+        if self.has_body() {
+            head.push(("content-length", &length));
         }
-        head += "\r\n";
+        connection.request(
+            &head,
+            &request.body,
+            request.limit(),
+            &request.cancel,
+            self.deadline,
+        )
+    }
+
+    /// POST and others send a length even if the body is empty.
+    fn has_body(&self) -> bool {
+        !self.request.body.is_empty() || !self.request.is_safe()
+    }
+
+    fn write(&self, headers: &Headers, stream: &mut impl Write) -> Result<()> {
+        let request = &self.request;
+        let mut head = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            request.method,
+            path(&request.url),
+            host(&request.url)
+        );
         for (name, value) in headers {
             head += &format!("{name}: {value}\r\n");
         }
-        if !body.is_empty() || !self.request.is_safe() {
-            head += &format!("Content-Length: {}\r\n", body.len());
+        if self.has_body() {
+            head += &format!("Content-Length: {}\r\n", request.body.len());
         }
         head += "\r\n";
-        let stream = connection.get_mut();
         // Every char of a header is one byte. `Request::check` refuses others.
         let head: Vec<u8> = head.chars().map(|c| c as u8).collect();
         stream.write_all(&head)?;
-        stream.write_all(body)?;
-        stream.flush()?;
-        if connection.fill_buf()?.is_empty() {
-            return Err(Error::Io("the server closed it without an answer".into()));
-        }
-        Ok(())
+        stream.write_all(&request.body)?;
+        Ok(stream.flush()?)
     }
+}
+
+/// Host and port, if it is not the usual one.
+fn host(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.into(),
+    }
+}
+
+/// Path and query as they are sent.
+fn path(url: &Url) -> &str {
+    let text = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    if text.is_empty() { "/" } else { text }
 }
