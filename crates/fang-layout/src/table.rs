@@ -464,8 +464,15 @@ impl<'a> Flow<'a> {
         for cell in &grid.cells {
             // The end of the last column that takes space.
             let end = starts[cell.column + cell.columns] - gaps.x;
-            let width = (end - starts[cell.column]).max(0.0);
-            placed.push(self.boxed(cell.elem, starts[cell.column], 0.0, width, None));
+            let start = starts[cell.column];
+            let width = (end - start).max(0.0);
+            // The first column is at the right if the text runs from there.
+            let x = if self.cx.block.rtl {
+                left + right - start - width
+            } else {
+                start
+            };
+            placed.push(self.boxed(cell.elem, x, 0.0, width, None));
         }
         let (heights, baselines) = self.row_heights(grid, &placed, height);
 

@@ -1,7 +1,7 @@
 //! Grid layout: placing items in rows and columns, and sizing those.
 
 use crate::flex::{align_offset, distribute};
-use crate::flow::{Elem, Flow, across, along, margins};
+use crate::flow::{Elem, Flow, across, along, ends, margins};
 use crate::measure::Widths;
 use fang_css::{Area, Justify, Line, MAX_LINES, Rare, Size, Track, TrackSize, Tracks};
 use std::collections::HashSet;
@@ -437,6 +437,7 @@ impl<'a> Flow<'a> {
     /// Lays out the content of a grid.
     pub fn grid(&mut self, elem: Elem<'a>) {
         let rare = elem.style.rare();
+        let rtl = elem.style.rtl;
         let mut items = self.items(elem);
         self.split_absolute(&mut items);
         let (left, top, width, height) = (self.cx.left, self.cx.y, self.cx.width, self.cx.height);
@@ -465,11 +466,19 @@ impl<'a> Flow<'a> {
             let style = item.style;
             let margin = margins(style, room);
             let align = style.rare().justify_self.unwrap_or(rare.justify_items);
-            let offset =
-                |free: f32| align_offset(align, style.margin.left, style.margin.right, free);
+            let autos = ends(style.margin, rtl);
+            let offset = |free: f32| align_offset(align, autos.0, autos.1, free);
             let free = room - across(margin);
             let item_width = self.used_width(*item, free, offset(0.0).is_some());
-            let x = left + x + margin.left + offset(free - item_width).unwrap_or(0.0);
+            let free = free - item_width;
+            let shift = offset(free).unwrap_or(0.0);
+            let x = left
+                + margin.left
+                + if rtl {
+                    width - x - room + free - shift
+                } else {
+                    x + shift
+                };
             let done = self.boxed(*item, x, 0.0, item_width, None);
             let outer = done.rect.height + along(margin);
             demands.push(Demand {

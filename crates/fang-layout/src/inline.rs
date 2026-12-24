@@ -1,24 +1,27 @@
 //! Lines of text and of boxes that sit between words.
 
-use crate::flow::{Elem, Flow, Mark, across, align, fade, font, margins, sides};
+use crate::flow::{Elem, Flow, Mark, across, align, ends, fade, font, margins, sides};
 use crate::{Item, Rect};
-use fang_css::{Display, Edges, LineHeight, Overflow, Style, VerticalAlign};
+use fang_css::{Display, Edges, LineHeight, Overflow, OverflowWrap, Style, VerticalAlign};
 use fang_dom::NodeId;
+use fang_text::{Font, bidi, lines};
 
 /// Space between a list marker and the text.
 const MARKER_GAP: f32 = 8.0;
-/// Words are only cut between letters if a line has room for at least this many em.
-/// Narrower boxes would show one letter per line, so there the word sticks out instead.
+/// Words wider than the window are cut, because the page cannot be scrolled sideways. Boxes
+/// narrower than this many em would show one letter per line, so there the word sticks out.
 const MIN_CUT: f32 = 3.0;
 /// Rounding must not break a line that was measured to fit exactly.
 pub(crate) const SLACK: f32 = 0.01;
-const TAB: &str = "        ";
+/// A tab leads to the next multiple of this many spaces.
+pub(crate) const TAB: &str = "        ";
+pub(crate) const SOFT_HYPHEN: char = '\u{ad}';
 
 /// The number or bullet of a list item, waiting for the first line of the item.
 pub(crate) struct Marker<'a> {
     pub text: String,
     pub style: &'a Style,
-    /// Left edge of the list item.
+    /// The edge of the list item where its lines begin.
     pub x: f32,
 }
 
@@ -26,6 +29,10 @@ enum Part<'a> {
     Text(&'a str),
     /// A space that disappears at the end of a line.
     Space,
+    /// Margin, border and padding at the start or the end of an element.
+    Gap {
+        start: bool,
+    },
     Box(Box<Atom>),
 }
 
@@ -47,6 +54,24 @@ struct Piece<'a> {
     link: Option<NodeId>,
     /// How far `vertical-align` lifts it above the baseline of the line.
     raise: f32,
+    /// Direction, see [`bidi::levels`].
+    level: u8,
+}
+
+/// Neighbouring pieces that look the same.
+struct Chunk<'a> {
+    /// Place in a line without any text from right to left.
+    from: f32,
+    /// Final place on the page.
+    x: f32,
+    width: f32,
+    text: String,
+    atom: Option<Box<Atom>>,
+    gap: bool,
+    style: &'a Style,
+    link: Option<NodeId>,
+    raise: f32,
+    level: u8,
 }
 
 /// Background and borders behind part of a line, from an element such as `<code>`.
@@ -67,7 +92,9 @@ pub(crate) struct Line<'a> {
     /// The last place where the line may be broken: index of the next piece.
     cut: usize,
     /// A collapsed space waits here until something follows it.
-    space: Option<(&'a Style, Option<NodeId>)>,
+    space: Option<(&'a Style, Option<NodeId>, u8)>,
+    /// The line was broken at an invisible hyphen, which now gets visible.
+    hyphen: bool,
     spans: Vec<Span<'a>>,
     /// Elements with a background that are not closed yet.
     open: Vec<Span<'a>>,
@@ -84,36 +111,6 @@ impl Line<'_> {
     }
 }
 
-fn is_wide(char: char) -> bool {
-    // Chinese, Japanese and Korean text has no spaces between words.
-    matches!(char, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}'
-        | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
-}
-
-/// Length of the first part of a word that must stay together.
-pub(crate) fn unbroken(word: &str) -> usize {
-    let mut before = None;
-    let mut last = None::<char>;
-    for (at, char) in word.char_indices() {
-        if let Some(last) = last {
-            let after_hyphen = matches!(last, '-' | '‐' | '–' | '—' | '\u{200b}')
-                && char.is_alphabetic()
-                && before.is_some();
-            let closing = matches!(
-                char,
-                '、' | '。' | '，' | '．' | '」' | '』' | '）' | '！' | '？'
-            );
-            let opening = matches!(last, '「' | '『' | '（');
-            if after_hyphen || (is_wide(last) || is_wide(char)) && !closing && !opening {
-                return at;
-            }
-        }
-        before = last;
-        last = Some(char);
-    }
-    word.len()
-}
-
 impl<'a> Flow<'a> {
     /// Text, an inline element, or a box inside a line.
     pub fn inline(&mut self, elem: Elem<'a>) {
@@ -123,10 +120,13 @@ impl<'a> Flow<'a> {
         let style = elem.style;
         if elem.name == "br" {
             if self.cx.line.is_empty() {
-                self.push(Part::Text(""), 0.0, style);
+                self.push(Part::Text(""), 0.0, self.base_level(), style);
             }
             self.end_line();
             return self.clear(style.clear);
+        }
+        if elem.name == "wbr" {
+            return self.allow_cut();
         }
         let link = self.enter_link(elem);
         if self.picture(elem).is_none() && (style.display == Display::Inline || self.is_deep()) {
@@ -148,7 +148,8 @@ impl<'a> Flow<'a> {
         self.cx.line.raise -= self.offset(style).1;
         let waiting = self.waiting.len();
         let start = self.cx.line.width;
-        self.gap(margin.left, style);
+        let (margin, sides) = (ends(margin, style.rtl), ends(sides, style.rtl));
+        self.gap(margin.0, true, style);
         let decorated = style.background.a > 0 || style.border != Edges::all(0.0);
         if decorated {
             self.flush_space();
@@ -162,14 +163,14 @@ impl<'a> Flow<'a> {
                 fills,
             });
         }
-        self.gap(sides.left, style);
+        self.gap(sides.0, true, style);
         self.children(elem);
-        self.gap(sides.right, style);
+        self.gap(sides.1, false, style);
         if decorated && let Some(mut span) = self.cx.line.open.pop() {
             span.to = self.cx.line.width;
             self.cx.line.spans.push(span);
         }
-        self.gap(margin.right, style);
+        self.gap(margin.1, false, style);
         self.cx.line.raise = raise;
         if style.is_positioned() && self.waiting.len() > waiting {
             // The line is not finished, so this ignores centering and line breaks.
@@ -190,10 +191,10 @@ impl<'a> Flow<'a> {
     }
 
     /// Horizontal margin, border and padding of inline elements.
-    fn gap(&mut self, width: f32, style: &'a Style) {
+    fn gap(&mut self, width: f32, start: bool, style: &'a Style) {
         if width != 0.0 {
             self.flush_space();
-            self.push(Part::Text(""), width, style);
+            self.push(Part::Gap { start }, width, 0, style);
         }
     }
 
@@ -221,6 +222,7 @@ impl<'a> Flow<'a> {
         self.push(
             Part::Box(Box::new(atom)),
             placed.rect.width + across(margin),
+            self.level_of(elem),
             style,
         );
         self.allow_cut();
@@ -233,6 +235,7 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// Text of an element, or of a text node inside it.
     pub fn text(&mut self, text: &'a str, style: &'a Style) {
         let space = style.white_space;
         if !space.keeps_lines() {
@@ -248,7 +251,7 @@ impl<'a> Flow<'a> {
             }
             if lines.peek().is_some() {
                 if self.cx.line.is_empty() {
-                    self.push(Part::Text(""), 0.0, style);
+                    self.push(Part::Text(""), 0.0, self.base_level(), style);
                 }
                 self.end_line();
             }
@@ -257,18 +260,29 @@ impl<'a> Flow<'a> {
 
     /// Text that keeps its spaces.
     fn spaced(&mut self, line: &'a str, style: &'a Style) {
-        let font = font(style);
-        for part in line.split_inclusive([' ', '\t']) {
-            let (word, end) = match part.strip_suffix('\t') {
-                Some(word) => (word, TAB),
-                None => (part, ""),
-            };
-            for text in [word, end] {
-                if !text.is_empty() {
-                    self.push(Part::Text(text), self.fonts.width(font, text), style);
-                }
+        let wraps = style.white_space.wraps();
+        let ends = |char| char == '\t' || wraps && char == ' ';
+        for part in line.split_inclusive(ends) {
+            let word = part.trim_end_matches(ends);
+            if wraps {
+                self.word(word, style);
+            } else {
+                self.part(word, style);
             }
-            if style.white_space.wraps() {
+            let end = &part[word.len()..];
+            if end.is_empty() {
+                continue;
+            }
+            let level = self.level_at(end).0;
+            let space = self.fonts.advance(font(style), ' ');
+            if end == "\t" {
+                let column = (self.cx.line.width / space.max(0.1)).max(0.0) as usize;
+                let tab = &TAB[column % TAB.len()..];
+                self.push(Part::Text(tab), space * tab.len() as f32, level, style);
+            } else {
+                self.push(Part::Space, space, level, style);
+            }
+            if wraps {
                 self.cx.line.cut = self.cx.line.pieces.len();
             }
         }
@@ -282,17 +296,19 @@ impl<'a> Flow<'a> {
                 self.word(word, style);
             }
             if words.peek().is_some() && !self.cx.line.is_empty() {
-                self.cx.line.space.get_or_insert((style, self.link));
+                let level = self.level_at(&word[word.len()..]).0;
+                let space = &mut self.cx.line.space;
+                space.get_or_insert((style, self.link, level));
             }
         }
     }
 
     /// Adds the waiting space to the line.
     fn flush_space(&mut self) {
-        if let Some((style, link)) = self.cx.line.space.take() {
+        if let Some((style, link, level)) = self.cx.line.space.take() {
             let width = self.fonts.advance(font(style), ' ');
             let link = std::mem::replace(&mut self.link, link);
-            self.push(Part::Space, width, style);
+            self.push(Part::Space, width, level, style);
             self.link = link;
             if style.white_space.wraps() {
                 self.cx.line.cut = self.cx.line.pieces.len();
@@ -300,44 +316,105 @@ impl<'a> Flow<'a> {
         }
     }
 
-    fn word(&mut self, mut word: &'a str, style: &'a Style) {
+    fn word(&mut self, word: &'a str, style: &'a Style) {
+        let spaced = self.cx.line.space.is_some();
         self.flush_space();
-        let font = font(style);
-        let wraps = style.white_space.wraps();
-        while !word.is_empty() {
-            let (part, rest) = word.split_at(if wraps { unbroken(word) } else { word.len() });
-            let width = self.fonts.width(font, part);
-            if wraps && width > self.cx.width + SLACK && self.cx.width >= MIN_CUT * font.size {
-                self.long_word(part, style);
-            } else {
-                self.push(Part::Text(part), width, style);
+        if !style.white_space.wraps() {
+            return self.part(word, style);
+        }
+        let how = style.text().word_break;
+        if !spaced
+            && let Some(before) = self.last_letter()
+            && let Some(first) = word.chars().next()
+            && lines::breaks_between(before, first, how)
+        {
+            self.allow_cut();
+        }
+        let mut parts = lines::parts(word, how).peekable();
+        while let Some(part) = parts.next() {
+            self.part(part, style);
+            if parts.peek().is_none() {
+                return;
             }
-            if !rest.is_empty() {
-                self.cx.line.cut = self.cx.line.pieces.len();
+            if part.ends_with(SOFT_HYPHEN) {
+                // There must also be room for the hyphen.
+                let hyphen = self.fonts.advance(font(style), '-');
+                if self.cx.line.width + hyphen > self.line_space().1 + SLACK {
+                    continue;
+                }
             }
-            word = rest;
+            self.cx.line.cut = self.cx.line.pieces.len();
         }
     }
 
-    /// Breaks a word that is too long for any line between its characters.
+    /// The letter at the end of the line, if it can belong to the next word.
+    fn last_letter(&self) -> Option<char> {
+        match self.cx.line.pieces.last()?.part {
+            Part::Text(text) => text.chars().next_back(),
+            _ => None,
+        }
+    }
+
+    /// Text that is only broken in an emergency.
+    fn part(&mut self, text: &'a str, style: &'a Style) {
+        let width = self.text_width(text, style);
+        if style.white_space.wraps() && width > self.cx.width + SLACK {
+            let wide = width > self.window.width && self.cx.width >= MIN_CUT * style.font_size;
+            if wide || style.text().overflow_wrap != OverflowWrap::Normal {
+                return self.long_word(text, style);
+            }
+        }
+        self.leveled(text, style);
+    }
+
+    /// Adds text whose parts can have different directions.
+    fn leveled(&mut self, mut text: &'a str, style: &'a Style) {
+        while !text.is_empty() {
+            let (level, length) = self.level_at(text);
+            let (part, rest) = text.split_at(length);
+            let width = self.fonts.width(leveled(style, level), part);
+            self.push(Part::Text(part), width, level, style);
+            text = rest;
+        }
+    }
+
+    fn text_width(&self, mut text: &str, style: &Style) -> f32 {
+        let mut width = 0.0;
+        while !text.is_empty() {
+            let (level, length) = self.level_at(text);
+            width += self.fonts.width(leveled(style, level), &text[..length]);
+            text = &text[length..];
+        }
+        width
+    }
+
+    /// Breaks a word that is too long for any line between its letters.
     fn long_word(&mut self, word: &'a str, style: &'a Style) {
-        let font = font(style);
-        let (mut start, mut width) = (0, 0.0);
-        let mut at = 0;
+        let font = leveled(style, self.level_at(word).0);
+        let line = &self.cx.line;
+        if !line.is_empty() && line.cut == line.pieces.len() {
+            self.end_line();
+        }
+        let (mut start, mut at, mut width) = (0, 0, 0.0);
         for (end, advance) in self.fonts.clusters(font, word) {
             let used = self.cx.line.width + width;
             if used > 0.0 && used + advance > self.line_space().1 + SLACK {
-                self.push(Part::Text(&word[start..at]), width, style);
+                self.leveled(&word[start..at], style);
                 self.end_line();
                 (start, width) = (at, 0.0);
             }
             width += advance;
             at = end;
         }
-        self.push(Part::Text(&word[start..]), width, style);
+        self.leveled(&word[start..], style);
     }
 
-    fn push(&mut self, part: Part<'a>, width: f32, style: &'a Style) {
+    fn push(&mut self, part: Part<'a>, width: f32, level: u8, style: &'a Style) {
+        if self.cx.line.is_empty() && self.cx.indent != 0.0 {
+            let indent = std::mem::take(&mut self.cx.indent);
+            let block = self.cx.block;
+            self.push(Part::Gap { start: true }, indent, 0, block);
+        }
         let is_space = matches!(part, Part::Space);
         let line = &mut self.cx.line;
         line.pieces.push(Piece {
@@ -347,6 +424,7 @@ impl<'a> Flow<'a> {
             style,
             link: self.link,
             raise: line.raise,
+            level,
         });
         line.width += width;
         if is_space {
@@ -413,6 +491,8 @@ impl<'a> Flow<'a> {
             }
         }
         next.open = open;
+        line.hyphen = matches!(line.pieces.last(), Some(Piece { part: Part::Text(text), .. })
+            if text.ends_with(SOFT_HYPHEN));
         self.finish_line();
         self.place_late_floats();
         self.cx.line = next;
@@ -467,6 +547,18 @@ impl<'a> Flow<'a> {
         {
             line.width -= line.pieces.pop().map_or(0.0, |piece| piece.width);
         }
+        if line.hyphen
+            && let Some(last) = line.pieces.last()
+        {
+            let hyphen = Piece {
+                x: line.width,
+                width: self.fonts.advance(font(last.style), '-'),
+                part: Part::Text("-"),
+                ..*last
+            };
+            line.width += hyphen.width;
+            line.pieces.push(hyphen);
+        }
         let block = self.cx.block;
         // Every line is at least as high as an empty one in the style of the block.
         let (mut above, mut below) = self.extent(block);
@@ -496,116 +588,174 @@ impl<'a> Flow<'a> {
         let height = (above + below).max(0.0);
 
         let (left, room) = self.line_space();
-        let free = (room - line.width).max(0.0);
-        let start = left + free * align(block);
         let top = self.cx.y;
         let baseline = top + above;
         self.cx.baseline.get_or_insert(baseline);
         self.cx.last_baseline = Some(baseline);
         self.draw_markers(0, baseline);
-        for span in &line.spans {
-            self.draw_span(span, start, baseline);
+        let ordered = line.pieces.iter().all(|piece| piece.level == 0);
+        let mut chunks = chunks(line.pieces);
+        if !ordered || block.rtl {
+            resolve_gaps(&mut chunks, u8::from(block.rtl));
+            bidi::reorder(&mut chunks, |chunk| chunk.level);
         }
-
-        let mut pieces = line.pieces.into_iter().peekable();
-        while let Some(piece) = pieces.next() {
-            let x = start + piece.x;
-            let first = match piece.part {
-                Part::Box(atom) => {
-                    let up = match piece.style.vertical_align {
-                        VerticalAlign::Top => above,
-                        VerticalAlign::Bottom => atom.height - below,
-                        VerticalAlign::Middle => atom.height / 2.0 + middle,
-                        VerticalAlign::Raise(px) => atom.baseline + px,
-                        VerticalAlign::Baseline => atom.baseline,
-                    };
-                    let y = baseline - up - piece.raise;
-                    self.shift(atom.from, atom.to, x, y);
-                    continue;
+        if block.ellipsis && block.overflow != Overflow::Visible && line.width > room + SLACK {
+            self.shorten(&mut chunks, room);
+            line.width = chunks.iter().map(|chunk| chunk.width).sum();
+        }
+        let free = room - line.width;
+        let start = left
+            + if free > 0.0 {
+                free * align(block)
+            } else if block.rtl {
+                // A line that is too long begins in its place and sticks out at the end.
+                free
+            } else {
+                0.0
+            };
+        let mut x = start;
+        for chunk in &mut chunks {
+            chunk.x = x;
+            x += chunk.width;
+        }
+        for span in &mut line.spans {
+            if ordered && !block.rtl {
+                let end = (start + span.to).min(x);
+                self.draw_span(span, start + span.from, end, baseline);
+            } else {
+                for (from, to) in places(&chunks, span) {
+                    self.draw_span(span, from, to, baseline);
                 }
-                Part::Space => " ",
-                Part::Text(text) => text,
-            };
-            // Neighbours with the same look become one item, to save memory.
-            let mut text = String::from(first);
-            let mut width = piece.width;
-            while let Some(next) = pieces.next_if(|next| {
-                !matches!(next.part, Part::Box(_))
-                    && std::ptr::eq(next.style, piece.style)
-                    && next.link == piece.link
-                    && next.raise == piece.raise
-                    // Padding moves the text after it, so it cannot be merged.
-                    && !(matches!(next.part, Part::Text("")) && next.width != 0.0)
-                    && !(first.is_empty() && piece.width != 0.0)
-            }) {
-                text.push_str(match next.part {
-                    Part::Text(text) => text,
-                    _ => " ",
-                });
-                width += next.width;
             }
-            let area = Rect {
-                x,
-                y: top,
-                width,
-                height,
-            };
-            self.put_piece(text, area, baseline - piece.raise, piece.style, piece.link);
+        }
+        for chunk in chunks {
+            if let Some(atom) = chunk.atom {
+                let up = match chunk.style.vertical_align {
+                    VerticalAlign::Top => above,
+                    VerticalAlign::Bottom => atom.height - below,
+                    VerticalAlign::Middle => atom.height / 2.0 + middle,
+                    VerticalAlign::Raise(px) => atom.baseline + px,
+                    VerticalAlign::Baseline => atom.baseline,
+                };
+                let y = baseline - up - chunk.raise;
+                self.shift(atom.from, atom.to, chunk.x, y);
+            } else {
+                self.put_chunk(chunk, top, height, baseline);
+            }
         }
         self.cx.y += height;
     }
 
-    fn put_piece(
-        &mut self,
-        text: String,
-        area: Rect,
-        baseline: f32,
-        style: &Style,
-        link: Option<NodeId>,
-    ) {
-        self.add_link(area, link);
-        if style.underline && !style.hidden && area.width > 0.0 && !text.is_empty() {
-            let thickness = (style.font_size / 16.0).max(1.0);
-            self.page.items.push(Item::Fill {
-                rect: Rect {
-                    y: baseline + thickness,
-                    height: thickness,
-                    ..area
-                },
-                color: fade(style.color, style.opacity),
-            });
+    /// Cuts a line that is too long and ends it with an ellipsis.
+    fn shorten(&mut self, chunks: &mut Vec<Chunk<'a>>, room: f32) {
+        let block = self.cx.block;
+        let dots = self.fonts.advance(font(block), '…');
+        // Text from right to left loses its left end.
+        if block.rtl {
+            chunks.reverse();
         }
-        self.put_text(area.x, baseline, text, style);
+        let mut left = (room - dots).max(0.0);
+        let mut count = 0;
+        let mut hidden = Vec::new();
+        for chunk in chunks.iter_mut() {
+            if chunk.width > left {
+                if chunk.atom.is_none() && !chunk.gap {
+                    let font = leveled(chunk.style, chunk.level);
+                    let (end, width) = self.fonts.fit(font, &chunk.text, left);
+                    chunk.text.truncate(end);
+                    chunk.width = width;
+                    count += 1;
+                }
+                break;
+            }
+            left -= chunk.width;
+            count += 1;
+        }
+        hidden.extend(chunks.drain(count..).filter_map(|chunk| chunk.atom));
+        for atom in hidden {
+            // Boxes that do not fit go to where the block cuts them off.
+            let away = if block.rtl { -1e6 } else { 1e6 };
+            self.shift(atom.from, atom.to, away, self.cx.y);
+        }
+        chunks.push(Chunk {
+            from: f32::MAX,
+            x: 0.0,
+            width: dots,
+            text: "…".into(),
+            atom: None,
+            gap: false,
+            style: block,
+            link: None,
+            raise: 0.0,
+            level: u8::from(block.rtl),
+        });
+        if block.rtl {
+            chunks.reverse();
+        }
+    }
+
+    fn put_chunk(&mut self, chunk: Chunk<'a>, top: f32, height: f32, baseline: f32) {
+        let style = chunk.style;
+        let area = Rect {
+            x: chunk.x,
+            y: top,
+            width: chunk.width,
+            height,
+        };
+        self.add_link(area, chunk.link);
+        let baseline = baseline - chunk.raise;
+        if !style.hidden && area.width > 0.0 && !chunk.text.is_empty() {
+            let thickness = (style.font_size / 16.0).max(1.0);
+            let ascent = self.fonts.metrics(font(style)).ascent;
+            for (wanted, y) in [
+                (style.underline, baseline + thickness),
+                (style.overline, baseline - ascent),
+                (style.line_through, baseline - style.font_size * 0.3),
+            ] {
+                if wanted {
+                    self.page.items.push(Item::Fill {
+                        rect: Rect {
+                            y,
+                            height: thickness,
+                            ..area
+                        },
+                        color: fade(style.line_color, style.opacity),
+                    });
+                }
+            }
+        }
+        let font = leveled(style, chunk.level);
+        self.put_text(area.x, baseline, chunk.text, font, style);
     }
 
     /// Draws the background and borders of an inline element on one line.
-    fn draw_span(&mut self, span: &Span<'a>, start: f32, baseline: f32) {
+    fn draw_span(&mut self, span: &mut Span<'a>, from: f32, to: f32, baseline: f32) {
         let style = span.style;
         let metrics = self.fonts.metrics(font(style));
         let sides = sides(style, self.cx.width);
         let rect = Rect {
-            x: start + span.from,
+            x: from,
             y: baseline - span.raise - metrics.ascent - sides.top,
-            width: span.to - span.from,
+            width: to - from,
             height: metrics.ascent + metrics.descent + sides.top + sides.bottom,
         };
         if rect.width <= 0.0 {
             return;
         }
-        let fills = match span.fills {
+        let fills = match span.fills.take() {
             Some(fills) => fills,
             None => self.reserve(style),
         };
         self.fill_boxes(fills, style, rect);
     }
 
-    fn put_text(&mut self, x: f32, baseline: f32, text: String, style: &Style) {
+    fn put_text(&mut self, x: f32, baseline: f32, text: String, font: Font, style: &Style) {
         if !style.hidden && !text.trim().is_empty() {
             self.page.items.push(Item::Text {
                 x,
                 baseline,
                 text: text.into(),
-                font: font(style),
+                font,
                 color: fade(style.color, style.opacity),
             });
         }
@@ -613,9 +763,14 @@ impl<'a> Flow<'a> {
 
     fn draw_markers(&mut self, from: usize, baseline: f32) {
         for marker in self.cx.markers.split_off(from) {
-            let width = self.fonts.width(font(marker.style), &marker.text);
-            let x = marker.x - MARKER_GAP - width;
-            self.put_text(x, baseline, marker.text, marker.style);
+            let font = font(marker.style);
+            let width = self.fonts.width(font, &marker.text);
+            let x = if marker.style.rtl {
+                marker.x + MARKER_GAP
+            } else {
+                marker.x - MARKER_GAP - width
+            };
+            self.put_text(x, baseline, marker.text, font, marker.style);
         }
     }
 
@@ -628,4 +783,95 @@ impl<'a> Flow<'a> {
             self.cx.y += (above + below).max(0.0);
         }
     }
+}
+
+/// The font for text of a level.
+fn leveled(style: &Style, level: u8) -> Font {
+    Font {
+        rtl: level % 2 == 1,
+        ..font(style)
+    }
+}
+
+/// Joins neighbours with the same look, to save memory.
+fn chunks(pieces: Vec<Piece>) -> Vec<Chunk> {
+    let mut chunks: Vec<Chunk> = Vec::new();
+    for piece in pieces {
+        let (text, atom, gap) = match piece.part {
+            Part::Text(text) => (text, None, None),
+            Part::Space => (" ", None, None),
+            Part::Gap { start } => ("", None, Some(start)),
+            Part::Box(atom) => ("", Some(atom), None),
+        };
+        if atom.is_none()
+            && gap.is_none()
+            && let Some(last) = chunks.last_mut()
+            && last.atom.is_none()
+            && !last.gap
+            && std::ptr::eq(last.style, piece.style)
+            && last.link == piece.link
+            && last.raise == piece.raise
+            && last.level == piece.level
+        {
+            last.text.push_str(text);
+            last.width += piece.width;
+            continue;
+        }
+        chunks.push(Chunk {
+            from: piece.x,
+            x: 0.0,
+            width: piece.width,
+            text: text.into(),
+            atom,
+            gap: gap.is_some(),
+            style: piece.style,
+            link: piece.link,
+            raise: piece.raise,
+            // The start of an element belongs to what comes next.
+            level: if gap == Some(true) { NEXT } else { piece.level },
+        });
+    }
+    chunks
+}
+
+/// Stands for the level of the following chunk.
+const NEXT: u8 = u8::MAX;
+
+/// Gives gaps the direction of the text that they belong to.
+fn resolve_gaps(chunks: &mut [Chunk], base: u8) {
+    let mut level = base;
+    for chunk in &mut *chunks {
+        if chunk.gap && chunk.level != NEXT {
+            chunk.level = level;
+        } else {
+            level = chunk.level;
+        }
+    }
+    let mut level = base;
+    for chunk in chunks.iter_mut().rev() {
+        if chunk.level == NEXT {
+            chunk.level = level;
+        }
+        level = chunk.level;
+    }
+}
+
+/// Where the parts of an element are after sorting, from left to right.
+fn places(chunks: &[Chunk], span: &Span) -> Vec<(f32, f32)> {
+    let mut places: Vec<(f32, f32)> = Vec::new();
+    for chunk in chunks {
+        let (from, to) = (
+            chunk.from.max(span.from),
+            span.to.min(chunk.from + chunk.width),
+        );
+        if to - from <= SLACK {
+            continue;
+        }
+        let end = chunk.x + chunk.width;
+        match places.last_mut() {
+            Some(last) if chunk.x - last.1 <= SLACK => last.1 = end,
+            _ => places.push((chunk.x, end)),
+        }
+    }
+    places
 }

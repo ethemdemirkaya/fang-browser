@@ -1,7 +1,7 @@
 //! Flexible boxes: items in rows or columns that share the free space.
 
 use crate::Rect;
-use crate::flow::{Elem, Flow, Placed, across, along, margins, sides};
+use crate::flow::{Elem, Flow, Placed, across, along, ends, margins, sides};
 use crate::inline::SLACK;
 use crate::measure::Widths;
 use fang_css::{Edges, ItemAlign, Justify, Overflow, Size, Style};
@@ -326,8 +326,11 @@ impl<'a> Flow<'a> {
         let mut below = 0.0f32;
         for item in items {
             let own = item.elem.style;
-            x += item.margin.left + auto * is_auto(own.margin.left) as f32;
-            let left = if rare.flex_reverse {
+            let from_right = rare.flex_reverse != style.rtl;
+            let (before, after) = ends(item.margin, from_right);
+            let autos = ends(own.margin, from_right);
+            x += before + auto * is_auto(autos.0) as f32;
+            let left = if from_right {
                 self.cx.width - x - item.size
             } else {
                 x
@@ -340,8 +343,8 @@ impl<'a> Flow<'a> {
                 .filter(|_| stretches)
                 .map(|height| (height - along(item.margin)).max(0.0));
             let placed = self.boxed(item.elem, self.cx.left + left, 0.0, item.size, height);
-            x += item.size + item.margin.right + gap + between;
-            x += auto * is_auto(own.margin.right) as f32;
+            x += item.size + after + gap + between;
+            x += auto * is_auto(autos.1) as f32;
             let outer = placed.rect.height + along(item.margin);
             if align == ItemAlign::Baseline {
                 let line_above = placed.baseline.unwrap_or(placed.rect.height) + item.margin.top;
@@ -404,8 +407,9 @@ impl<'a> Flow<'a> {
             let fixed = align_offset(align, own.margin.left, own.margin.right, 0.0).is_some();
             let width = self.used_width(elem, free, fixed);
             let room = free - width;
-            let left = align_offset(align, own.margin.left, own.margin.right, room);
-            let x = self.cx.left + margin.left + left.unwrap_or(0.0);
+            let own_ends = ends(own.margin, style.rtl);
+            let shift = align_offset(align, own_ends.0, own_ends.1, room).unwrap_or(0.0);
+            let x = self.cx.left + margin.left + if style.rtl { room - shift } else { shift };
             let mut item = self.boxed(elem, x, 0.0, width, None);
             let sides = along(sides(own, self.cx.width));
             if let Some(basis) = self.css_height(own, own.rare().flex_basis, sides) {

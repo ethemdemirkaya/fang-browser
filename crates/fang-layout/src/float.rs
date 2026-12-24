@@ -160,11 +160,14 @@ impl<'a> Flow<'a> {
 
     /// Places the floats that had to wait for the end of a line.
     pub fn place_late_floats(&mut self) {
+        // This can happen in the middle of a text.
+        let current = self.current.clone();
         for (elem, link) in std::mem::take(&mut self.cx.late_floats) {
             let outer = std::mem::replace(&mut self.link, link);
             self.place_float(elem);
             self.link = outer;
         }
+        self.current = current;
     }
 
     fn place_float(&mut self, elem: Elem<'a>) {

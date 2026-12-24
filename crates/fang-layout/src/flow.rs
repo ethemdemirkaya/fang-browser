@@ -1,5 +1,6 @@
 //! Block layout, and the state that all kinds of layout share.
 
+use crate::direction::{Levels, Texts, transform};
 use crate::float::{Floats, LateFloats};
 use crate::inline::{Line, Marker};
 use crate::measure::Widths;
@@ -11,6 +12,7 @@ use fang_css::{
 use fang_dom::{Document, NodeData, NodeId};
 use fang_text::{Font, Fonts};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Deeper tables, flex boxes and similar are laid out as plain blocks. They need much more
 /// stack space than blocks, and hostile pages nest them as deep as the parser allows.
@@ -87,6 +89,8 @@ pub(crate) struct Waiting<'a> {
     /// Where it would be without positioning.
     pub x: f32,
     pub y: f32,
+    /// `x` is the right edge.
+    pub from_right: bool,
 }
 
 /// State inside one block formatting context.
@@ -99,6 +103,8 @@ pub(crate) struct Context<'a> {
     /// `min-height` of the box, which flex and grid fill like a real height.
     pub min_height: f32,
     pub y: f32,
+    /// `text-indent`, until the first line begins.
+    pub indent: f32,
     /// Margin that may still collapse with the next one.
     pub margin: f32,
     /// Top edge of each open block, unknown while its margin can still collapse.
@@ -121,6 +127,7 @@ impl<'a> Context<'a> {
             height,
             min_height: 0.0,
             y,
+            indent: indent(block, width),
             margin: 0.0,
             tops: Vec::new(),
             block,
@@ -139,6 +146,12 @@ pub(crate) struct Flow<'a> {
     pub styles: &'a Styles,
     pub fonts: &'a Fonts,
     pub images: &'a dyn Images,
+    texts: &'a Texts,
+    /// Direction of the texts, if any of them runs from right to left.
+    pub levels: Option<Levels>,
+    /// The text that is laid out now, with its levels.
+    pub current: (&'a str, Rc<[(usize, u8)]>),
+    pub window: Rect,
     pub page: Page,
     pub cx: Context<'a>,
     pub link: Option<NodeId>,
@@ -160,11 +173,22 @@ pub(crate) fn run(
     viewport: Viewport,
     images: &dyn Images,
 ) -> Page {
+    let texts = transform(doc, styles);
+    let window = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport.width,
+        height: viewport.height,
+    };
     let mut flow = Flow {
         doc,
         styles,
         fonts,
         images,
+        texts: &texts,
+        levels: None,
+        current: ("", Rc::default()),
+        window,
         page: Page {
             height: 0.0,
             background: canvas(doc, styles),
@@ -179,21 +203,16 @@ pub(crate) fn run(
         waiting: Vec::new(),
         measured: HashMap::new(),
     };
-    for child in doc.children(doc.root()) {
-        if doc.element(child).is_some() {
-            let elem = flow.elem(child);
-            flow.child(elem);
-        }
+    let roots = doc.children(doc.root());
+    let roots = roots.filter(|child| doc.element(*child).is_some());
+    let roots: Vec<_> = roots.map(|child| flow.elem(child)).collect();
+    flow.levels = flow.find_levels(&roots);
+    for elem in roots {
+        flow.child(elem);
     }
     flow.end_line();
     flow.commit();
     let height = flow.cx.y.max(flow.cx.floats.bottom());
-    let window = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: viewport.width,
-        height: viewport.height,
-    };
     flow.place_waiting(0, window, true);
     let mut page = flow.page;
     sort_items(&mut page.items, flow.layers);
@@ -246,6 +265,11 @@ pub(crate) fn fade(color: Color, opacity: f32) -> Color {
     }
 }
 
+/// Extra space at the beginning of the first line.
+fn indent(block: &Style, width: f32) -> f32 {
+    block.text().indent.resolve(width).unwrap_or(0.0)
+}
+
 /// The part of the free space that goes to the left of a line.
 pub(crate) fn align(block: &Style) -> f32 {
     match block.align {
@@ -254,6 +278,15 @@ pub(crate) fn align(block: &Style) -> f32 {
         Align::Right => 1.0,
         Align::Start => f32::from(u8::from(block.rtl)),
         Align::End => f32::from(u8::from(!block.rtl)),
+    }
+}
+
+/// The left and right values, or the other way round, for content that starts at the right.
+pub(crate) fn ends<T: Copy>(edges: Edges<T>, from_right: bool) -> (T, T) {
+    if from_right {
+        (edges.right, edges.left)
+    } else {
+        (edges.left, edges.right)
     }
 }
 
@@ -321,7 +354,7 @@ impl<'a> Flow<'a> {
                 kind,
                 name: "",
                 style,
-                text: Some((text, style)),
+                text: Some((self.changed(elem.id, kind, text), style)),
             })
         };
         out.extend(generated(self.styles.before(elem.id), Kind::Before));
@@ -333,7 +366,7 @@ impl<'a> Flow<'a> {
                     kind: Kind::Text,
                     name: "",
                     style: &BLANK,
-                    text: Some((text, elem.style)),
+                    text: Some((self.changed(id, Kind::Text, text), elem.style)),
                 }),
                 NodeData::Element(_) => {
                     let kid = self.elem(id);
@@ -347,6 +380,11 @@ impl<'a> Flow<'a> {
             }
         }
         out.extend(generated(self.styles.after(elem.id), Kind::After));
+    }
+
+    /// The text after `text-transform`.
+    fn changed(&self, id: NodeId, kind: Kind, text: &'a str) -> &'a str {
+        self.texts.get(&(id, kind)).map_or(text, String::as_str)
     }
 
     pub fn blank(&self) -> &'a Style {
@@ -465,10 +503,9 @@ impl<'a> Flow<'a> {
 
     /// Lays out what is inside a box that has no special layout of its own.
     pub fn children(&mut self, elem: Elem<'a>) {
-        if let Some(alt) = self.alt(elem) {
-            return self.text(alt, elem.style);
-        }
-        if let Some((text, style)) = elem.text {
+        let own = self.alt(elem).map(|alt| (alt, elem.style));
+        if let Some((text, style)) = own.or(elem.text) {
+            self.enter_text(elem, text);
             return self.text(text, style);
         }
         for kid in self.kids(elem) {
@@ -535,12 +572,14 @@ impl<'a> Flow<'a> {
         let margin = margins(style, self.cx.width);
         let rest = (self.cx.width - width - across(margin)).max(0.0);
         let block = self.cx.block;
+        // Without `auto`, the margin at the end gives way.
+        let end = if block.rtl { rest } else { 0.0 };
         margin.left
             + match (style.margin.left, style.margin.right) {
                 (Size::Auto, Size::Auto) => rest / 2.0,
                 (Size::Auto, _) => rest,
                 (_, Size::Auto) => 0.0,
-                _ if !block.align_blocks => 0.0,
+                _ if !block.align_blocks => end,
                 _ => rest * align(block),
             }
     }
@@ -588,6 +627,7 @@ impl<'a> Flow<'a> {
         self.cx.width = (width - across(sides)).max(0.0);
         self.cx.height = height;
         self.cx.block = elem.line_style();
+        self.cx.indent = indent(self.cx.block, self.cx.width);
         let markers = self.cx.markers.len();
         if style.display == Display::ListItem {
             self.add_marker(elem);
@@ -596,6 +636,7 @@ impl<'a> Flow<'a> {
         self.end_line();
         self.draw_markers_from(markers);
         (self.cx.left, self.cx.width, self.cx.height, self.cx.block) = outer;
+        self.cx.indent = 0.0;
 
         self.limit_height(style, sides, height);
         if sides.bottom > 0.0 {
@@ -869,21 +910,30 @@ impl<'a> Flow<'a> {
             }
             None => 1,
         };
+        let rtl = elem.style.rtl;
+        // The dot stands on the side of the text.
+        let dotted = |number: String| {
+            if rtl {
+                format!(".{number}")
+            } else {
+                format!("{number}.")
+            }
+        };
         let text = match elem.style.list_style {
             ListStyle::None => return,
             ListStyle::Disc => "•".into(),
             ListStyle::Circle => "◦".into(),
             ListStyle::Square => "▪".into(),
-            ListStyle::Decimal => format!("{number}."),
-            ListStyle::LowerAlpha => format!("{}.", letters(number, 'a')),
-            ListStyle::UpperAlpha => format!("{}.", letters(number, 'A')),
-            ListStyle::LowerRoman => format!("{}.", roman(number)),
-            ListStyle::UpperRoman => format!("{}.", roman(number).to_uppercase()),
+            ListStyle::Decimal => dotted(number.to_string()),
+            ListStyle::LowerAlpha => dotted(letters(number, 'a')),
+            ListStyle::UpperAlpha => dotted(letters(number, 'A')),
+            ListStyle::LowerRoman => dotted(roman(number)),
+            ListStyle::UpperRoman => dotted(roman(number).to_uppercase()),
         };
         self.cx.markers.push(Marker {
             text,
             style: elem.style,
-            x: self.cx.left,
+            x: self.cx.left + if rtl { self.cx.width } else { 0.0 },
         });
     }
 }

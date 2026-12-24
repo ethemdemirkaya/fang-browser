@@ -811,3 +811,195 @@ fn closed_details_show_only_the_summary() {
     let html = html.replace("<details>", "<details open>");
     assert_eq!(texts(&page(&html, "")).len(), 2);
 }
+
+/// All lines as they appear, with one string per line.
+fn lines(html: &str, css: &str) -> Vec<String> {
+    let page = page(html, css);
+    let mut found = texts(&page);
+    found.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.1.total_cmp(&b.1)));
+    let lines = found.chunk_by(|a, b| a.2 == b.2);
+    lines
+        .map(|line| line.iter().map(|text| text.0).collect::<Vec<_>>().join("|"))
+        .collect()
+}
+
+#[test]
+fn breaks_words_only_where_allowed() {
+    let narrow = |word: &str, css: &str| {
+        lines(
+            &format!("<p lang=tr>{word}"),
+            &format!("p{{width:60px;{css}}}"),
+        )
+    };
+    assert_eq!(narrow("abcdefghijklmno", ""), ["abcdefghijklmno"]);
+    assert!(narrow("abcdefghijklmno", "overflow-wrap:break-word").len() > 1);
+    // The long word first moves to its own line, unless every letter is a good place.
+    let css = "overflow-wrap:anywhere";
+    assert_eq!(narrow("a abcdefghijklmno", css)[0], "a");
+    assert!(narrow("a abcdefghijklmno", "word-break:break-all")[0].starts_with("a abc"));
+    assert_eq!(
+        narrow("kitap&shy;lıklarımız", ""),
+        ["kitap\u{ad}-", "lıklarımız"]
+    );
+    assert_eq!(narrow("a&shy;b", ""), ["a\u{ad}b"]);
+    assert_eq!(narrow("abcdef<wbr>ghijkl", ""), ["abcdef", "ghijkl"]);
+    assert_eq!(
+        narrow("漢字仮名漢字仮名", "font-size:20px"),
+        ["漢字仮", "名漢字", "仮名"]
+    );
+    assert_eq!(
+        narrow("漢字<b>仮名</b>漢", "font-size:20px"),
+        ["漢字|仮", "名|漢"]
+    );
+    assert_eq!(narrow("漢字仮名漢字仮名", "word-break:keep-all").len(), 1);
+    assert_eq!(narrow("漢字仮名漢字仮名", "white-space:nowrap").len(), 1);
+}
+
+#[test]
+fn shrinks_boxes_to_their_words() {
+    let width = |css: &str| {
+        let html = "<div><span>abcdefgh kitap&shy;lık</span></div>";
+        let css = format!("div{{width:min-content;background:red;{css}}}");
+        fills(&page(html, &css))[0].width
+    };
+    assert!((width("") - page_width("abcdefgh")).abs() < 0.1);
+    assert!(width("overflow-wrap:anywhere") < 20.0);
+    assert!(width("word-break:break-all") < 20.0);
+    assert_eq!(width("overflow-wrap:break-word"), width(""));
+}
+
+#[test]
+fn applies_text_styles() {
+    let css = "p{width:200px;margin:0}";
+    let upper = lines("<p lang=tr style='text-transform:uppercase'>iki ılık", css);
+    assert_eq!(upper, ["İKİ ILIK"]);
+    let found = page(
+        "<p style='text-indent:20px'>one<br>two<div style='text-indent:10%'>x",
+        css,
+    );
+    assert_eq!(
+        [
+            find(&found, "one").0,
+            find(&found, "two").0,
+            find(&found, "x").0
+        ],
+        [20.0, 0.0, 40.0]
+    );
+    let found = page(
+        "<p style='letter-spacing:2px;word-spacing:5px'>ab c<b>d",
+        css,
+    );
+    let end = page_width("ab c") + 4.0 * 2.0 + 5.0;
+    assert!((find(&found, "d").0 - end).abs() < 0.05);
+    let found = page(
+        "<p style='text-decoration:underline overline line-through red'>x",
+        css,
+    );
+    let lines = fills(&found);
+    assert_eq!(lines.len(), 3);
+    let baseline = find(&found, "x").1;
+    assert!(lines[0].y > baseline && lines[1].y < lines[2].y && lines[2].y < baseline);
+    // Tabs lead to fixed columns.
+    let found = page("<pre>a\tb\nabc\td</pre>", "");
+    let all = texts(&found);
+    assert_eq!(all.len(), 2);
+    assert_eq!((all[0].0.find('b'), all[1].0.find('d')), (Some(8), Some(8)));
+}
+
+#[test]
+fn ends_long_lines_with_an_ellipsis() {
+    let css = "p{width:80px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
+    let found = lines("<p>one two three four", css);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].starts_with("one") && found[0].ends_with('…'),
+        "{found:?}"
+    );
+    assert_eq!(lines("<p>one", css), ["one"]);
+    let found = page("<p dir=rtl>אחת שתיים שלוש ארבע חמש", css);
+    let all = texts(&found);
+    assert_eq!(all[0].0, "…");
+    assert!(all[1].0.starts_with("אחת") && all[1].1 > all[0].1);
+    let hidden = lines("<p>one two <img alt='a picture with text'> three", css);
+    assert_eq!(hidden.len(), 1);
+}
+
+#[test]
+fn orders_mixed_directions() {
+    let css = "p{width:200px;margin:0}";
+    // In English, a Hebrew quote is reversed as a whole, but its number is not.
+    assert_eq!(
+        lines("<p>say אבג 12 דהו now", css),
+        ["say |  דהו|12|אבג | now".replace("|  ", "| ")]
+    );
+    // In Hebrew, the first word is at the right.
+    let found = page("<p dir=rtl>אבג hello דהו", css);
+    let (first, middle, last) = (
+        find(&found, "אבג "),
+        find(&found, "hello"),
+        find(&found, " דהו"),
+    );
+    assert!(first.0 > middle.0 && middle.0 > last.0);
+    let end = first.0 + page_width("אבג ");
+    assert!((end - 200.0).abs() < 0.1, "{end}");
+    // Elements do not cut a word, and isolation keeps the number at its place.
+    let isolated = lines("<p>x <bdi>אבג</bdi> 3", css);
+    assert_eq!(isolated, ["x |אבג| 3"]);
+    assert_eq!(lines("<p>x אבג 3", css), ["x |3|אבג "]);
+    let found = page("<p>a<bdo dir=rtl>bcd</bdo>", css);
+    let reversed =
+        |item: &Item| matches!(item, Item::Text { text, font, .. } if &**text == "bcd" && font.rtl);
+    assert!(found.items.iter().any(reversed));
+}
+
+#[test]
+fn mirrors_boxes_for_right_to_left() {
+    let found = page(
+        "<div dir=rtl><ul><li>אב</ul><table><tr><td>א<td>ב</table></div>",
+        "ul{margin:0} td{padding:0} table{border-spacing:0}",
+    );
+    // The marker is on the right of the text, and the first cell is the right one.
+    assert!(find(&found, "•").0 > find(&found, "אב").0);
+    assert!((find(&found, "אב").0 + page_width("אב") - 360.0).abs() < 0.1);
+    assert!(find(&found, "א").0 > find(&found, "ב").0);
+    let css = "body{direction:rtl} b{width:50px;height:10px;background:red} b+b{width:30px}";
+    let html = "<b></b><b></b>";
+    let place = |container: &str| {
+        let html = format!("<div style='{container}'>{html}</div>");
+        let areas = fills(&page(&html, css));
+        areas
+            .iter()
+            .map(|area| (area.x, area.width))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(place("display:flex"), [(350.0, 50.0), (320.0, 30.0)]);
+    assert_eq!(
+        place("display:flex;flex-direction:row-reverse"),
+        [(0.0, 50.0), (50.0, 30.0)]
+    );
+    assert_eq!(
+        place("display:flex;flex-direction:column"),
+        [(350.0, 50.0), (370.0, 30.0)]
+    );
+    let grid = "display:grid;grid-template-columns:100px 100px";
+    assert_eq!(place(grid), [(350.0, 50.0), (270.0, 30.0)]);
+    // Backgrounds of elements that are split by the direction.
+    let css = "i{background:red;padding:0 5px}";
+    let found = page("<p>אב <i>גד 12 abc</i> הו", css);
+    assert!(!fills(&found).is_empty());
+}
+
+#[test]
+fn survives_hostile_text() {
+    let marks = "\u{202e}\u{2066}א\u{2069}\u{202c}";
+    for html in [
+        format!("<p>{}", marks.repeat(2000)),
+        format!("<p style='width:9px;overflow-wrap:anywhere'>{}", "א\u{301}b".repeat(2000)),
+        format!("<p dir=rtl>{}", "<bdi>א<b dir=ltr>1".repeat(300)),
+        "<p dir=rtl style='text-indent:-1e9px;letter-spacing:-1e9px;word-spacing:1e9px'>א b ג".into(),
+        "<p dir=rtl style='float:right;width:50px'>א<table style='float:left'><td>b</table>ג ד ה ו ז ח".into(),
+        format!("<p style='text-overflow:ellipsis;overflow:hidden'>{}", "x\u{ad}".repeat(9000)),
+    ] {
+        page(&html, "");
+    }
+}

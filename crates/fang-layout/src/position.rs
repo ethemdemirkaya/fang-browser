@@ -17,15 +17,18 @@ fn level(style: &Style) -> Option<i32> {
 impl<'a> Flow<'a> {
     /// Remembers an absolutely positioned box until its containing block is finished.
     pub fn absolute(&mut self, elem: Elem<'a>) {
-        let x = if self.cx.line.is_empty() {
-            self.cx.left
-        } else {
-            self.line_space().0 + self.cx.line.width()
+        let used = self.cx.line.width();
+        let x = match (self.cx.line.is_empty(), self.cx.block.rtl) {
+            (true, false) => self.cx.left,
+            (true, true) => self.cx.left + self.cx.width,
+            (false, false) => self.line_space().0 + used,
+            (false, true) => self.line_space().0 + self.line_space().1 - used,
         };
         self.waiting.push(Waiting {
             elem,
             link: self.link,
             x,
+            from_right: self.cx.block.rtl,
             y: self.cx.y + self.cx.margin,
         });
     }
@@ -130,6 +133,7 @@ impl<'a> Flow<'a> {
                 area.x + left + margin.left + push
             }
             (None, Some(right)) => area.x + area.width - right - margin.right - width,
+            (None, None) if waiting.from_right => waiting.x - margin.right - width,
             (None, None) => waiting.x + margin.left,
         };
 
