@@ -110,12 +110,32 @@ impl Store {
     /// Pages and bookmarks for the address bar, the best first. An empty `text` gives the pages
     /// that are used most. Follows the settings that turn each source off.
     pub fn suggest(&self, text: &str, now: Time, limit: usize) -> Result<Vec<Suggestion>> {
+        self.suggest_from(text, now, limit, self.setting(&keys::SUGGEST_HISTORY)?)
+    }
+
+    /// Only bookmarks, for private windows.
+    pub fn suggest_bookmarks(
+        &self,
+        text: &str,
+        now: Time,
+        limit: usize,
+    ) -> Result<Vec<Suggestion>> {
+        self.suggest_from(text, now, limit, false)
+    }
+
+    fn suggest_from(
+        &self,
+        text: &str,
+        now: Time,
+        limit: usize,
+        history: bool,
+    ) -> Result<Vec<Suggestion>> {
         let words = words(text);
         // The same page often exists with and without `www.` or the last slash. They are merged,
         // so ask for more than needed.
         let rows = limit.saturating_mul(3).min(300) as i64;
         let mut found: HashMap<String, (i64, Suggestion)> = HashMap::new();
-        if self.setting(&keys::SUGGEST_HISTORY)? {
+        if history {
             for (url, title, score) in self.matches(PAGES, &words, rows, Some(now))? {
                 add(&mut found, score, url, title, Source::History);
             }

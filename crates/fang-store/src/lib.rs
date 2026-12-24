@@ -42,7 +42,7 @@ pub use settings::{Key, Value, keys};
 pub use sites::{Decision, Permission};
 pub use suggest::{Suggestion, TopSite};
 
-use rusqlite::{Connection, ErrorCode, config::DbConfig};
+use rusqlite::{Connection, ErrorCode, OpenFlags, config::DbConfig};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,6 +58,14 @@ pub fn now() -> Time {
 }
 
 const FILE: &str = "fang.db";
+/// For every connection to the file. 256 KB of cache instead of 2 MB: Windows caches the file
+/// anyway. Temporary data stays in memory, so that history never ends up in %TEMP%.
+const PRAGMAS: &str = "PRAGMA cache_size = -256;
+     PRAGMA mmap_size = 0;
+     PRAGMA temp_store = MEMORY;
+     PRAGMA journal_mode = WAL;
+     PRAGMA synchronous = NORMAL;
+     PRAGMA wal_autocheckpoint = 250;";
 const BROKEN: &str = "fang.db.broken-";
 /// Longer titles are cut. A page can set a title of any length.
 const MAX_TITLE: usize = 1000;
@@ -148,6 +156,8 @@ pub struct Store {
     db: Connection,
     /// `None` for a private store.
     dir: Option<PathBuf>,
+    /// Changes when another connection writes to the file.
+    version: i64,
 }
 
 pub struct Opened {
@@ -185,12 +195,44 @@ impl Store {
 
     /// A store for private windows. It lives in memory only and is gone when dropped.
     ///
-    /// It starts empty. Bookmarks and settings still come from the store of the profile.
+    /// It starts empty, see [`Self::adopt`]. Bookmarks stay in the store of the profile.
     pub fn private() -> Result<Self> {
         let db = Connection::open_in_memory()?;
         // Without this, large sorts would go to a temporary file.
         db.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA journal_mode = MEMORY;")?;
         Self::prepare(db, None)
+    }
+
+    /// Opens the database of a profile that another process may be using, for a moment. A
+    /// private window reads and changes bookmarks and settings with it. The file must exist and
+    /// have the same version, and it is never repaired or replaced: that is up to the process
+    /// that has the profile.
+    pub fn visit(dir: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let db = Connection::open_with_flags(dir.join(FILE), flags)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        if !schema::is_current(schema::check_version(&db)?) {
+            return Err(Error::Invalid("the profile is from an older Fang"));
+        }
+        db.execute_batch(PRAGMAS)?;
+        Self::protected(db, Some(dir.to_owned()))
+    }
+
+    /// Takes over settings, search engines and the choices per site from the store of the
+    /// profile. Nothing that tells about the session, and no history or cookies.
+    pub fn adopt(&mut self, profile: &Self) -> Result<()> {
+        let change = self.db.transaction()?;
+        settings::copy(&profile.db, &change)?;
+        search::copy(&profile.db, &change)?;
+        sites::copy(&profile.db, &change)?;
+        change.commit()?;
+        Ok(())
+    }
+
+    /// Whether another process has changed the file since the last question.
+    pub fn changed_elsewhere(&mut self) -> Result<bool> {
+        let version = data_version(&self.db)?;
+        Ok(std::mem::replace(&mut self.version, version) != version)
     }
 
     pub fn is_private(&self) -> bool {
@@ -224,16 +266,7 @@ impl Store {
             // Has an effect on an empty file only, but would write to any other one too.
             db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
         }
-        // 256 KB of cache instead of 2 MB: Windows caches the file anyway.
-        // Temporary data stays in memory, so that history never ends up in %TEMP%.
-        db.execute_batch(
-            "PRAGMA cache_size = -256;
-             PRAGMA mmap_size = 0;
-             PRAGMA temp_store = MEMORY;
-             PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA wal_autocheckpoint = 250;",
-        )?;
+        db.execute_batch(PRAGMAS)?;
         if crashed {
             // Reads the whole file, so it is not done at every start.
             let state: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
@@ -244,15 +277,21 @@ impl Store {
         Self::prepare(db, Some(dir.to_owned()))
     }
 
-    fn prepare(mut db: Connection, dir: Option<PathBuf>) -> Result<Self> {
+    fn prepare(db: Connection, dir: Option<PathBuf>) -> Result<Self> {
+        let mut store = Self::protected(db, dir)?;
+        schema::migrate(&mut store.db)?;
+        Ok(store)
+    }
+
+    fn protected(db: Connection, dir: Option<PathBuf>) -> Result<Self> {
         db.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA cell_size_check = ON;",
         )?;
         // The file may be damaged on purpose: do not let its schema do anything special.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        schema::migrate(&mut db)?;
-        Ok(Self { db, dir })
+        let version = data_version(&db)?;
+        Ok(Self { db, dir, version })
     }
 
     fn start_fresh(dir: &Path) -> Result<Opened> {
@@ -322,6 +361,10 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA data_version", [], |row| row.get(0))
 }
 
 fn corrupt() -> Error {

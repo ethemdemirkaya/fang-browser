@@ -127,6 +127,10 @@ pub fn check_version(db: &Connection) -> Result<usize> {
     }
 }
 
+pub fn is_current(version: usize) -> bool {
+    version == MIGRATIONS.len()
+}
+
 pub fn migrate(db: &mut Connection) -> Result<()> {
     // Taking the write lock first keeps two starting processes from both doing the work.
     let change = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

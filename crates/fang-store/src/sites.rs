@@ -1,5 +1,5 @@
 use crate::{Error, Result, Store, Time, keys};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use url::Url;
 
 /// What a site can ask for (COR-11).
@@ -59,6 +59,23 @@ fn host(url: &str) -> Result<String> {
     let url = Url::parse(url).ok();
     url.and_then(|url| url.host_str().map(str::to_owned))
         .ok_or(Error::Invalid("the address has no site"))
+}
+
+/// Copies the choices per site for a private window, but no permissions: a private window asks
+/// again.
+pub fn copy(from: &Connection, to: &Connection) -> Result<()> {
+    to.execute("DELETE FROM sites", [])?;
+    let mut all =
+        from.prepare("SELECT site, name, value, changed FROM sites WHERE name IN (?1, ?2, ?3)")?;
+    let mut rows = all.query([ZOOM, SHIELDS, AWAKE])?;
+    while let Some(row) = rows.next()? {
+        let values: (String, String, String, Time) = row.try_into()?;
+        to.execute(
+            "INSERT INTO sites (site, name, value, changed) VALUES (?1, ?2, ?3, ?4)",
+            values,
+        )?;
+    }
+    Ok(())
 }
 
 impl Store {

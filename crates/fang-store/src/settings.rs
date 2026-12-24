@@ -1,5 +1,5 @@
 use crate::{Result, Store};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 
 /// A setting with its type and default, for example [`keys::HISTORY_DAYS`].
 pub struct Key<T> {
@@ -55,6 +55,9 @@ pub mod keys {
         SEARCH_ENGINE: String = "search.engine", "brave".into();
         /// Send what is typed to the search engine for suggestions. Off for privacy (OMN-03).
         SEARCH_SUGGESTIONS: bool = "search.suggestions", false;
+        /// The same two for private windows.
+        PRIVATE_ENGINE: String = "search.private_engine", "brave".into();
+        PRIVATE_SUGGESTIONS: bool = "search.private_suggestions", false;
         SUGGEST_HISTORY: bool = "suggest.history", true;
         SUGGEST_BOOKMARKS: bool = "suggest.bookmarks", true;
         /// Tabs that are already open.
@@ -119,6 +122,26 @@ pub mod keys {
         /// Zoom in percent for sites without their own.
         ZOOM: i64 = "zoom", 100;
     }
+}
+
+/// Copies the settings for a private window. Those that tell what was open or visited stay
+/// behind.
+pub fn copy(from: &Connection, to: &Connection) -> Result<()> {
+    to.execute("DELETE FROM settings", [])?;
+    let mut all = from.prepare(
+        "SELECT key, value FROM settings
+         WHERE key NOT IN ('session.running', 'session.recovering', 'shields.blocked',
+                           'start.hidden')",
+    )?;
+    let mut rows = all.query([])?;
+    while let Some(row) = rows.next()? {
+        let (key, value): (String, String) = row.try_into()?;
+        to.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+            (key, value),
+        )?;
+    }
+    Ok(())
 }
 
 impl Store {

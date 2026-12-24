@@ -1,4 +1,5 @@
 use crate::{Error, Result, Store, fold, keys};
+use rusqlite::Connection;
 use std::borrow::Cow;
 use url::{Url, form_urlencoded::byte_serialize};
 
@@ -118,11 +119,20 @@ pub struct Engines {
     pub list: Vec<SearchEngine>,
     /// Index of the engine for searches without a keyword.
     pub chosen: usize,
+    /// The same for private windows.
+    pub private: usize,
+    /// Whether a private window uses them. The caller knows that, not the database.
+    pub in_private: bool,
 }
 
 impl Engines {
     pub fn default_engine(&self) -> &SearchEngine {
-        self.list.get(self.chosen).unwrap_or(&BUILT_IN_ENGINES[0])
+        let index = if self.in_private {
+            self.private
+        } else {
+            self.chosen
+        };
+        self.list.get(index).unwrap_or(&BUILT_IN_ENGINES[0])
     }
 
     pub fn by_keyword(&self, word: &str) -> Option<&SearchEngine> {
@@ -153,6 +163,21 @@ impl Engines {
     }
 }
 
+/// Copies the engines that the person added, for a private window.
+pub fn copy(from: &Connection, to: &Connection) -> Result<()> {
+    to.execute("DELETE FROM engines", [])?;
+    let mut all = from.prepare("SELECT id, name, keyword, url FROM engines")?;
+    let mut rows = all.query([])?;
+    while let Some(row) = rows.next()? {
+        let values: (i64, String, String, String) = row.try_into()?;
+        to.execute(
+            "INSERT INTO engines (id, name, keyword, url) VALUES (?1, ?2, ?3, ?4)",
+            values,
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn search_engines(&self) -> Result<Engines> {
         let mut query = self
@@ -169,12 +194,15 @@ impl Store {
         })?;
         let mut engines: Vec<_> = custom.collect::<rusqlite::Result<_>>()?;
         engines.extend(BUILT_IN_ENGINES.iter().cloned());
-        let id = self.setting(&keys::SEARCH_ENGINE)?;
         // The chosen engine can be one that was removed.
-        let chosen = engines.iter().position(|engine| engine.id == id);
         let first = engines.len() - BUILT_IN_ENGINES.len();
+        let find = |id: String| engines.iter().position(|engine| engine.id == id);
+        let chosen = find(self.setting(&keys::SEARCH_ENGINE)?);
+        let private = find(self.setting(&keys::PRIVATE_ENGINE)?);
         Ok(Engines {
             chosen: chosen.unwrap_or(first),
+            private: private.unwrap_or(first),
+            in_private: false,
             list: engines,
         })
     }
