@@ -3,7 +3,7 @@
 //! work there. Not a normal test, because the first thread of the program has to be ours.
 
 use fang_sandbox::message::MAX_SIDE;
-use fang_sandbox::{Canvas, Frame, Mode, Started, lock_down, pipes, start};
+use fang_sandbox::{Canvas, Frame, Mode, Started, lock_down, memory, pipes, start};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -256,6 +256,10 @@ fn shares_pixels() {
     let mut started = begin("paint", Mode::Locked);
     let mut from = BufReader::new(started.from).lines().map(Result::unwrap);
     assert_eq!(from.next().as_deref(), Some("ready"));
+    // The browser process also counts the memory of its pages.
+    let (own, page) = (memory(None), memory(Some(&started.process)));
+    assert_eq!(own.is_some(), page.is_some());
+    assert!(page.is_none_or(|page| (100_000..100_000_000).contains(&page)));
     let frame = Frame::new(3, 2).unwrap();
     let given = frame.give(Some(&started.process)).unwrap();
     writeln!(started.to, "{}", given.handle).unwrap();

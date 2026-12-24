@@ -33,6 +33,9 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
     DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -532,6 +535,25 @@ impl Process {
         // SAFETY: the handle is valid. It can only fail if the process has already ended.
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
+}
+
+/// RAM in bytes that only a page process uses, or this one, as in the task manager. Shared
+/// pixels are not part of it.
+pub fn memory(of: Option<&Process>) -> Option<u64> {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    let (place, size) = ((&raw mut counters).cast(), counters.cb);
+    // SAFETY: the handle is valid. Windows writes at most `size` bytes, which is the size of the
+    // structure. The short structure is the start of the long one, and the size says which one
+    // it is.
+    let done = unsafe {
+        let process = of.map_or(GetCurrentProcess(), |of| of.process.as_raw_handle());
+        GetProcessMemoryInfo(process, place, size)
+    };
+    // Windows versions before 2023 do not know this structure.
+    (done != 0).then_some(counters.PrivateWorkingSetSize as u64)
 }
 
 /// Makes a handle for a page process, or for this one, with only the rights in `access`.

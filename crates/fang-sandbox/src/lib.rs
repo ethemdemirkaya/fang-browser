@@ -17,4 +17,4 @@ mod wire;
 #[cfg(windows)]
 pub use pixels::{Canvas, Frame};
 #[cfg(windows)]
-pub use process::{Mode, Process, Started, lock_down, pipes, start};
+pub use process::{Mode, Process, Started, lock_down, memory, pipes, start};

@@ -40,6 +40,19 @@ pub fn is_sandboxed() -> bool {
     *MODE.get_or_init(|| Mode::Locked) == Mode::Locked
 }
 
+/// All pages that have a process, to count their memory.
+static PAGES: Mutex<Vec<Weak<Link>>> = Mutex::new(Vec::new());
+
+/// RAM in bytes of all page processes.
+pub fn memory() -> u64 {
+    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    pages.retain(|page| page.strong_count() > 0);
+    let pages = pages.iter().filter_map(Weak::upgrade);
+    // One that has already ended uses nothing.
+    let used = pages.filter_map(|page| fang_sandbox::memory(Some(page.process.get()?)));
+    used.sum()
+}
+
 /// Why there is no page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
@@ -405,6 +418,9 @@ fn serve(
         if link.closed.load(Ordering::SeqCst) {
             return process.stop();
         }
+        let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+        pages.retain(|page| page.strong_count() > 0);
+        pages.push(Arc::downgrade(link));
     }
     let mut from = BufReader::new(from);
     // It says this after it gave up its rights. Nothing from the web is sent to it before.
