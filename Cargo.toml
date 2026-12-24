@@ -12,7 +12,10 @@ repository = "https://github.com/ethemdemirkaya/fang-browser"
 fang-css = { path = "crates/fang-css" }
 fang-dom = { path = "crates/fang-dom" }
 fang-html = { path = "crates/fang-html" }
+fang-layout = { path = "crates/fang-layout" }
 fang-net = { path = "crates/fang-net" }
+fang-paint = { path = "crates/fang-paint" }
+fang-text = { path = "crates/fang-text" }
 
 [profile.release]
 lto = true
