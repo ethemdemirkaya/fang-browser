@@ -136,6 +136,8 @@ impl Client {
                     hop.request.check()?;
                 }
             }
+            // Only now, because the guard can turn http into https.
+            hop.request.check_mixed()?;
             let parts = self.load(hop)?;
             let next = match parts.status {
                 301 | 302 | 303 | 307 | 308 => http::header(&parts.headers, "location"),

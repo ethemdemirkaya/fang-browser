@@ -334,6 +334,31 @@ fn asks_the_guard_about_every_hop() {
 }
 
 #[test]
+fn refuses_insecure_files_on_secure_pages_after_the_guard() {
+    struct Upgrade;
+    impl Guard for Upgrade {
+        fn check(&self, request: &Request) -> Verdict {
+            let mut url = request.url.clone();
+            url.set_scheme("https").unwrap();
+            Verdict::Replace(url)
+        }
+    }
+    let server = Server::start(|_| ok("", "ok"));
+    let top = Url::parse("https://a.test/").unwrap();
+    let mut image = Request::resource(Kind::Image, server.url.clone(), &top);
+    image.timeout = Duration::from_millis(200);
+    let error = Client::default().send(&image).unwrap_err();
+    assert_eq!(error, Error::MixedContent);
+    assert_eq!(server.connections(), 0);
+    let client = Client::new(Config {
+        guard: Some(Arc::new(Upgrade)),
+        ..Config::default()
+    });
+    // It now tries TLS, which this server does not speak.
+    assert_ne!(client.send(&image).unwrap_err(), Error::MixedContent);
+}
+
+#[test]
 fn keeps_cookies_to_their_site() {
     let server = Server::start(|request| match path(request) {
         "/login" => "HTTP/1.1 302 X\r\nSet-Cookie: id=\u{e7}; HttpOnly\r\nSet-Cookie: b=2\r\n\

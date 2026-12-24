@@ -154,10 +154,12 @@ impl Request {
                 return Err(Error::BadRequest(format!("header {name:?}")));
             }
         }
-        if self.kind != Kind::Document
-            && self.url.scheme() == "http"
-            && self.top.as_ref().is_some_and(|top| top.scheme() == "https")
-        {
+        Ok(())
+    }
+
+    /// A secure page must not depend on files that anyone on the way can change.
+    pub(crate) fn check_mixed(&self) -> Result<()> {
+        if self.url.scheme() == "http" && self.top_url().scheme() == "https" {
             return Err(Error::MixedContent);
         }
         Ok(())
@@ -338,7 +340,7 @@ mod tests {
         }
         let top = url("https://a.test/");
         let request = Request::resource(Kind::Script, url("http://a.test/x"), &top);
-        assert_eq!(request.check(), Err(Error::MixedContent));
+        assert_eq!(request.check_mixed(), Err(Error::MixedContent));
     }
 
     #[test]
