@@ -1,0 +1,573 @@
+//! The messages between the browser process and a page process.
+//!
+//! Each one is a length (4 bytes), a tag (1 byte) and the values. Everything from the page
+//! process is treated as hostile: it may have been taken over by the page.
+
+use crate::wire::{Broken, Reader, Result, Writer};
+use std::io::{self, Read, Write};
+
+/// Changes with every change of the messages. The program file can be replaced by an update
+/// while the browser is running, and then both sides would not understand each other.
+pub const VERSION: u32 = 1;
+
+/// Files are up to 32 MB, see `Kind::max_body` in fang-net.
+const MAX_TO_PAGE: usize = 33 << 20;
+/// A page only sends short messages, so it cannot fill the RAM of the browser process.
+pub const MAX_FROM_PAGE: usize = 1 << 20;
+pub const MAX_URL: usize = 64 << 10;
+pub const MAX_TITLE: usize = 4 << 10;
+const MAX_KIND: usize = 1 << 10;
+/// Larger windows than any screen are refused. This also limits the shared memory.
+pub const MAX_SIDE: u32 = 16_384;
+
+/// What part of the page to show, and how.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// The page area in CSS pixels.
+    pub width: f32,
+    pub height: f32,
+    pub scroll: f32,
+    /// Screen pixels per CSS pixel.
+    pub scale: f32,
+    /// The mouse in CSS pixels from the top left of the visible part.
+    pub pointer: Option<(f32, f32)>,
+}
+
+/// Shared memory for the pixels. The handle already belongs to the page process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHandle {
+    pub handle: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    Style,
+    Image,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToPage {
+    /// The one document of this process begins to arrive. Comes again if the download has to
+    /// start again; then all of the body so far is wrong.
+    Open {
+        url: String,
+        /// The `Content-Type`.
+        kind: String,
+        look: Look,
+    },
+    /// The next piece of the document.
+    Body(Vec<u8>),
+    /// No more pieces come, because that was all or because the connection broke.
+    End,
+    /// The answer to [`FromPage::Ask`]. No body: the file is not available, for any reason.
+    File {
+        id: u32,
+        kind: String,
+        body: Option<Vec<u8>>,
+    },
+    /// The answer to [`FromPage::Names`]: a style sheet that hides empty ad places.
+    Hiding(String),
+    /// Paint. Answered with [`FromPage::Shown`] and the same number.
+    Show {
+        number: u32,
+        look: Look,
+        /// Paint here from now on. The old memory is not used any more.
+        frame: Option<FrameHandle>,
+    },
+    /// The tab went to the background: free what can be made again.
+    Rest,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FromPage {
+    /// The restrictions are active. Nothing is sent to a page process before this.
+    Hello { version: u32 },
+    /// Asks for a file. The browser process decides whether the page gets it.
+    Ask { id: u32, kind: Wanted, url: String },
+    /// Names in the document that ad blocking rules can refer to.
+    Names {
+        classes: Vec<String>,
+        ids: Vec<String>,
+    },
+    /// The document, or the part of it that has arrived, can be shown.
+    Loaded { title: String, complete: bool },
+    /// New pictures changed the page. It should be shown again.
+    Changed,
+    Shown {
+        number: u32,
+        /// The pixels are new.
+        painted: bool,
+        /// Height of the whole page in CSS pixels.
+        height: f32,
+        /// Files that were asked for and are not used yet.
+        waiting: u32,
+        /// The address of the link under the pointer.
+        link: Option<String>,
+    },
+}
+
+impl Look {
+    fn write(&self, out: &mut Writer) {
+        for value in [self.width, self.height, self.scroll, self.scale] {
+            out.f32(value);
+        }
+        out.u8(self.pointer.is_some().into());
+        if let Some((x, y)) = self.pointer {
+            out.f32(x);
+            out.f32(y);
+        }
+    }
+
+    fn read(from: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            width: from.f32()?,
+            height: from.f32()?,
+            scroll: from.f32()?,
+            scale: from.f32()?,
+            pointer: if from.bool()? {
+                Some((from.f32()?, from.f32()?))
+            } else {
+                None
+            },
+        })
+    }
+}
+
+fn send(to: &mut impl Write, head: Writer, body: &[u8]) -> io::Result<()> {
+    let length =
+        u32::try_from(head.0.len() + body.len()).map_err(|_| io::Error::other(Broken::TooLarge))?;
+    let mut start = length.to_le_bytes().to_vec();
+    start.extend(head.0);
+    to.write_all(&start)?;
+    // Separate, because copying a large file would need its size in RAM once more.
+    to.write_all(body)
+}
+
+/// Reads one message. The memory grows with the bytes that really arrive.
+fn receive(from: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    from.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > max {
+        return Err(io::Error::other(Broken::TooLarge));
+    }
+    let mut bytes = Vec::new();
+    from.take(length as u64).read_to_end(&mut bytes)?;
+    if bytes.len() < length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(bytes)
+}
+
+impl ToPage {
+    pub fn send(&self, to: &mut impl Write) -> io::Result<()> {
+        let mut out = Writer::default();
+        let mut rest: &[u8] = &[];
+        match self {
+            Self::Open { url, kind, look } => {
+                out.u8(0);
+                out.text(url);
+                out.text(kind);
+                look.write(&mut out);
+            }
+            Self::Body(bytes) => {
+                out.u8(5);
+                rest = bytes;
+            }
+            Self::End => out.u8(6),
+            Self::File { id, kind, body } => {
+                out.u8(1);
+                out.u32(*id);
+                out.text(kind);
+                out.u8(body.is_some().into());
+                rest = body.as_deref().unwrap_or(&[]);
+            }
+            Self::Hiding(css) => {
+                out.u8(2);
+                rest = css.as_bytes();
+            }
+            Self::Show {
+                number,
+                look,
+                frame,
+            } => {
+                out.u8(3);
+                out.u32(*number);
+                look.write(&mut out);
+                out.u8(frame.is_some().into());
+                if let Some(frame) = frame {
+                    out.u64(frame.handle);
+                    out.u32(frame.width);
+                    out.u32(frame.height);
+                }
+            }
+            Self::Rest => out.u8(4),
+        }
+        send(to, out, rest)
+    }
+
+    pub fn receive(from: &mut impl Read) -> io::Result<Self> {
+        Self::parse(&receive(from, MAX_TO_PAGE)?).map_err(io::Error::other)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut from = Reader(bytes);
+        let message = match from.u8()? {
+            0 => Self::Open {
+                url: from.text(MAX_URL)?,
+                kind: from.text(MAX_KIND)?,
+                look: Look::read(&mut from)?,
+            },
+            1 => Self::File {
+                id: from.u32()?,
+                kind: from.text(MAX_KIND)?,
+                body: from.bool()?.then(|| std::mem::take(&mut from.0).to_vec()),
+            },
+            2 => {
+                let css = std::mem::take(&mut from.0).to_vec();
+                Self::Hiding(String::from_utf8(css).map_err(|_| Broken::Value)?)
+            }
+            3 => Self::Show {
+                number: from.u32()?,
+                look: Look::read(&mut from)?,
+                frame: if from.bool()? {
+                    Some(FrameHandle {
+                        handle: from.u64()?,
+                        width: from.u32()?,
+                        height: from.u32()?,
+                    })
+                } else {
+                    None
+                },
+            },
+            4 => Self::Rest,
+            5 => Self::Body(std::mem::take(&mut from.0).to_vec()),
+            6 => Self::End,
+            _ => return Err(Broken::Value),
+        };
+        from.end()?;
+        Ok(message)
+    }
+}
+
+/// As many names as fit into the message. The rest only means that some empty ad places stay.
+fn write_names(out: &mut Writer, names: &[String], end: usize) {
+    let at = out.0.len();
+    out.u32(0);
+    let mut count = 0u32;
+    for name in names {
+        if out.0.len() + 4 + name.len() > end {
+            break;
+        }
+        out.text(name);
+        count += 1;
+    }
+    out.0[at..at + 4].copy_from_slice(&count.to_le_bytes());
+}
+
+fn read_names(from: &mut Reader) -> Result<Vec<String>> {
+    // The count is not used to reserve memory, because it can be a lie.
+    (0..from.u32()?).map(|_| from.text(MAX_FROM_PAGE)).collect()
+}
+
+impl FromPage {
+    pub fn send(&self, to: &mut impl Write) -> io::Result<()> {
+        let mut out = Writer::default();
+        match self {
+            Self::Hello { version } => {
+                out.u8(0);
+                out.u32(*version);
+            }
+            Self::Ask { id, kind, url } => {
+                out.u8(1);
+                out.u32(*id);
+                out.u8(match kind {
+                    Wanted::Style => 0,
+                    Wanted::Image => 1,
+                });
+                out.text(url);
+            }
+            Self::Names { classes, ids } => {
+                out.u8(2);
+                write_names(&mut out, classes, MAX_FROM_PAGE / 2);
+                write_names(&mut out, ids, MAX_FROM_PAGE);
+            }
+            Self::Loaded { title, complete } => {
+                out.u8(3);
+                out.text(title);
+                out.u8((*complete).into());
+            }
+            Self::Changed => out.u8(4),
+            Self::Shown {
+                number,
+                painted,
+                height,
+                waiting,
+                link,
+            } => {
+                out.u8(5);
+                out.u32(*number);
+                out.u8((*painted).into());
+                out.f32(*height);
+                out.u32(*waiting);
+                out.u8(link.is_some().into());
+                if let Some(link) = link {
+                    out.text(link);
+                }
+            }
+        }
+        send(to, out, &[])
+    }
+
+    pub fn receive(from: &mut impl Read) -> io::Result<Self> {
+        Self::parse(&receive(from, MAX_FROM_PAGE)?).map_err(io::Error::other)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut from = Reader(bytes);
+        let message = match from.u8()? {
+            0 => Self::Hello {
+                version: from.u32()?,
+            },
+            1 => Self::Ask {
+                id: from.u32()?,
+                kind: match from.u8()? {
+                    0 => Wanted::Style,
+                    1 => Wanted::Image,
+                    _ => return Err(Broken::Value),
+                },
+                url: from.text(MAX_URL)?,
+            },
+            2 => Self::Names {
+                classes: read_names(&mut from)?,
+                ids: read_names(&mut from)?,
+            },
+            3 => Self::Loaded {
+                title: from.text(MAX_TITLE)?,
+                complete: from.bool()?,
+            },
+            4 => Self::Changed,
+            5 => Self::Shown {
+                number: from.u32()?,
+                painted: from.bool()?,
+                height: match from.f32()? {
+                    height if height >= 0.0 => height,
+                    _ => return Err(Broken::Value),
+                },
+                waiting: from.u32()?,
+                link: if from.bool()? {
+                    Some(from.text(MAX_URL)?)
+                } else {
+                    None
+                },
+            },
+            _ => return Err(Broken::Value),
+        };
+        from.end()?;
+        Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOOK: Look = Look {
+        width: 800.0,
+        height: 600.5,
+        scroll: 1e6,
+        scale: 1.25,
+        pointer: Some((3.0, -4.0)),
+    };
+
+    fn to_page() -> Vec<ToPage> {
+        vec![
+            ToPage::Open {
+                url: "https://a.test/ı".into(),
+                kind: "text/html".into(),
+                look: LOOK,
+            },
+            ToPage::Body(b"<p>\xff\0".into()),
+            ToPage::End,
+            ToPage::File {
+                id: 7,
+                kind: String::new(),
+                body: Some(Vec::new()),
+            },
+            ToPage::File {
+                id: u32::MAX,
+                kind: "x".into(),
+                body: None,
+            },
+            ToPage::Hiding(".ad{}".into()),
+            ToPage::Show {
+                number: 3,
+                look: Look {
+                    pointer: None,
+                    ..LOOK
+                },
+                frame: Some(FrameHandle {
+                    handle: 0x44,
+                    width: 1,
+                    height: 2,
+                }),
+            },
+            ToPage::Rest,
+        ]
+    }
+
+    fn from_page() -> Vec<FromPage> {
+        vec![
+            FromPage::Hello { version: VERSION },
+            FromPage::Ask {
+                id: 1,
+                kind: Wanted::Image,
+                url: "https://a.test/x.png".into(),
+            },
+            FromPage::Names {
+                classes: vec!["a".into(), "şı".into()],
+                ids: vec![],
+            },
+            FromPage::Loaded {
+                title: "Işık".into(),
+                complete: false,
+            },
+            FromPage::Changed,
+            FromPage::Shown {
+                number: 9,
+                painted: true,
+                height: 1234.5,
+                waiting: 2,
+                link: Some("https://b.test/".into()),
+            },
+        ]
+    }
+
+    #[test]
+    fn arrives_unchanged() {
+        let mut bytes = Vec::new();
+        to_page().iter().for_each(|m| m.send(&mut bytes).unwrap());
+        let mut from = &bytes[..];
+        for message in to_page() {
+            assert_eq!(ToPage::receive(&mut from).unwrap(), message);
+        }
+        assert!(ToPage::receive(&mut from).is_err());
+
+        let mut bytes = Vec::new();
+        from_page().iter().for_each(|m| m.send(&mut bytes).unwrap());
+        let mut from = &bytes[..];
+        for message in from_page() {
+            assert_eq!(FromPage::receive(&mut from).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn refuses_lies() {
+        // A length over the limit is refused before anything is read or reserved.
+        let mut from = &[0xff, 0xff, 0xff, 0xff, 0, 0][..];
+        assert!(FromPage::receive(&mut from).is_err());
+        assert_eq!(from.len(), 2);
+        // A length that is not there does not reserve memory.
+        assert!(FromPage::receive(&mut &[0xff, 0xff, 0x0f, 0, 4][..]).is_err());
+
+        let shown = |height: f32| {
+            let mut out = Writer::default();
+            out.u8(5);
+            out.u32(1);
+            out.u8(1);
+            out.f32(height);
+            out.u32(0);
+            out.u8(0);
+            FromPage::parse(&out.0)
+        };
+        assert!(shown(5.0).is_ok());
+        for height in [-1.0, f32::NAN, f32::INFINITY, 1e30] {
+            assert_eq!(shown(height), Err(Broken::Value), "{height}");
+        }
+        // Four billion names in a few bytes.
+        assert_eq!(
+            FromPage::parse(&[2, 0xff, 0xff, 0xff, 0xff]),
+            Err(Broken::Short)
+        );
+        assert_eq!(FromPage::parse(&[4, 0]), Err(Broken::Long));
+        assert_eq!(FromPage::parse(&[6]), Err(Broken::Value));
+        assert_eq!(FromPage::parse(&[]), Err(Broken::Short));
+        assert_eq!(
+            FromPage::parse(&[3, 1, 0, 0, 0, 0xff]),
+            Err(Broken::Value),
+            "not UTF-8"
+        );
+        let mut long = Vec::new();
+        let title = "x".repeat(MAX_TITLE + 1);
+        let complete = true;
+        FromPage::Loaded { title, complete }
+            .send(&mut long)
+            .unwrap();
+        assert!(FromPage::receive(&mut &long[..]).is_err());
+    }
+
+    #[test]
+    fn many_names_still_fit() {
+        let names = |letter: &str| vec![letter.repeat(1000); 2000];
+        let mut bytes = Vec::new();
+        let message = FromPage::Names {
+            classes: names("a"),
+            ids: names("b"),
+        };
+        message.send(&mut bytes).unwrap();
+        let FromPage::Names { classes, ids } = FromPage::receive(&mut &bytes[..]).unwrap() else {
+            panic!("another message");
+        };
+        assert!(classes.len() > 500 && ids.len() > 500);
+    }
+
+    /// Damages valid messages in many ways. Nothing may panic, and what is accepted must
+    /// keep the promises of the types.
+    #[test]
+    fn survives_damaged_messages() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below.max(1) as u64) as usize
+        };
+        let mut seeds: Vec<Vec<u8>> = Vec::new();
+        for message in from_page() {
+            let mut bytes = Vec::new();
+            message.send(&mut bytes).unwrap();
+            seeds.push(bytes.split_off(4));
+        }
+        for message in to_page() {
+            let mut bytes = Vec::new();
+            message.send(&mut bytes).unwrap();
+            seeds.push(bytes.split_off(4));
+        }
+        let mut accepted = 0;
+        for _ in 0..200_000 {
+            let mut bytes = seeds[random(seeds.len())].clone();
+            for _ in 0..=random(4) {
+                let at = random(bytes.len());
+                match random(5) {
+                    0 => bytes.truncate(at),
+                    1 => bytes.insert(at, random(256) as u8),
+                    2 => bytes.extend_from_within(at..),
+                    3 if !bytes.is_empty() => bytes[at] = [0, 1, 0x7f, 0x80, 0xff][random(5)],
+                    _ if !bytes.is_empty() => bytes[at] ^= 1 << random(8),
+                    _ => {}
+                }
+            }
+            let _ = ToPage::parse(&bytes);
+            if let Ok(message) = FromPage::parse(&bytes) {
+                accepted += 1;
+                if let FromPage::Shown { height, .. } = message {
+                    assert!(height.is_finite() && height >= 0.0);
+                }
+            }
+            let _ = FromPage::receive(&mut &bytes[..]);
+        }
+        assert!(accepted > 1000);
+    }
+}
