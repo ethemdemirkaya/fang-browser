@@ -89,15 +89,21 @@ const MIGRATIONS: &[&str] = &["
     ) STRICT, WITHOUT ROWID;
 "];
 
+/// The version of the file, or an error if it is newer than this program.
+pub fn check_version(db: &Connection) -> Result<usize> {
+    let version: i32 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    match usize::try_from(version) {
+        Ok(done) if done > MIGRATIONS.len() => Err(Error::NewerVersion(version)),
+        Ok(done) => Ok(done),
+        Err(_) => Err(corrupt()),
+    }
+}
+
 pub fn migrate(db: &mut Connection) -> Result<()> {
     // Taking the write lock first keeps two starting processes from both doing the work.
     let change = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let version: i32 = change.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let done = usize::try_from(version).map_err(|_| corrupt())?;
-    let Some(steps) = MIGRATIONS.get(done..) else {
-        return Err(Error::NewerVersion(version));
-    };
-    for step in steps {
+    let done = check_version(&change)?;
+    for step in &MIGRATIONS[done..] {
         change.execute_batch(step)?;
     }
     change.pragma_update(None, "user_version", MIGRATIONS.len() as i32)?;

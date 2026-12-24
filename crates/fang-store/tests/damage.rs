@@ -193,5 +193,5 @@ fn leaves_newer_profiles_alone() {
     fs::write(&path, &bytes).unwrap();
     let result = Store::open(dir.path()).err();
     assert!(matches!(result, Some(Error::NewerVersion(99))));
-    assert_eq!(fs::read(&path).unwrap()[60..64], bytes[60..64]);
+    assert!(fs::read(&path).unwrap() == bytes);
 }

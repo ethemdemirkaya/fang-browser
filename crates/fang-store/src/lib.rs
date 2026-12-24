@@ -208,12 +208,18 @@ impl Store {
         let crashed = side_file(&path, "-wal").exists();
         let db = Connection::open(&path)?;
         db.busy_timeout(Duration::from_secs(2))?;
+        // Not even the WAL of a newer version is written back.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        let version = schema::check_version(&db)?;
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+        if version == 0 {
+            // Has an effect on an empty file only, but would write to any other one too.
+            db.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
+        }
         // 256 KB of cache instead of 2 MB: Windows caches the file anyway.
         // Temporary data stays in memory, so that history never ends up in %TEMP%.
-        // The first line only has an effect on a new, empty file.
         db.execute_batch(
-            "PRAGMA auto_vacuum = INCREMENTAL;
-             PRAGMA cache_size = -256;
+            "PRAGMA cache_size = -256;
              PRAGMA mmap_size = 0;
              PRAGMA temp_store = MEMORY;
              PRAGMA journal_mode = WAL;
