@@ -97,6 +97,7 @@ impl Shell {
         self.surface = Some(Surface::new(&context, window.clone())?);
         window.set_ime_allowed(true);
         self.app.window = Some(window);
+        self.app.name_window();
         self.app.window_changed();
         Ok(())
     }

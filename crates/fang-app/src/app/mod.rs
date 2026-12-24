@@ -722,15 +722,19 @@ impl App {
             let shown = self.tabs.current().url().map_or("", shown_address);
             self.address.set(shown);
         }
-        if let Some(window) = &self.window {
-            window.set_title(&format!("{} - Fang", self.title(self.tabs.current())));
-        }
+        self.name_window();
         let tab = self.tabs.current();
         let target = tab.target.unwrap_or(tab.scroll);
         self.scroll_to(target);
         let tab = self.tabs.current_mut();
         if tab.request.is_some() && tab.page.is_some() && tab.scroll < target {
             tab.target = Some(target);
+        }
+    }
+
+    pub fn name_window(&self) {
+        if let Some(window) = &self.window {
+            window.set_title(&format!("{} - Fang", self.title(self.tabs.current())));
         }
     }
 
