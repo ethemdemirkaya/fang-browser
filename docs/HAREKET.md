@@ -15,12 +15,16 @@ Fang'da neyin, ne kadar sürede ve nasıl hareket ettiği. Değerler Brave'in de
 | Başka açık sekmeye geçince | Hemen değişir, geçiş yok | - | - | - |
 | Pencere boyu değişince | Sekmeler hemen yerine oturur | - | - | `tab_container.cc` |
 | Sayfa yüklenirken | Yay döner: 5 ile 270 derece arasında uzayıp kısalır, bir tur 1568 ms | 667 ms'de uzar, 667 ms'de kısalır | (0,4 0 0,2 1) | `paint_throbber.cc` |
+| Fare sekmenin üstünde bekleyince | Tam başlığı, siteyi ve sayfanın RAM'ini gösteren kart belirir. Dar sekmede 300 ms, geniş sekmede 800 ms bekler | 200 ms gelir, 150 ms gider | (0,4 0 0,2 1) | `tab_hover_card_controller.cc`, `widget_fade_animator.h` |
+| Kart açıkken yandaki sekmeye geçince | Beklemeden o sekmenin altına kayar. Kapandıktan sonra 300 ms içinde dönülürse de beklemez | 200 ms | (0,4 0 0,2 1) | `bubble_slide_animator.cc` |
 
 ## Düğmeler
 
 | Ne olunca | Ne olur | Süre | Chromium'daki yeri |
 |---|---|---|---|
 | Fare araç çubuğu, pencere ya da yer imi düğmesine gelince | Işık yavaşça gelir ve söner | 250 ms | `ink_drop_impl.cc` |
+| Fare kendi sayfalarımızdaki düğme ve satırlara gelince | Işık yavaşça gelir ve söner | 250 ms | `toggle_button.cc` |
+| Ayarlardaki anahtara basınca | Topuz kayar, renk değişir | 80 ms | `toggle_button.cc` |
 
 ## Kaydırma
 
@@ -38,6 +42,8 @@ Fang'da neyin, ne kadar sürede ve nasıl hareket ettiği. Değerler Brave'in de
 | Siteye gidince | Yenisinden görülecek bir şey gelene kadar eski sayfa ekranda kalır, boş ekran görünmez | - | Chromium'daki davranış |
 | Yeni sayfanın ilk hali gelince | Eskisinin içinden belirir | 120 ms | **Bizim tercihimiz.** Chromium burada geçiş yapmaz |
 | Yeni sekme, menü ve pencereler açılınca | Yumuşakça belirir (yeni sekme koyu zeminden) | 120 ms | Süre `slide_animation.h`, kullanım yeri bizim tercihimiz |
+| Menü ya da pencere kapanınca | Yumuşakça söner | 100 ms | Bizim tercihimiz |
+| Menüde satır değişince | Işık fareyi gecikmesiz izler | - | - |
 
 ## Genel kurallar
 
@@ -49,7 +55,5 @@ Fang'da neyin, ne kadar sürede ve nasıl hareket ettiği. Değerler Brave'in de
 
 ## Henüz yok
 
-- Sekmenin üstünde bekleyince çıkan önizleme kartı (Chromium'da 300-800 ms bekler).
-- Ayar sayfasındaki anahtarların kayması, menü satırlarında ve kendi sayfalarımızda yumuşak ışık.
-- Menü kapanırken sönme.
+- Kartta sayfanın küçük resmi.
 - Sayfaların kendi CSS geçişleri ve animasyonları (iş sırasında 17. paket).

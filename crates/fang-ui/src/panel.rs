@@ -1,7 +1,7 @@
 //! Simple parts that menus, dialogs and the browser's own pages are made of. Text is only ever
 //! drawn, never interpreted, so titles from the web cannot do anything here.
 
-use crate::draw::{ACCENT, DIM, FIELD, HOVER, ICON, Pen, SELECTION, TEXT, center, draw_field, fit};
+use crate::draw::{ACCENT, DIM, FIELD, ICON, Pen, SELECTION, TEXT, center, draw_field, fit, lit};
 use crate::icons::Icon;
 use crate::{TextField, rect};
 use fang_css::{Color, Family};
@@ -87,8 +87,8 @@ pub enum Look<'a> {
         label: Cow<'a, str>,
         kind: Button,
     },
-    /// Shows whether something is on.
-    Switch(bool),
+    /// Shows whether something is on, which is 1. On its way it is between 0 and 1.
+    Switch(f32),
     /// A chapter in a list of chapters.
     Chapter {
         icon: Icon,
@@ -151,7 +151,7 @@ fn field_text(area: Rect) -> Rect {
 
 pub fn draw_panel<A>(
     elements: &[Element<A>],
-    hover: Option<usize>,
+    glow: &[(usize, f32)],
     fonts: &Fonts,
     canvas: &mut Canvas,
     scale: f32,
@@ -162,14 +162,16 @@ pub fn draw_panel<A>(
         scale,
     };
     for (index, element) in elements.iter().enumerate() {
-        draw_element(element, hover == Some(index), &mut pen);
+        let glow = glow.iter().find(|(lit, _)| *lit == index);
+        draw_element(element, glow.map_or(0.0, |(_, glow)| *glow), &mut pen);
     }
 }
 
-fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
+fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
     let area = element.area;
     let (x, middle) = (area.x, area.y + area.height / 2.0);
-    let hover = hover && element.action.is_some();
+    let glow = if element.action.is_some() { glow } else { 0.0 };
+    let hover = glow > 0.0;
     let label = |pen: &mut Pen, x: f32, text: &str, kind: Type, width: f32, color: Color| {
         let font = kind.font();
         let text = fit(pen.fonts, font, text, width);
@@ -185,7 +187,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
         Look::Line => pen.fill(area, Color::rgb(0x3c3c3f)),
         Look::Row => {
             if hover {
-                pen.rounded(area, 6.0, HOVER);
+                pen.rounded(area, 6.0, lit(glow));
             }
         }
         Look::Card => pen.rounded(area, 10.0, CARD),
@@ -194,9 +196,13 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
         Look::Colored { text, kind, color } => label(pen, x, text, *kind, area.width, *color),
         Look::Switch(on) => {
             let track = rect(x, middle - 10.0, 36.0, 20.0);
-            let color = if *on { ACCENT } else { Color::rgb(0x55555a) };
+            pen.rounded(track, 10.0, Color::rgb(0x55555a));
+            let color = Color {
+                a: (255.0 * on).round() as u8,
+                ..ACCENT
+            };
             pen.rounded(track, 10.0, color);
-            let left = if *on { x + 19.0 } else { x + 3.0 };
+            let left = x + 3.0 + 16.0 * on;
             pen.rounded(rect(left, middle - 7.0, 14.0, 14.0), 7.0, ICON);
         }
         Look::Chapter {
@@ -208,7 +214,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
                 pen.rounded(area, 8.0, CARD);
                 pen.rounded(rect(x, middle - 9.0, 3.0, 18.0), 1.5, ACCENT);
             } else if hover {
-                pen.rounded(area, 8.0, HOVER);
+                pen.rounded(area, 8.0, lit(glow));
             }
             let color = if *chosen { TEXT } else { DIM };
             pen.icon(icon, (x + 24.0, middle), 16.0, color);
@@ -222,7 +228,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
             label: text,
         } => {
             if hover {
-                pen.rounded(area, 10.0, HOVER);
+                pen.rounded(area, 10.0, lit(glow));
             }
             let square = rect(x + (area.width - 48.0) / 2.0, area.y + 10.0, 48.0, 48.0);
             pen.rounded(square, 14.0, *color);
@@ -237,7 +243,14 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
         }
         Look::Picture { flat, chosen } => {
             if *chosen || hover {
-                let color = if *chosen { ACCENT } else { DIM };
+                let color = if *chosen {
+                    ACCENT
+                } else {
+                    Color {
+                        a: (255.0 * glow).round() as u8,
+                        ..DIM
+                    }
+                };
                 let edge = rect(x - 3.0, area.y - 3.0, area.width + 6.0, area.height + 6.0);
                 pen.rounded(edge, 5.0, color);
             }
@@ -255,7 +268,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
             };
             pen.rounded(area, 8.0, color);
             if hover {
-                pen.rounded(area, 8.0, HOVER);
+                pen.rounded(area, 8.0, lit(glow));
             }
             let width = text_width(pen.fonts, Type::Small, text).min(area.width - 8.0);
             let left = x + (area.width - width) / 2.0;
@@ -263,7 +276,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
         }
         Look::Icon(icon, turns) => {
             if hover {
-                pen.rounded(area, 6.0, HOVER);
+                pen.rounded(area, 6.0, lit(glow));
             }
             pen.turned_icon(icon, *turns, center(area), 15.0, ICON);
         }
@@ -282,7 +295,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
                 pen.lines(&tick, 1.6, TEXT);
             }
             if hover {
-                pen.rounded(square, 4.0, HOVER);
+                pen.rounded(square, 4.0, lit(glow));
             }
             label(pen, x + 26.0, text, Type::Normal, area.width - 26.0, TEXT);
         }
@@ -292,7 +305,7 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
         } => {
             if hover {
                 let inner = rect(x + 4.0, area.y, area.width - 8.0, area.height);
-                pen.rounded(inner, 6.0, HOVER);
+                pen.rounded(inner, 6.0, lit(glow));
             }
             let width = text_width(pen.fonts, Type::Small, detail);
             let right = x + area.width - 18.0 - width;
@@ -366,7 +379,7 @@ mod tests {
                     kind: Button::Primary,
                 },
                 Look::Card,
-                Look::Switch(true),
+                Look::Switch(1.0),
                 Look::Icon(icons::BACK, 1),
                 Look::Chapter {
                     icon: icons::LOCK,
@@ -401,7 +414,7 @@ mod tests {
                 height: 60,
             };
             let elements = [element(look, Some(0))];
-            draw_panel(&elements, Some(0), &fonts, &mut canvas, 1.0);
+            draw_panel(&elements, &[(0, 1.0)], &fonts, &mut canvas, 1.0);
             let outside = (0..60).any(|y| pixels[y * 130 + 125] != 0);
             assert!(!outside, "look {index} draws outside its area");
             let changed = pixels.iter().any(|pixel| *pixel != 0);

@@ -29,8 +29,8 @@ const TAB_LEFT: f32 = 6.0;
 const TAB_TOP: f32 = 4.0;
 const TAB_HEIGHT: f32 = 32.0;
 const TAB_GAP: f32 = 4.0;
-const TAB_MAX: f32 = 242.0;
-const TAB_MIN: f32 = 36.0;
+pub const TAB_MAX: f32 = 242.0;
+pub const TAB_MIN: f32 = 36.0;
 const TAB_PINNED: f32 = 36.0;
 /// Narrower tabs only show their close button when they are active.
 const TAB_CLOSE_MIN: f32 = 72.0;

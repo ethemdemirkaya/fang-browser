@@ -835,6 +835,12 @@ impl Loaded {
         self.hung_at().is_some_and(|time| time <= Instant::now())
     }
 
+    /// RAM of the page process in bytes.
+    pub fn memory(&self) -> Option<u64> {
+        let process = self.side.as_ref()?.owner.0.process.get()?;
+        fang_sandbox::memory(Some(process))
+    }
+
     /// Ends the page process.
     pub fn stop(&mut self) {
         if let Some(side) = &self.side {

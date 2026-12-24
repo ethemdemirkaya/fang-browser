@@ -1349,3 +1349,90 @@ fn the_new_tab_page_stays_until_the_site_arrives() {
     browser.settle();
     assert!(browser.app.inner.is_none());
 }
+
+#[test]
+fn a_card_shows_the_whole_title_of_a_tab() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    browser.press(CTRL, "t");
+    let ((x, y), (next, _)) = (browser.tab(0), browser.tab(1));
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    app.mouse_moved(x, y);
+    clock.pass(app, 0);
+    assert!(app.motion.card_due().is_some());
+    clock.pass(app, 200);
+    assert!(!app.motion.has_card(), "only when the mouse stays");
+    clock.pass(app, 700);
+    assert!(app.motion.has_card() && app.is_covered());
+    assert!(
+        app.motion.card_due().is_none(),
+        "nothing wakes the browser up"
+    );
+    clock.pass(app, 400);
+    assert_eq!(clock.pass(app, 0), None);
+    browser.picture("card.png");
+
+    // The next tab gets the card without waiting.
+    let app = &mut browser.app;
+    app.mouse_moved(next, y);
+    assert_eq!(clock.pass(app, 0), Some(Part::All));
+    assert!(app.motion.has_card() && app.motion.card_due().is_none());
+    clock.pass(app, 400);
+    app.mouse_down(Button::Left);
+    app.mouse_up();
+    assert!(!app.motion.has_card(), "a click hides it");
+    clock.pass(app, 2000);
+    assert!(!app.motion.has_card() && app.motion.card_due().is_none());
+
+    app.mouse_moved(x, y);
+    clock.pass(app, 0);
+    clock.pass(app, 900);
+    assert!(app.motion.has_card());
+    app.mouse_moved(x, 400.0);
+    clock.pass(app, 0);
+    clock.pass(app, 400);
+    assert!(!app.motion.has_card());
+}
+
+#[test]
+fn switches_slide_and_menus_go_softly() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    browser.app.act(Action::ShowSettings(Chapter::Start));
+    browser.settle();
+    let label = strings().show_clock;
+    let place = browser.find(label).expect("the switch of the clock");
+    let mut clock = Clock::start(&mut browser);
+    let before = browser.app.settings.clock;
+    browser.app.mouse_moved(place.0, place.1);
+    clock.pass(&mut browser.app, 0);
+    clock.pass(&mut browser.app, 400);
+    let glow = |app: &App| app.motion.inner_glow(app.over, &app.inner_elements());
+    assert_eq!(glow(&browser.app).len(), 1);
+    browser.app.mouse_down(Button::Left);
+    browser.app.mouse_up();
+    assert_ne!(browser.app.settings.clock, before);
+    assert_eq!(clock.pass(&mut browser.app, 20), Some(Part::All));
+    let mut elements = browser.app.inner_elements();
+    browser.app.motion.place_switch(&mut elements);
+    let sliding = elements
+        .iter()
+        .filter(|element| matches!(element.look, Look::Switch(on) if on > 0.0 && on < 1.0));
+    assert_eq!(sliding.count(), 1);
+    assert_eq!(glow(&browser.app)[0].1, 1.0, "the light stays on");
+    drop(elements);
+    assert_eq!(clock.pass(&mut browser.app, 400), None);
+
+    let app = &mut browser.app;
+    app.open_main_menu();
+    clock.pass(app, 400);
+    assert!(!app.wants_old_window());
+    app.act(Action::Cancel);
+    clock.pass(app, 0);
+    assert!(app.wants_old_window() && !app.wants_old_window());
+    app.keep_window(vec![0; 4], clock.0);
+    assert_eq!(clock.pass(app, 40), Some(Part::All));
+    clock.pass(app, 400);
+    assert!(app.motion.old_window(clock.0).is_none());
+}

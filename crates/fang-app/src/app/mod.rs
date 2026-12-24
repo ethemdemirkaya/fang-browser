@@ -1,6 +1,7 @@
 //! What the browser does, apart from talking to Windows: `window.rs` passes on what happens to
 //! the window, and tests can do the same without one.
 
+mod card;
 mod clear;
 mod find;
 mod history;
@@ -485,6 +486,7 @@ impl App {
         let page = self.tabs.current().loaded.as_ref();
         let hung = page.filter(|_| !self.hung).and_then(|page| page.hung_at());
         let times = self.save_at.into_iter().chain(hung);
+        let times = times.chain(self.motion.card_due());
         times.chain(self.next_minute()).min()
     }
 
@@ -493,6 +495,13 @@ impl App {
         let hung = page.is_some_and(|page| page.is_hung());
         if hung != self.hung {
             self.hung = hung;
+            self.redraw();
+        }
+        if self
+            .motion
+            .card_due()
+            .is_some_and(|at| at <= Instant::now())
+        {
             self.redraw();
         }
         if self.save_at.is_some_and(|at| at <= Instant::now()) {

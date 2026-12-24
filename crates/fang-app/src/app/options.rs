@@ -362,7 +362,7 @@ impl App {
             Control::Switch(on, _) => {
                 panel.add(
                     rect(end - 36.0, middle - 10.0, 36.0, 20.0),
-                    Look::Switch(*on),
+                    Look::Switch(f32::from(u8::from(*on))),
                     None,
                 );
             }

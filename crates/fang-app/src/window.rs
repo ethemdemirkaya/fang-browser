@@ -140,10 +140,14 @@ impl Shell {
         surface.resize(width, height)?;
         let mut buffer = surface.buffer_mut()?;
         let scale = window.scale_factor() as f32;
+        let gone = self.app.wants_old_window();
         if self.app.wants_old_page() && buffer.age() == 1 {
             let top = (self.app.top() * scale).round() as usize * size.width as usize;
             let old = buffer.get(top..).unwrap_or_default().to_vec();
             self.app.keep_page(old, now);
+            self.app.ask_again(Part::All);
+        } else if gone && buffer.age() == 1 {
+            self.app.keep_window(buffer.to_vec(), now);
             self.app.ask_again(Part::All);
         }
         let mut canvas = Canvas {

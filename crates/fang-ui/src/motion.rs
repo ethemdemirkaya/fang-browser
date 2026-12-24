@@ -8,6 +8,16 @@ pub const TAB: Duration = Duration::from_millis(200);
 pub const TAB_GLOW: Duration = Duration::from_millis(200);
 /// Light under the mouse on a button.
 pub const BUTTON_GLOW: Duration = Duration::from_millis(250);
+/// Switches in the settings.
+pub const SWITCH: Duration = Duration::from_millis(80);
+/// A menu or dialog that closes.
+pub const FADE_AWAY: Duration = Duration::from_millis(100);
+/// The card with the whole title of a tab: how it comes, goes, and moves to the next tab.
+pub const CARD_IN: Duration = Duration::from_millis(200);
+pub const CARD_OUT: Duration = Duration::from_millis(150);
+pub const CARD_MOVE: Duration = Duration::from_millis(200);
+/// A card that was seen so short ago comes back without waiting.
+pub const CARD_AGAIN: Duration = Duration::from_millis(300);
 /// Menus, dialogs and new pages.
 pub const FADE: Duration = Duration::from_millis(120);
 /// Scrolling with the keyboard.
@@ -15,6 +25,7 @@ pub const KEY_SCROLL: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Curve {
+    Even,
     /// Fast at first.
     Out,
     /// Slow at first.
@@ -32,6 +43,7 @@ impl Curve {
     pub fn at(self, time: f32) -> f32 {
         let time = time.clamp(0.0, 1.0);
         match self {
+            Self::Even => time,
             Self::Out => 1.0 - (1.0 - time) * (1.0 - time),
             Self::In => time * time,
             Self::Bezier(x1, y1, x2, y2) => {
@@ -146,6 +158,14 @@ pub fn wheel_length(distance: f32) -> Duration {
     Duration::from_millis((sixtieths / 60.0 * 1000.0).round() as u64)
 }
 
+/// How long the mouse has to stay on a tab before its card comes. Narrow tabs show less of
+/// their title, so theirs comes sooner.
+pub fn card_delay(width: f32, narrowest: f32, widest: f32) -> Duration {
+    let part = (width - narrowest).max(0.0) + 1.0;
+    let part = part.ln() / ((widest - narrowest).max(1.0) + 1.0).ln();
+    Duration::from_millis(300 + (part.clamp(0.0, 1.0) * 500.0) as u64)
+}
+
 /// The arc of the sign of loading tabs: where it starts and how long it is, in degrees.
 pub fn loading_arc(seconds: f32) -> (f32, f32) {
     const LONGEST: f32 = 270.0;
@@ -226,6 +246,13 @@ mod tests {
         assert_eq!(wheel_length(100.0), LONG);
         assert_eq!(wheel_length(-120.0), LONG);
         assert_eq!(wheel_length(5000.0), LONG / 2);
+    }
+
+    #[test]
+    fn cards_of_narrow_tabs_come_sooner() {
+        let delay = |width| card_delay(width, 36.0, 242.0).as_millis();
+        assert_eq!((delay(36.0), delay(20.0), delay(242.0)), (300, 300, 800));
+        assert!((301..800).contains(&delay(80.0)));
     }
 
     #[test]

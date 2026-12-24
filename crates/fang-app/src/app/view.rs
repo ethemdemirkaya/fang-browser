@@ -353,31 +353,59 @@ impl App {
         if self.chrome_shown() {
             self.with_state(|state| fang_ui::draw(state, &self.fonts, canvas, scale));
         }
-        let hover = match self.over {
-            Over::Panel(index) => Some(index),
-            _ => None,
-        };
+        self.draw_card(canvas, scale);
+        self.draw_panels(canvas, scale);
+        if let Some((old, part)) = self.motion.old_window(self.motion.now())
+            && old.len() == canvas.pixels.len()
+        {
+            canvas.fade_from(old, 0, part);
+        }
+    }
+
+    fn draw_panels(&self, canvas: &mut Canvas, scale: f32) {
+        let now = self.motion.now();
         let panels = self.panels();
-        let Some(part) = self.motion.overlay(self.motion.now()) else {
-            return draw_panel(&panels, hover, &self.fonts, canvas, scale);
+        let start = self.overlay_start();
+        // As in other programs, the choice in a menu does not lag behind the mouse.
+        let hover = match self.over {
+            Over::Panel(index) => vec![(index, 1.0)],
+            _ => Vec::new(),
+        };
+        let Some(part) = self.motion.overlay(now) else {
+            return draw_panel(&panels, &hover, &self.fonts, canvas, scale);
         };
         // The menu or dialog becomes visible little by little.
-        let (base, overlay) = panels.split_at(self.overlay_start());
-        draw_panel(base, hover, &self.fonts, canvas, scale);
+        let (base, overlay) = panels.split_at(start);
+        draw_panel(base, &hover, &self.fonts, canvas, scale);
+        let hover: Vec<_> = hover
+            .iter()
+            .filter_map(|(index, glow)| Some((index.checked_sub(start)?, *glow)))
+            .collect();
+        self.draw_softly(overlay, &hover, part, canvas, scale);
+    }
+
+    /// Draws a panel that is only partly visible yet.
+    pub fn draw_softly(
+        &self,
+        overlay: &[Element<Action>],
+        hover: &[(usize, f32)],
+        part: f32,
+        canvas: &mut Canvas,
+        scale: f32,
+    ) {
         let rows = |y: f32| ((y * scale).max(0.0) as usize).min(canvas.height);
         let top = overlay.iter().map(|element| element.area.y - 24.0);
         let top = rows(top.reduce(f32::min).unwrap_or(0.0));
         let end = overlay.iter().map(|e| e.area.y + e.area.height + 40.0);
         let end = rows(end.reduce(f32::max).unwrap_or(0.0)).max(top);
         let before = canvas.pixels[top * canvas.width..end * canvas.width].to_vec();
-        let hover = hover.and_then(|index| index.checked_sub(base.len()));
         draw_panel(overlay, hover, &self.fonts, canvas, scale);
         canvas.fade_from(&before, top, part);
     }
 
     /// Whether something may lie over the tabs and the toolbar, or over the page.
     pub fn is_covered(&self) -> bool {
-        !self.panels().is_empty()
+        self.motion.has_card() || !self.panels().is_empty()
     }
 
     /// Draws the tabs and the toolbar only.
@@ -412,11 +440,10 @@ impl App {
                 if !matches!(inner, Inner::Start(_)) || !self.draw_backdrop(canvas) {
                     canvas.pixels.fill(pixel(GROUND));
                 }
-                let hover = match self.over {
-                    Over::Inner(index) => Some(index),
-                    _ => None,
-                };
-                draw_panel(&self.inner_elements(), hover, &self.fonts, canvas, zoom);
+                let mut elements = self.inner_elements();
+                self.motion.place_switch(&mut elements);
+                let glow = self.motion.inner_glow(self.over, &elements);
+                draw_panel(&elements, &glow, &self.fonts, canvas, zoom);
             }
             (Some(_), None) if let Some(problem) = &problem => {
                 problem.draw(&self.fonts, canvas, scale);

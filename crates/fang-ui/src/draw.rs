@@ -162,7 +162,7 @@ pub fn draw(state: &State, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
 }
 
 /// The light under the mouse. Nothing for a glow of 0.
-fn lit(glow: f32) -> Color {
+pub fn lit(glow: f32) -> Color {
     Color {
         a: (f32::from(HOVER.a) * glow).round() as u8,
         ..HOVER

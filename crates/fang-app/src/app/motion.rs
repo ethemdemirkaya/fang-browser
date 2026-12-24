@@ -5,12 +5,13 @@
 //! goes from one to the other. Without a window, or if Windows is set to show no animations,
 //! everything is in its place at once.
 
+use super::card::Card;
 use super::input::{Drag, Over};
 use super::view::{GROUND, pixel};
-use super::{App, Inner, Overlay};
+use super::{Action, App, Inner, Overlay};
 use crate::tabs::Tab;
-use fang_ui::motion::{BUTTON_GLOW, Curve, FADE, Slide, TAB, TAB_GLOW};
-use fang_ui::{Closing, Hit, STRIP_HEIGHT, TabView};
+use fang_ui::motion::{BUTTON_GLOW, Curve, FADE, FADE_AWAY, SWITCH, Slide, TAB, TAB_GLOW};
+use fang_ui::{Closing, Element, Hit, Look, STRIP_HEIGHT, TabView};
 use std::mem::{Discriminant, discriminant};
 use std::time::{Duration, Instant};
 
@@ -63,6 +64,15 @@ pub struct Motion {
     /// The pixels of the page before, and how far the new one has appeared.
     old_page: Option<(Vec<u32>, Slide)>,
     overlay: Option<(Discriminant<Overlay>, Slide)>,
+    /// A menu or dialog has just closed.
+    closed: bool,
+    /// The window with the menu or dialog that closed, and how far it has gone.
+    old_window: Option<(Vec<u32>, Slide)>,
+    /// Lights on our own pages: place in the page, the kind of what is there, and how bright.
+    inner_glow: Vec<(usize, Discriminant<Action>, Slide)>,
+    /// The switch that was pressed last.
+    switch: Option<(usize, Slide)>,
+    pub card: Card,
 }
 
 fn glow_length(hit: Hit) -> Duration {
@@ -152,6 +162,68 @@ impl Motion {
         slide.is_moving(now).then(|| (&pixels[..], slide.at(now)))
     }
 
+    pub fn old_window(&self, now: Instant) -> Option<(&[u32], f32)> {
+        let (pixels, slide) = self.old_window.as_ref()?;
+        slide.is_moving(now).then(|| (&pixels[..], slide.at(now)))
+    }
+
+    /// Lights on our own pages. One that belongs to something that is not there any more is
+    /// left out.
+    pub fn inner_glow(&self, over: Over, elements: &[Element<Action>]) -> Vec<(usize, f32)> {
+        if !self.on {
+            return match over {
+                Over::Inner(index) => vec![(index, 1.0)],
+                _ => Vec::new(),
+            };
+        }
+        let now = self.now();
+        let there = |(index, action, _): &&(usize, Discriminant<Action>, Slide)| {
+            let element = elements.get(*index);
+            element
+                .and_then(|element| element.action.as_ref())
+                .map(discriminant)
+                == Some(*action)
+        };
+        let glow = self.inner_glow.iter().filter(there);
+        glow.map(|(index, _, slide)| (*index, slide.at(now)))
+            .collect()
+    }
+
+    pub fn place_switch(&self, elements: &mut [Element<Action>]) {
+        if let Some((index, slide)) = &self.switch
+            && let Some(Element {
+                look: Look::Switch(on),
+                ..
+            }) = elements.get_mut(*index)
+        {
+            *on = slide.at(self.now());
+        }
+    }
+
+    fn move_inner_glow(
+        &mut self,
+        over: Option<(usize, Discriminant<Action>)>,
+        now: Instant,
+    ) -> bool {
+        if let Some((index, action)) = over
+            && !self
+                .inner_glow
+                .iter()
+                .any(|glow| (glow.0, glow.1) == (index, action))
+        {
+            let slide = Slide::resting(0.0, now);
+            self.inner_glow.push((index, action, slide));
+        }
+        for (index, action, slide) in &mut self.inner_glow {
+            let to = f32::from(u8::from(over == Some((*index, *action))));
+            slide.go(to, now, BUTTON_GLOW, Curve::Even);
+        }
+        self.inner_glow
+            .retain(|(_, _, slide)| slide.target() > 0.0 || slide.is_moving(now));
+        let moving = |slide: &Slide| slide.is_moving(now);
+        self.inner_glow.iter().any(|(_, _, slide)| moving(slide))
+    }
+
     fn move_glow(&mut self, over: Option<Hit>, now: Instant) -> bool {
         let lit = lit(over);
         for hit in lit.into_iter().flatten() {
@@ -238,11 +310,53 @@ impl App {
         self.motion.old_page = Some((pixels, slide));
     }
 
+    /// Whether a menu or dialog has just closed and has to go softly. Then
+    /// [`Self::keep_window`] needs the pixels with it.
+    pub fn wants_old_window(&mut self) -> bool {
+        std::mem::take(&mut self.motion.closed)
+    }
+
+    pub fn keep_window(&mut self, pixels: Vec<u32>, now: Instant) {
+        let mut slide = Slide::resting(0.0, now);
+        slide.go(1.0, now, FADE_AWAY, Curve::Out);
+        self.motion.old_window = Some((pixels, slide));
+    }
+
+    /// The switches on the page and whether they are on.
+    pub fn switches(&self) -> Vec<(usize, f32)> {
+        if !self.motion.on || !matches!(self.inner, Some(Inner::Settings(_))) {
+            return Vec::new();
+        }
+        let elements = self.inner_elements();
+        let elements = elements.iter().enumerate();
+        let switches = elements.filter_map(|(index, element)| match element.look {
+            Look::Switch(on) => Some((index, on)),
+            _ => None,
+        });
+        switches.collect()
+    }
+
+    /// Lets the switch slide that was pressed since `before`.
+    pub fn move_switches(&mut self, before: &[(usize, f32)]) {
+        let after = self.switches();
+        let mut both = before.iter().zip(&after);
+        if before.len() == after.len()
+            && let Some(((index, from), (_, to))) = both.find(|(old, new)| old.1 != new.1)
+        {
+            // Never before the last picture.
+            let now = self.motion.now().max(Instant::now());
+            let mut slide = Slide::resting(*from, now);
+            slide.go(*to, now, SWITCH, Curve::Even);
+            self.motion.switch = Some((*index, slide));
+        }
+    }
+
     /// Goes on with everything that moves. Call it before drawing. Returns what has to be drawn
     /// again after this picture.
     pub fn animate(&mut self, now: Instant) -> Option<Part> {
+        let card = self.move_card(now);
         if !self.motion.on {
-            return None;
+            return card.then_some(Part::All);
         }
         self.motion.now = Some(now);
         let scrolling = self.go_on_scrolling(now);
@@ -260,6 +374,7 @@ impl App {
             other => Some(discriminant(other)),
         };
         if motion.overlay.as_ref().map(|(kind, _)| *kind) != overlay {
+            motion.closed = overlay.is_none();
             motion.overlay = overlay.map(|kind| {
                 let mut slide = Slide::resting(0.0, now);
                 slide.go(1.0, now, FADE, Curve::Out);
@@ -270,7 +385,26 @@ impl App {
             .overlay
             .as_ref()
             .is_some_and(|(_, slide)| fading(slide));
-        let all = scrolling || motion.old_page.is_some() || appearing;
+        let leaving = motion.old_window.take_if(|(_, slide)| !fading(slide));
+        drop(leaving);
+        if motion
+            .switch
+            .as_ref()
+            .is_some_and(|(_, slide)| !fading(slide))
+        {
+            motion.switch = None;
+        }
+        let all = scrolling
+            || card
+            || appearing
+            || motion.old_page.is_some()
+            || motion.old_window.is_some()
+            || motion.switch.is_some();
+        let inner = match self.over {
+            Over::Inner(index) => self.action().map(|action| (index, discriminant(&action))),
+            _ => None,
+        };
+        let all = self.motion.move_inner_glow(inner, now) || all;
 
         let tabs = self.move_tabs(now);
         let over = match self.over {

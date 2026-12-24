@@ -111,7 +111,7 @@ impl App {
     }
 
     /// What a click on the current position does, in panels and the browser's own pages.
-    fn action(&self) -> Option<Action> {
+    pub fn action(&self) -> Option<Action> {
         match self.over {
             Over::Panel(index) => self.panels().get(index)?.action,
             Over::Inner(index) => self.inner_elements().get(index)?.action,
@@ -297,6 +297,7 @@ impl App {
     pub fn mouse_down(&mut self, button: Button) {
         // Things may have changed under a mouse that did not move.
         self.over = self.find_over();
+        self.hide_card();
         match button {
             Button::Left => self.pressed(),
             Button::Middle => self.middle_pressed(),
@@ -330,7 +331,9 @@ impl App {
                 self.focus = Focus::Page;
             }
             if let Some(action) = action {
+                let switches = self.switches();
                 self.press_action(action, self.modifiers.control_key());
+                self.move_switches(&switches);
             }
             return;
         }
