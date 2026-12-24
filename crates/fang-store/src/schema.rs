@@ -115,6 +115,9 @@ const MIGRATIONS: &[&str] = &["
         expires INTEGER NOT NULL,
         created INTEGER NOT NULL
     ) STRICT, WITHOUT ROWID;
+", "
+    ALTER TABLE downloads ADD COLUMN source TEXT NOT NULL DEFAULT '';
+    ALTER TABLE downloads ADD COLUMN once INTEGER NOT NULL DEFAULT 0;
 "];
 
 /// The version of the file, or an error if it is newer than this program.

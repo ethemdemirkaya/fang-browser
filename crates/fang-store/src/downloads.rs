@@ -12,6 +12,8 @@ pub enum DownloadState {
     Canceled = 4,
     /// Fang was closed while it was running. It can be resumed like a paused one.
     Interrupted = 5,
+    /// Complete, but the person has not decided yet whether to keep a dangerous file.
+    Asks = 6,
 }
 
 impl ToSql for DownloadState {
@@ -29,6 +31,7 @@ impl FromSql for DownloadState {
             3 => Self::Failed,
             4 => Self::Canceled,
             5 => Self::Interrupted,
+            6 => Self::Asks,
             other => return Err(FromSqlError::OutOfRange(other)),
         })
     }
@@ -42,6 +45,10 @@ pub struct NewDownload<'a> {
     pub started: Time,
     /// `ETag` or `Last-Modified` of the answer, to see if the file changed before resuming.
     pub validator: &'a str,
+    /// The page with the link, or nothing.
+    pub source: &'a str,
+    /// It was the answer to a form, so it cannot be asked for again.
+    pub once: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +62,8 @@ pub struct Download {
     pub total: Option<u64>,
     pub started: Time,
     pub validator: String,
+    pub source: String,
+    pub once: bool,
 }
 
 /// SQLite numbers are signed.
@@ -65,8 +74,8 @@ fn stored(bytes: u64) -> i64 {
 impl Store {
     pub fn add_download(&mut self, new: &NewDownload) -> Result<i64> {
         self.db.execute(
-            "INSERT INTO downloads (url, path, state, received, total, started, validator)
-             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+            "INSERT INTO downloads (url, path, state, received, total, started, validator, source, once)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8)",
             (
                 clean_url(new.url),
                 new.path.to_string_lossy(),
@@ -74,15 +83,26 @@ impl Store {
                 new.total.map(stored),
                 new.started,
                 new.validator,
+                clean_url(new.source),
+                new.once,
             ),
         )?;
         Ok(self.db.last_insert_rowid())
     }
 
-    pub fn update_download(&mut self, id: i64, state: DownloadState, received: u64) -> Result<()> {
+    /// Saves what can change. The server can say something new when a download goes on.
+    pub fn update_download(&mut self, download: &Download) -> Result<()> {
         self.db.execute(
-            "UPDATE downloads SET state = ?2, received = ?3 WHERE id = ?1",
-            (id, state, stored(received)),
+            "UPDATE downloads SET path = ?2, state = ?3, received = ?4, total = ?5, validator = ?6
+             WHERE id = ?1",
+            (
+                download.id,
+                download.path.to_string_lossy(),
+                download.state,
+                stored(download.received),
+                download.total.map(stored),
+                &download.validator,
+            ),
         )?;
         Ok(())
     }
@@ -90,7 +110,7 @@ impl Store {
     /// The newest first.
     pub fn downloads(&self) -> Result<Vec<Download>> {
         let mut query = self.db.prepare(
-            "SELECT id, url, path, state, received, total, started, validator
+            "SELECT id, url, path, state, received, total, started, validator, source, once
              FROM downloads ORDER BY started DESC, id DESC",
         )?;
         let unsigned = |value: i64| u64::try_from(value).unwrap_or(0);
@@ -104,6 +124,8 @@ impl Store {
                 total: row.get::<_, Option<i64>>(5)?.map(unsigned),
                 started: row.get(6)?,
                 validator: row.get(7)?,
+                source: row.get(8)?,
+                once: row.get(9)?,
             })
         })?;
         Ok(downloads.collect::<rusqlite::Result<_>>()?)

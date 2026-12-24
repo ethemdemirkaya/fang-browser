@@ -110,6 +110,18 @@ impl Log {
         self.content().safe
     }
 
+    /// Adds what was blocked while something else was loaded for the page.
+    pub fn add(&self, other: &Self) {
+        for entry in other.entries() {
+            if let Ok(url) = Url::parse(&entry.address) {
+                (0..entry.count).for_each(|_| self.blocked(entry.kind, &url));
+            }
+        }
+        for host in &other.content().cookies {
+            self.cookies_refused(host);
+        }
+    }
+
     pub(crate) fn asked(&self, safe: bool) {
         let mut content = self.content();
         content.asked += 1;
@@ -194,6 +206,18 @@ fn without_password(mut url: Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_another_log() {
+        let (page, file) = (Log::new(1), Log::new(2));
+        let url = Url::parse("https://ads.test/x").unwrap();
+        page.blocked(Kind::Image, &url);
+        file.blocked(Kind::Image, &url);
+        file.cookies_refused("ads.test");
+        page.add(&file);
+        assert_eq!((page.count(), page.cookies()), (2, 1));
+        assert_eq!(page.entries()[0].count, 2);
+    }
 
     #[test]
     fn stays_small() {

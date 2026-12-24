@@ -24,6 +24,7 @@ pub use client::{Client, Config, Guard, Partial, Receiver, Response, Verdict};
 pub use cookie::{Cookie, CookieJar, CookiePolicy, SameSite};
 pub use error::{CertificateProblem, Error, Result};
 pub use hsts::{Hsts, SecureHost};
+pub use http::strong_validator;
 pub use pool::PoolLimits;
 pub use request::{Cancel, Kind, Request};
 pub use site::{Site, registrable};

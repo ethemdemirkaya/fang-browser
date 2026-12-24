@@ -1,5 +1,6 @@
 //! Reads HTTP/1.1 responses.
 
+use crate::date;
 use crate::error::Error;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use std::io::{self, BufRead, Read};
@@ -53,6 +54,18 @@ pub(crate) fn words<'a>(
         .flat_map(|value| value.split(','))
         .map(str::trim)
         .filter(|word| !word.is_empty())
+}
+
+/// What proves that a file is still the same, byte for byte, when a download goes on. A weak
+/// `ETag` does not, and neither does a file that changed just before it was sent.
+pub fn strong_validator(headers: &[(String, String)]) -> Option<&str> {
+    if let Some(tag) = header(headers, "etag") {
+        let whole = tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"');
+        return Some(tag).filter(|_| whole);
+    }
+    let changed = header(headers, "last-modified")?;
+    let sent = date::parse(header(headers, "date")?)?;
+    (date::parse(changed)? + 60 <= sent).then_some(changed)
 }
 
 fn bad(message: &str) -> io::Error {
@@ -410,6 +423,33 @@ pub(crate) mod tests {
         );
         let early = b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 204 No\r\n\r\n";
         assert_eq!(full(&early[..]).unwrap().0.status, 204);
+    }
+
+    #[test]
+    fn trusts_only_strong_validators() {
+        let check = |lines: &[(&str, &str)]| {
+            let own = lines.iter().map(|(a, b)| ((*a).into(), (*b).into()));
+            strong_validator(&own.collect::<Headers>()).map(str::to_owned)
+        };
+        let (old, new) = (
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:50:37 GMT",
+        );
+        assert_eq!(check(&[("ETag", "\"a\"")]).as_deref(), Some("\"a\""));
+        assert_eq!(
+            check(&[("Date", new), ("Last-Modified", old)]).as_deref(),
+            Some(old)
+        );
+        for weak in [
+            &[("ETag", "W/\"a\""), ("Date", new), ("Last-Modified", old)][..],
+            &[("ETag", "\"")],
+            &[("ETag", "a")],
+            &[("Last-Modified", old)],
+            &[("Date", old), ("Last-Modified", old)],
+            &[],
+        ] {
+            assert_eq!(check(weak), None, "{weak:?}");
+        }
     }
 
     #[test]

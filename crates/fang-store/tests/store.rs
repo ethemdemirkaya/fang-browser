@@ -129,6 +129,8 @@ fn restores_the_session() {
         total: Some(100),
         started: 5,
         validator: "\"etag\"",
+        source: "https://user:pass@a.example/",
+        once: true,
     };
     let id = store.add_download(&file).unwrap();
     store.save_session(&[Window::default()]).unwrap();
@@ -146,13 +148,20 @@ fn restores_the_session() {
         (list[0].total, list[0].validator.as_str()),
         (Some(100), "\"etag\"")
     );
-    store.update_download(id, DownloadState::Done, 100).unwrap();
+    assert_eq!(
+        (&*list[0].source, list[0].once),
+        ("https://a.example/", true)
+    );
+    let mut done = list[0].clone();
+    (done.state, done.received, done.total) = (DownloadState::Asks, 100, None);
+    (done.path, done.validator) = ("C:/g.zip".into(), String::new());
+    store.update_download(&done).unwrap();
     store.end_session().unwrap();
     drop(store);
 
     let mut store = open(&dir);
     assert!(!store.begin_session().unwrap().crashed);
-    assert_eq!(store.downloads().unwrap()[0].received, 100);
+    assert_eq!(store.downloads().unwrap(), [done]);
     store.remove_download(id).unwrap();
     assert!(store.downloads().unwrap().is_empty());
 
