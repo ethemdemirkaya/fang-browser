@@ -9,6 +9,7 @@ license = "MPL-2.0"
 repository = "https://github.com/ethemdemirkaya/fang-browser"
 
 [workspace.dependencies]
+fang-css = { path = "crates/fang-css" }
 fang-dom = { path = "crates/fang-dom" }
 fang-html = { path = "crates/fang-html" }
 

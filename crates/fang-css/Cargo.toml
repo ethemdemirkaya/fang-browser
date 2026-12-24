@@ -1,0 +1,13 @@
+[package]
+name = "fang-css"
+description = "CSS parser, selector matching and cascade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fang-dom.workspace = true
+
+[dev-dependencies]
+fang-html.workspace = true

@@ -1,0 +1,28 @@
+address, article, aside, blockquote, body, center, dd, details, dialog, div, dl, dt, fieldset,
+figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hr, html, legend, main, menu,
+nav, ol, optgroup, option, p, pre, search, section, summary, table, tbody, tfoot, thead, tr, ul,
+caption { display: block }
+area, base, datalist, head, link, meta, noembed, noframes, param, script, style, template, title,
+select, textarea, svg, iframe, audio, video, canvas, object, [hidden] { display: none }
+li { display: list-item }
+body { margin: 8px }
+p, dl, blockquote, figure, pre, ul, ol, menu { margin-top: 1em; margin-bottom: 1em }
+blockquote, figure { margin-left: 40px; margin-right: 40px }
+dd { margin-left: 40px }
+ul, ol, menu { padding-left: 40px }
+ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0 }
+h1 { font-size: 2em; margin: .67em 0; font-weight: bold }
+h2 { font-size: 1.5em; margin: .83em 0; font-weight: bold }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
+h4 { margin: 1.33em 0; font-weight: bold }
+h5 { font-size: .83em; margin: 1.67em 0; font-weight: bold }
+h6 { font-size: .67em; margin: 2.33em 0; font-weight: bold }
+b, strong, th { font-weight: bold }
+i, em, cite, var, dfn, address { font-style: italic }
+small { font-size: .83em }
+code, kbd, samp, tt, pre { font-family: monospace }
+pre { white-space: pre }
+center { text-align: center }
+a:link { color: #0000ee; text-decoration: underline }
+u, ins { text-decoration: underline }
+hr { margin: .5em 0; border-top: 1px solid gray }

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "fang-css"
+version = "0.0.1"
+dependencies = [
+ "fang-dom",
+ "fang-html",
+]
+
+[[package]]
 name = "fang-dom"
 version = "0.0.1"
 
