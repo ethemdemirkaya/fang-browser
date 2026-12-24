@@ -69,7 +69,7 @@ fn month_of(word: &str) -> Option<i64> {
 }
 
 /// Counts years from March, so that the leap day comes last.
-fn days_since_1970(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_since_1970(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
     let year = year.rem_euclid(400);

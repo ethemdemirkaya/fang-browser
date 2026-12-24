@@ -69,12 +69,20 @@ pub(crate) struct Pool {
 #[derive(Default)]
 struct State {
     /// Oldest first.
-    idle: Vec<(Key, Connection, Instant)>,
+    idle: Vec<Idle>,
     active: HashMap<Key, usize>,
     /// HTTP/2 connections, oldest first. Each serves many requests at the same time.
     shared: Vec<(Key, Arc<h2::Connection>)>,
     /// Secure hosts that are known to speak only HTTP/1.1.
     old: VecDeque<Key>,
+}
+
+struct Idle {
+    key: Key,
+    connection: Connection,
+    since: Instant,
+    /// It was opened early and has not served any request yet.
+    unused: bool,
 }
 
 /// How a request can go on.
@@ -131,10 +139,10 @@ impl Pool {
         *state.active.entry(key.clone()).or_default() += 1;
         let mut connection = None;
         while !fresh && connection.is_none() {
-            let Some(at) = state.idle.iter().rposition(|(other, ..)| other == key) else {
+            let Some(at) = state.idle.iter().rposition(|idle| idle.key == *key) else {
                 break;
             };
-            let (_, mut found, _) = state.idle.remove(at);
+            let mut found = state.idle.remove(at).connection;
             connection = found.get_mut().is_quiet().then_some(found);
         }
         drop(state);
@@ -187,6 +195,28 @@ impl Pool {
         state.idle.len() + shared.count()
     }
 
+    /// Whether a request could use an open connection, or one is being opened.
+    pub fn has(&self, key: &Key) -> bool {
+        let mut state = self.state();
+        state.drop_old(self.limits.idle_time);
+        state.active.contains_key(key)
+            || state.idle.iter().any(|idle| idle.key == *key)
+            || state.shared.iter().any(|(other, _)| other == key)
+    }
+
+    /// Closes connections that were opened early for nothing.
+    pub fn close_unused(&self, key: &Key) {
+        let mut state = self.state();
+        state.idle.retain(|idle| !idle.unused || idle.key != *key);
+        state.shared.retain(|(other, connection)| {
+            let unused = other == key && connection.is_unused();
+            if unused {
+                connection.close();
+            }
+            !unused
+        });
+    }
+
     pub fn idle_time(&self) -> Duration {
         self.limits.idle_time
     }
@@ -198,7 +228,7 @@ impl Pool {
 
 impl State {
     fn drop_old(&mut self, limit: Duration) {
-        self.idle.retain(|(_, _, since)| since.elapsed() < limit);
+        self.idle.retain(|idle| idle.since.elapsed() < limit);
         self.shared.retain(|(_, connection)| connection.is_open());
     }
 }
@@ -222,6 +252,15 @@ pub(crate) struct Slot<'a> {
 impl Slot<'_> {
     /// Keeps a connection whose answer was read to the end.
     pub fn keep(self, connection: Connection) {
+        self.put(connection, false);
+    }
+
+    /// Keeps a connection that was opened early.
+    pub fn keep_unused(self, connection: Connection) {
+        self.put(connection, true);
+    }
+
+    fn put(self, connection: Connection, unused: bool) {
         let mut state = self.pool.state();
         if self.pool.limits.idle == 0 {
             return;
@@ -229,9 +268,12 @@ impl Slot<'_> {
         if state.idle.len() >= self.pool.limits.idle {
             state.idle.remove(0);
         }
-        state
-            .idle
-            .push((self.key.clone(), connection, Instant::now()));
+        state.idle.push(Idle {
+            key: self.key.clone(),
+            connection,
+            since: Instant::now(),
+            unused,
+        });
     }
 }
 

@@ -119,6 +119,21 @@ struct State {
     changes: u64,
 }
 
+fn domain(url: &Url) -> &str {
+    let host = url.host_str().unwrap_or("");
+    registrable(host).unwrap_or(host)
+}
+
+/// Whether a cookie was set by a site or by a third party on its pages.
+fn belongs_to(cookie: &Cookie, domain: &str) -> bool {
+    match &cookie.partition {
+        None => domain_matches(&cookie.domain, domain),
+        Some(site) => site
+            .split_once("://")
+            .is_some_and(|(_, host)| host == domain),
+    }
+}
+
 impl CookieJar {
     pub fn new(policy: CookiePolicy) -> Self {
         let jar = Self::default();
@@ -159,16 +174,17 @@ impl CookieJar {
 
     /// Forgets a site: its own cookies, and those of third parties on its pages.
     pub fn clear_site(&self, url: &Url) {
-        let host = url.host_str().unwrap_or("");
-        let domain = registrable(host).unwrap_or(host);
-        self.state().retain(|cookie| {
-            let own = cookie.partition.is_none() && domain_matches(&cookie.domain, domain);
-            let host = cookie
-                .partition
-                .as_deref()
-                .and_then(|site| site.split_once("://"));
-            !own && host.is_none_or(|(_, host)| host != domain)
-        });
+        let domain = domain(url);
+        self.state().retain(|cookie| !belongs_to(cookie, domain));
+    }
+
+    /// How many cookies [`Self::clear_site`] would delete.
+    pub fn count_site(&self, url: &Url) -> usize {
+        let domain = domain(url);
+        let mut state = self.state();
+        state.drop_expired(date::now());
+        let cookies = state.cookies.iter();
+        cookies.filter(|cookie| belongs_to(cookie, domain)).count()
     }
 
     /// `document.cookie` of the document `url` in a tab that shows `top`.

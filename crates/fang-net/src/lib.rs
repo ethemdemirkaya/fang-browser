@@ -1,6 +1,7 @@
 //! Loads things from the web: connections, TLS, redirects and limits.
 
 mod cache;
+mod certificate;
 mod client;
 mod cookie;
 mod date;
@@ -17,6 +18,7 @@ mod stream;
 mod tests;
 
 pub use cache::CacheMode;
+pub use certificate::Certificate;
 pub use client::{Client, Config, Guard, Partial, Response, Verdict};
 pub use cookie::{Cookie, CookieJar, CookiePolicy, SameSite};
 pub use error::{CertificateProblem, Error, Result};

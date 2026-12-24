@@ -184,6 +184,11 @@ impl Connection {
         self.state().streams.is_empty()
     }
 
+    /// Whether no request was ever sent. Stream numbers start at 1.
+    pub fn is_unused(&self) -> bool {
+        self.state().next == 1
+    }
+
     /// Closes the connection when the running requests are done.
     pub fn close(&self) {
         self.state().draining = true;

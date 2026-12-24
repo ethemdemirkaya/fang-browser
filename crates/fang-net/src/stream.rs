@@ -1,5 +1,6 @@
 //! Connections: DNS, TCP and TLS, each with a time limit.
 
+use crate::certificate::Certificate;
 use crate::error::{Error, Result};
 use crate::request::Cancel;
 use rustls::client::Resumption;
@@ -98,6 +99,14 @@ impl Stream {
     /// Whether the server chose HTTP/2 during the TLS handshake.
     pub fn is_h2(&self) -> bool {
         matches!(self, Self::Tls(tls) if tls.conn.alpn_protocol() == Some(b"h2"))
+    }
+
+    /// The certificate that proved who the server is.
+    pub fn certificate(&self) -> Option<Certificate> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Tls(tls) => Certificate::read(tls.conn.peer_certificates()?.first()?),
+        }
     }
 
     pub fn into_parts(self) -> (TcpStream, Option<ClientConnection>) {

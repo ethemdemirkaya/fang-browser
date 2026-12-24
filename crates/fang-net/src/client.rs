@@ -1,13 +1,14 @@
 //! Sends requests: redirects, connection reuse and the headers of the browser.
 
 use crate::cache::{Cache, CacheMode};
+use crate::certificate::Certificate;
 use crate::cookie::{Context, CookieJar, CookiePolicy};
 use crate::date;
 use crate::error::{Error, Result};
 use crate::h2;
 use crate::http::{self, Headers, Parts};
 use crate::pool::{Connection, Key, Pool, PoolLimits, Slot, Turn};
-use crate::request::{Kind, Request, check_url};
+use crate::request::{Cancel, Kind, Request, check_url};
 use crate::site::{Site, origin, same_origin};
 use crate::stream;
 use rustls::ClientConfig;
@@ -15,13 +16,18 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const MAX_REDIRECTS: usize = 20;
 /// A server that refuses again and again is not worth more tries.
 const MAX_TRIES: usize = 3;
 const MAX_TLS_SITES: usize = 16;
+const MAX_CERTIFICATES: usize = 64;
+/// Connections that are opened early at the same time.
+const MAX_EARLY: usize = 3;
+/// A server that takes longer than this is asked again by the real request.
+const EARLY_TIMEOUT: Duration = Duration::from_secs(8);
 const USER_AGENT: &str = concat!("Fang/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
@@ -71,6 +77,8 @@ pub struct Config {
     pub cache: usize,
     /// A folder for the cache. Without one it is in memory, as private windows need it.
     pub cache_dir: Option<PathBuf>,
+    /// How long a connection from [`Client::preconnect`] waits for a request.
+    pub early_time: Duration,
 }
 
 impl Default for Config {
@@ -81,6 +89,7 @@ impl Default for Config {
             cookies: CookiePolicy::default(),
             cache: 8 * 1024 * 1024,
             cache_dir: None,
+            early_time: Duration::from_secs(10),
         }
     }
 }
@@ -97,6 +106,11 @@ struct Inner {
     cache: Cache,
     /// Newest last.
     tls: Mutex<Vec<(Site, Arc<ClientConfig>)>>,
+    /// By host and port, newest last.
+    certificates: Mutex<Vec<(String, Certificate)>>,
+    early_time: Duration,
+    /// Connections that are being opened early right now.
+    early: Mutex<Vec<Key>>,
 }
 
 impl Default for Client {
@@ -124,6 +138,9 @@ impl Client {
             cookies: CookieJar::new(config.cookies),
             cache: Cache::new(config.cache, config.cache_dir),
             tls: Mutex::default(),
+            certificates: Mutex::default(),
+            early_time: config.early_time,
+            early: Mutex::default(),
         }))
     }
 
@@ -266,14 +283,16 @@ impl Client {
                     let reused = old.is_some();
                     let connection = match old {
                         Some(connection) => connection,
-                        None => match self.open(hop, key)? {
-                            Some(connection) => connection,
-                            // HTTP/2: take a turn on the new shared connection.
-                            None => {
-                                tries -= 1;
-                                continue;
+                        None => {
+                            match self.open(&request.url, key, &request.cancel, hop.deadline)? {
+                                Some(connection) => connection,
+                                // HTTP/2: take a turn on the new shared connection.
+                                None => {
+                                    tries -= 1;
+                                    continue;
+                                }
                             }
-                        },
+                        }
                     };
                     match hop.send_alone(slot, connection, headers) {
                         Err(Error::Io(_)) if reused => fresh = true,
@@ -285,10 +304,18 @@ impl Client {
     }
 
     /// Opens a connection. Nothing means that it speaks HTTP/2 and is in the pool now.
-    fn open(&self, hop: &Hop, key: &Key) -> Result<Option<Connection>> {
-        let request = &hop.request;
+    fn open(
+        &self,
+        url: &Url,
+        key: &Key,
+        cancel: &Cancel,
+        deadline: Instant,
+    ) -> Result<Option<Connection>> {
         let tls = || self.tls(&key.top);
-        let stream = stream::open(&request.url, tls, &request.cancel, hop.deadline)?;
+        let stream = stream::open(url, tls, cancel, deadline)?;
+        if let Some(certificate) = stream.certificate() {
+            self.remember(url, certificate);
+        }
         let pool = &self.0.pool;
         if stream.is_h2() {
             let (tcp, tls) = stream.into_parts();
@@ -299,6 +326,96 @@ impl Client {
             pool.mark_old(key);
         }
         Ok(Some(Connection::new(stream)))
+    }
+
+    fn remember(&self, url: &Url, certificate: Certificate) {
+        let host = host(url);
+        let mut known = self.certificates();
+        known.retain(|(other, _)| *other != host);
+        if known.len() == MAX_CERTIFICATES {
+            known.remove(0);
+        }
+        known.push((host, certificate));
+    }
+
+    fn certificates(&self) -> std::sync::MutexGuard<'_, Vec<(String, Certificate)>> {
+        let known = self.0.certificates.lock();
+        known.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The certificate that a host showed last. Nothing if there was no connection since the
+    /// start, for example because all files came from the cache.
+    pub fn certificate(&self, url: &Url) -> Option<Certificate> {
+        let host = host(url);
+        let known = self.certificates();
+        let (_, found) = known.iter().find(|(other, _)| *other == host)?;
+        Some(found.clone())
+    }
+
+    /// Opens the connection for a request that will probably follow, so that it is faster.
+    /// Nothing is sent over it. Does not block, and does nothing when the guard blocks the
+    /// request, when there is a connection, or when several others are being opened.
+    pub fn preconnect(&self, request: &Request) {
+        let mut request = request.clone();
+        if request.check().is_err() {
+            return;
+        }
+        match self.0.guard.as_ref().map(|guard| guard.check(&request)) {
+            None | Some(Verdict::Allow) => {}
+            Some(Verdict::Block) => return,
+            Some(Verdict::Replace(url)) => request.go_to(url),
+        }
+        let key = Key::new(&request.url, request.top_site());
+        if request.check().is_err() || request.check_mixed().is_err() || self.0.pool.has(&key) {
+            return;
+        }
+        let mut early = self.early();
+        if early.len() >= MAX_EARLY || early.contains(&key) {
+            return;
+        }
+        early.push(key.clone());
+        drop(early);
+        let client = self.clone();
+        let started = std::thread::Builder::new()
+            .name("fang-early".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let opened = client.open_early(&request, &key);
+                client.early().retain(|other| *other != key);
+                // The wait must not keep a client alive that nobody uses any more.
+                let (inner, wait) = (Arc::downgrade(&client.0), client.0.early_time);
+                drop(client);
+                if opened.is_ok() {
+                    std::thread::sleep(wait);
+                    if let Some(inner) = inner.upgrade() {
+                        inner.pool.close_unused(&key);
+                    }
+                }
+            });
+        if started.is_err() {
+            self.early().clear();
+        }
+    }
+
+    fn early(&self) -> std::sync::MutexGuard<'_, Vec<Key>> {
+        self.0.early.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open_early(&self, request: &Request, key: &Key) -> Result<()> {
+        let deadline = Instant::now() + EARLY_TIMEOUT;
+        let pool = &self.0.pool;
+        // Holding the slot makes a request that comes now wait for this connection.
+        if let Turn::Slot(mut slot) = pool.turn(key, false, &request.cancel, deadline)? {
+            match slot.connection.take() {
+                Some(connection) => slot.keep(connection),
+                None => {
+                    if let Some(new) = self.open(&request.url, key, &request.cancel, deadline)? {
+                        slot.keep_unused(new);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn tls(&self, site: &Site) -> Arc<ClientConfig> {
@@ -322,8 +439,10 @@ impl Client {
         *self.0.tls.lock().unwrap_or_else(PoisonError::into_inner) = Vec::new();
     }
 
+    /// Forgets all files, and which hosts showed a certificate.
     pub fn clear_cache(&self) {
         self.0.cache.clear();
+        self.certificates().clear();
     }
 
     /// Bytes in the cache. Slow when it is on disk.

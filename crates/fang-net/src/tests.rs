@@ -423,6 +423,117 @@ fn caches_answers() {
     assert_eq!(client.cache_size(), 0);
 }
 
+/// Waits until something is true, for things that happen on other threads.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn opens_connections_early() {
+    let server = Server::start(|_| ok("", "ok"));
+    let client = Client::new(Config {
+        early_time: Duration::from_millis(300),
+        ..Config::default()
+    });
+    let page = Request::page(server.at("/"));
+    for _ in 0..5 {
+        client.preconnect(&page);
+    }
+    wait_for("no connection", || client.idle_connections() == 1);
+    assert!(server.seen().is_empty(), "nothing is sent early");
+    client.send(&page).unwrap();
+    assert_eq!(server.connections(), 1);
+    // A connection that was used stays as long as any other.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(client.idle_connections(), 1);
+    client.preconnect(&page);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(server.connections(), 1);
+
+    client.close_idle();
+    client.preconnect(&page);
+    wait_for("no second connection", || client.idle_connections() == 1);
+    wait_for("still open", || client.idle_connections() == 0);
+}
+
+#[test]
+fn opens_no_blocked_or_wrong_connections_early() {
+    struct No;
+    impl Guard for No {
+        fn check(&self, _: &Request) -> Verdict {
+            Verdict::Block
+        }
+    }
+    let server = Server::start(|_| ok("", "ok"));
+    let blocked = Client::new(Config {
+        guard: Some(Arc::new(No)),
+        ..Config::default()
+    });
+    blocked.preconnect(&Request::page(server.at("/")));
+    let client = Client::default();
+    for address in ["file:///C:/x", "http://a.test:25/"] {
+        client.preconnect(&Request::page(Url::parse(address).unwrap()));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.connections(), 0);
+}
+
+#[test]
+fn opens_only_a_few_connections_early() {
+    // Nobody answers there, so the attempts stay busy.
+    let client = Client::default();
+    let server = Server::start(|_| ok("", "ok"));
+    for host in 1..=3 {
+        let url = Url::parse(&format!("http://192.0.2.{host}/")).unwrap();
+        client.preconnect(&Request::page(url));
+    }
+    client.preconnect(&Request::page(server.at("/")));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(server.connections(), 0);
+    // A real request does not wait for them.
+    client.send(&Request::page(server.at("/"))).unwrap();
+}
+
+#[test]
+fn counts_the_cookies_of_a_site() {
+    let server = Server::start(|_| ok("Set-Cookie: a=1\r\nSet-Cookie: b=2\r\n", "ok"));
+    let client = Client::default();
+    client.send(&Request::page(server.at("/"))).unwrap();
+    let other = Url::parse("http://other.test/").unwrap();
+    let mut image = Request::resource(Kind::Image, server.at("/image"), &other);
+    image.cache = CacheMode::Off;
+    client.send(&image).unwrap();
+    let cookies = client.cookies();
+    assert_eq!(cookies.count_site(&server.url), 2);
+    let third_party = cookies.count_site(&other);
+    assert_eq!(third_party, cookies.export().len() - 2);
+    cookies.clear_site(&server.url);
+    assert_eq!(cookies.count_site(&server.url), 0);
+    assert_eq!(cookies.export().len(), third_party);
+}
+
+/// Needs the internet.
+#[test]
+#[ignore]
+fn knows_the_certificate_of_a_site() {
+    let url = Url::parse("https://en.wikipedia.org/").unwrap();
+    let client = Client::default();
+    assert_eq!(client.certificate(&url), None);
+    client.preconnect(&Request::page(url.clone()));
+    wait_for("no connection", || client.idle_connections() == 1);
+    let certificate = client.certificate(&url).unwrap();
+    assert!(
+        certificate.subject.to_lowercase().contains("wiki"),
+        "{certificate:?}"
+    );
+    assert!(!certificate.issuer.is_empty());
+    assert!(certificate.expires > crate::date::now());
+}
+
 /// Needs the internet: `cargo test -p fang-net -- --ignored`.
 #[test]
 #[ignore]
