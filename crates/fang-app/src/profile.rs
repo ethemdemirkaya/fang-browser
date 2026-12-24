@@ -101,6 +101,8 @@ pub struct Settings {
     pub sleep_minutes: i64,
     /// More RAM than this many MB lets hidden tabs sleep earlier. 0 is no limit.
     pub ram_limit: i64,
+    /// Asks where every download goes.
+    pub ask_place: bool,
 }
 
 impl Settings {
@@ -142,6 +144,7 @@ impl Settings {
             suggest_private: store.setting(&keys::PRIVATE_SUGGESTIONS)?,
             sleep_minutes: store.setting(&keys::SLEEP_MINUTES)?.clamp(0, 24 * 60),
             ram_limit: store.setting(&keys::RAM_LIMIT_MB)?.clamp(0, 1 << 20),
+            ask_place: store.setting(&keys::DOWNLOAD_ASK)?,
         })
     }
 
@@ -250,6 +253,7 @@ impl Settings {
             ),
             (&keys::SUGGEST_TABS, old.suggest_tabs, self.suggest_tabs),
             (&keys::SUGGEST_SITES, old.suggest_sites, self.suggest_sites),
+            (&keys::DOWNLOAD_ASK, old.ask_place, self.ask_place),
             (
                 &keys::SEARCH_SUGGESTIONS,
                 old.suggest_search,
@@ -290,6 +294,9 @@ pub struct Profile {
     pub secure_hosts: Vec<SecureHost>,
     /// Requests that were blocked in all earlier sessions.
     pub blocked: i64,
+    pub downloads: Vec<fang_store::Download>,
+    /// Where they go. Empty for the folder of Windows.
+    pub folder: String,
     /// The tabs of the last time crashed Fang twice in a row.
     pub crashes_again: bool,
     pub trouble: Option<Trouble>,
@@ -375,6 +382,8 @@ impl Profile {
             secure_hosts: store.secure_hosts()?,
             filters: Filters::read(&store)?,
             blocked: store.setting(&keys::BLOCKED)?,
+            downloads: store.downloads()?,
+            folder: store.setting(&keys::DOWNLOAD_FOLDER)?,
             engines: store.search_engines()?,
             settings,
             awake: awake(&sites),

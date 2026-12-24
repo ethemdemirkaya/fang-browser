@@ -5,6 +5,7 @@
 //! hostile. The address of the page and all rights come from this side, never from a message.
 
 use crate::content::{is_html, mime};
+use crate::downloads::{Starter, Turned, name::is_attachment};
 use crate::fonts::{self, MAX_DOWNLOADS, MAX_INSTALLED};
 use crate::loader::{Loader, Visit};
 use crate::pictures::MAX_PICTURES;
@@ -14,7 +15,7 @@ use crate::strings::strings;
 use crate::tabs::is_web;
 use fang_forms::File;
 use fang_image::Format;
-use fang_net::{CacheMode, Cancel, Error, Kind, Response, Url};
+use fang_net::{CacheMode, Cancel, Error, Kind, Partial, Receiver, Response, Url};
 use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
 use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
@@ -125,6 +126,8 @@ pub struct Order {
     pub look: Look,
     /// A site and the address of its icon, if the tab has it already. It is not loaded again.
     pub icon: Option<(String, Url)>,
+    /// Saves addresses that turn out to be files. Without it they are a problem.
+    pub starter: Option<Starter>,
 }
 
 /// How to reach a page process.
@@ -309,6 +312,13 @@ pub struct Loading {
     _owner: Arc<Owner>,
 }
 
+impl Loading {
+    /// It turned out to be a file, which arrives without the tab.
+    pub fn let_go(mut self) {
+        self.document = Cancel::new();
+    }
+}
+
 impl Drop for Loading {
     fn drop(&mut self) {
         self.document.cancel();
@@ -403,6 +413,88 @@ fn short(kind: &str) -> String {
     kind[..kind.floor_char_boundary(1000)].to_owned()
 }
 
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut headers = headers.iter();
+    let found = headers.find(|(known, _)| known.eq_ignore_ascii_case(name));
+    found.map(|(_, value)| value.as_str())
+}
+
+fn kind_of(headers: &[(String, String)]) -> &str {
+    header(headers, "content-type").unwrap_or("text/html")
+}
+
+/// Decides whether an answer is shown or saved.
+struct Reader<'a, 'b> {
+    feed: &'a mut Feed<'b>,
+    order: &'a Order,
+    cancel: &'a Cancel,
+    file: Option<Turned>,
+}
+
+impl Receiver for Reader<'_, '_> {
+    fn takes(&mut self, answer: Partial) -> bool {
+        let kind = kind_of(answer.headers);
+        let saved = is_attachment(header(answer.headers, "content-disposition"))
+            || !(is_supported(kind) || is_picture(kind));
+        // Errors with an odd type say nothing that is worth a file.
+        let Some(starter) = self.order.starter.as_ref().filter(|_| saved) else {
+            return false;
+        };
+        if !(200..300).contains(&answer.status) {
+            return false;
+        }
+        self.file = Some(Turned::new(
+            starter,
+            &answer,
+            self.feed.link.id,
+            (self.order.from.as_ref(), self.order.secret),
+            self.cancel,
+            &self.feed.link.log,
+        ));
+        true
+    }
+
+    fn piece(&mut self, piece: &[u8]) -> io::Result<()> {
+        match &mut self.file {
+            Some(file) => file.receiver().piece(piece),
+            None => Ok(()),
+        }
+    }
+
+    fn show(&mut self, answer: Partial) {
+        let kind = kind_of(answer.headers);
+        self.feed.posted = answer.method == "POST";
+        if is_supported(kind) {
+            self.feed.add(answer.url, kind, answer.body);
+        }
+    }
+}
+
+/// Whether the type is a picture that a page of its own can show.
+fn is_picture(kind: &str) -> bool {
+    matches!(
+        &*mime(kind),
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/svg+xml"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+    )
+}
+
+/// A page with nothing but this picture. It comes from the cache if the server allows that.
+fn picture_page(url: &Url) -> String {
+    let url = url.as_str().replace('&', "&amp;").replace('"', "&quot;");
+    let title = url.rsplit('/').next().unwrap_or("").replace('<', "&lt;");
+    format!(
+        "<!doctype html><title>{title}</title><style>body{{margin:0;background:#0e0e0e;\
+         text-align:center}}img{{max-width:100%}}</style><img src=\"{url}\">"
+    )
+}
+
 /// Passes the document on while it arrives.
 struct Feed<'a> {
     link: &'a Link,
@@ -414,12 +506,7 @@ struct Feed<'a> {
 }
 
 impl Feed<'_> {
-    fn load(&mut self, loader: &Loader, order: &Order, cancel: &Cancel) {
-        let kind_of = |headers: &[(String, String)]| {
-            let mut headers = headers.iter();
-            let found = headers.find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
-            found.map_or("text/html".to_owned(), |(_, kind)| kind.clone())
-        };
+    fn load(&mut self, loader: &'static Loader, order: &Order, cancel: &Cancel) {
         let post = match order.post.as_ref().map(|post| (post, post.read())) {
             Some((_, Err(error))) => {
                 let detail = strings().file_unreadable.replace("{}", &error.to_string());
@@ -442,26 +529,34 @@ impl Feed<'_> {
             cancel,
             log: &log,
         };
-        let result = loader.page(visit, &mut |partial| {
-            let kind = kind_of(partial.headers);
-            self.posted = partial.method == "POST";
-            if is_supported(&kind) {
-                self.add(partial.url, &kind, partial.body);
-            }
-        });
+        let mut reader = Reader {
+            feed: self,
+            order,
+            cancel,
+            file: None,
+        };
+        let result = loader.page(visit, &mut reader);
+        if let Some(file) = reader.file {
+            // This thread belongs to the download from now on.
+            return file.end(result, loader);
+        }
         match result {
             Ok(response) => {
                 let kind = kind_of(&response.headers);
                 self.posted = response.method == "POST";
-                if is_supported(&kind) {
-                    self.add(&response.url, &kind, &response.body);
+                if is_supported(kind) {
+                    self.add(&response.url, kind, &response.body);
+                    let _ = self.send.send(ToPage::End);
+                } else if is_picture(kind) {
+                    let page = picture_page(&response.url);
+                    self.add(&response.url, "text/html; charset=utf-8", page.as_bytes());
                     let _ = self.send.send(ToPage::End);
                 } else {
                     self.link.change(|state| {
                         state.url = response.url;
                         state.posted = self.posted;
                     });
-                    self.link.fail(Problem::Unsupported(mime(&kind)));
+                    self.link.fail(Problem::Unsupported(mime(kind)));
                 }
             }
             // What is already visible stays when the connection breaks.

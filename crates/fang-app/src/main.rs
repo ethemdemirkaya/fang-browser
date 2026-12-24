@@ -14,6 +14,7 @@ mod app;
 mod backdrop;
 mod compile;
 mod content;
+mod downloads;
 mod filters;
 mod find;
 mod fonts;
@@ -217,6 +218,7 @@ fn screenshot(
         reload: Reload::Nothing,
         look,
         icon: None,
+        starter: None,
     };
     let _loading = page::load(1, order, notify);
     let end = Instant::now() + SCREENSHOT_TIME;

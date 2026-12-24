@@ -50,6 +50,7 @@ pub enum Chapter {
     Filters,
     Memory,
     Privacy,
+    Downloads,
     About,
 }
 
@@ -63,6 +64,7 @@ impl Chapter {
         Self::Filters,
         Self::Memory,
         Self::Privacy,
+        Self::Downloads,
         Self::About,
     ];
 
@@ -77,6 +79,7 @@ impl Chapter {
             Self::Filters => text.filter_lists,
             Self::Memory => text.memory,
             Self::Privacy => text.privacy,
+            Self::Downloads => text.downloads,
             Self::About => text.about,
         }
     }
@@ -91,6 +94,7 @@ impl Chapter {
             Self::Filters => icons::STOP,
             Self::Memory => MOON,
             Self::Privacy => icons::LOCK,
+            Self::Downloads => icons::DOWNLOAD,
             Self::About => icons::GLOBE,
         }
     }
@@ -351,6 +355,11 @@ impl App {
             add(chapter, text.clear_data, "", delete);
         }
 
+        chapter = Chapter::Downloads;
+        let change = Control::Button(text.change, Action::ChooseDownloadFolder);
+        add(chapter, text.download_folder, "", change);
+        switch!(ask_place, text.ask_place, "");
+
         chapter = Chapter::About;
         add(chapter, "Fang", text.about_detail, Control::Name);
         if let Some(used) = crate::memory::used() {
@@ -359,6 +368,12 @@ impl App {
         }
         let source = Control::Button(text.open, Action::OpenSource);
         add(chapter, text.source, text.license, source);
+        let folder = rows
+            .iter_mut()
+            .find(|row| row.chapter == Chapter::Downloads);
+        if let Some(row) = folder {
+            row.detail = self.download_folder().display().to_string().into();
+        }
         // The engines come first in their chapter.
         let place = rows.iter().position(|row| row.chapter == Chapter::Search);
         let place = place.unwrap_or_default();

@@ -17,6 +17,7 @@ pub struct ClearDialog {
     history: bool,
     cookies: bool,
     sites: bool,
+    downloads: bool,
 }
 
 impl Default for ClearDialog {
@@ -26,6 +27,7 @@ impl Default for ClearDialog {
             history: true,
             cookies: true,
             sites: false,
+            downloads: false,
         }
     }
 }
@@ -50,17 +52,23 @@ impl App {
                 Action::ClearHistory => dialog.history = !dialog.history,
                 Action::ClearCookies => dialog.cookies = !dialog.cookies,
                 Action::ClearSites => dialog.sites = !dialog.sites,
+                Action::ClearDownloads => dialog.downloads = !dialog.downloads,
                 _ => {}
             }
         }
     }
 
     pub fn clear_data(&mut self, dialog: ClearDialog) {
+        let start = now().saturating_sub(RANGES[dialog.range]);
+        if dialog.downloads {
+            self.clear_downloads(start);
+        }
         if !dialog.history && !dialog.cookies && !dialog.sites {
             return;
         }
         let what = Clear {
             history: dialog.history,
+            // Done above, because running ones have to stay.
             downloads: false,
             sites: dialog.sites,
             cookies: dialog.cookies,
@@ -72,7 +80,6 @@ impl App {
             let restore = super::Notice::Restore;
             self.notices.retain(|notice| *notice != restore);
         }
-        let start = now().saturating_sub(RANGES[dialog.range]);
         let cookies = dialog.cookies;
         self.worker.ask(
             move |store| {
@@ -101,7 +108,7 @@ impl App {
 
     pub fn clear_panel(&self, dialog: &ClearDialog, panel: &mut Panel) {
         let text = strings();
-        let inside = self.dialog_box(520.0, 332.0, panel);
+        let inside = self.dialog_box(520.0, 364.0, panel);
         let (x, y, width) = (inside.x, inside.y, inside.width);
         panel.text(rect(x, y, width, 28.0), text.clear_data, Type::Title);
         panel.dim(rect(x, y + 44.0, width, 20.0), text.time_range);
@@ -140,7 +147,10 @@ impl App {
         );
         let area = rect(x, y + 180.0, width, 26.0);
         panel.check(area, text.clear_sites, dialog.sites, Action::ClearSites);
-        panel.dim(rect(x, y + 214.0, width, 20.0), text.clear_open_tabs);
+        let area = rect(x, y + 212.0, width, 26.0);
+        let action = Action::ClearDownloads;
+        panel.check(area, text.clear_downloads, dialog.downloads, action);
+        panel.dim(rect(x, y + 246.0, width, 20.0), text.clear_open_tabs);
         self.dialog_buttons(inside, text.delete, panel);
     }
 

@@ -2,7 +2,7 @@
 
 use fang_net::{
     CacheMode, Cancel, Certificate, Client, Config, Cookie, CookiePolicy, Error, Guard, Kind,
-    Partial, Request, Response, SameSite, SecureHost, Site, Url, Verdict,
+    Partial, Receiver, Request, Response, SameSite, SecureHost, Site, Url, Verdict,
 };
 use fang_shields::{Cookies, Decision, Log, Shields, SiteRules};
 use fang_store::Time;
@@ -71,6 +71,42 @@ pub struct Visit<'a> {
     pub cancel: &'a Cancel,
     /// Notes what is blocked.
     pub log: &'a Log,
+}
+
+/// A file to save.
+pub struct Fetch<'a> {
+    pub url: &'a Url,
+    /// The page with the link.
+    pub source: Option<&'a Url>,
+    /// It is shown on that page, so it may be in the cache.
+    pub picture: bool,
+    /// Only the rest from this byte on, if the file still has this validator.
+    pub range: Option<(u64, &'a str)>,
+    pub cancel: &'a Cancel,
+    /// Belongs to this file alone.
+    pub log: &'a Log,
+}
+
+/// Remembers whether an answer has started.
+struct Noted<'a> {
+    receiver: &'a mut dyn Receiver,
+    answered: bool,
+}
+
+impl Receiver for Noted<'_> {
+    fn takes(&mut self, answer: Partial) -> bool {
+        self.answered = true;
+        self.receiver.takes(answer)
+    }
+
+    fn piece(&mut self, piece: &[u8]) -> io::Result<()> {
+        self.receiver.piece(piece)
+    }
+
+    fn show(&mut self, answer: Partial) {
+        self.answered = true;
+        self.receiver.show(answer);
+    }
 }
 
 struct ShieldGuard(Arc<Shields>);
@@ -220,8 +256,8 @@ impl Loader {
         self.shields.blocked()
     }
 
-    /// Loads a page. `watch` sees it while it arrives, and must be quick.
-    pub fn page(&self, visit: Visit, watch: &mut dyn FnMut(Partial)) -> Result<Response, Error> {
+    /// Loads a page. `receiver` sees it while it arrives, and must be quick.
+    pub fn page(&self, visit: Visit, receiver: &mut dyn Receiver) -> Result<Response, Error> {
         let Visit {
             url,
             from,
@@ -243,13 +279,43 @@ impl Loader {
             request.body = body;
         }
         request.page = log.id();
+        self.send_noted(request, log, receiver)
+    }
+
+    /// Loads a file to save it. The shields treat it like a page that is opened.
+    pub fn download(&self, fetch: &Fetch, receiver: &mut dyn Receiver) -> Result<Response, Error> {
+        let mut request = match fetch.source {
+            Some(page) if fetch.picture && page.scheme() == fetch.url.scheme() => {
+                Request::resource(Kind::Image, fetch.url.clone(), page)
+            }
+            Some(page) => Request::link(fetch.url.clone(), page),
+            None => Request::page(fetch.url.clone()),
+        };
+        request.cancel = fetch.cancel.clone();
+        request.page = fetch.log.id();
+        request.plain = true;
+        if let Some((start, validator)) = fetch.range {
+            request.cache = CacheMode::Off;
+            let range = ("Range".into(), format!("bytes={start}-"));
+            request.headers.push(range);
+            request.headers.push(("If-Range".into(), validator.into()));
+        }
+        self.send_noted(request, fetch.log, receiver)
+    }
+
+    fn send_noted(
+        &self,
+        request: Request,
+        log: &Log,
+        receiver: &mut dyn Receiver,
+    ) -> Result<Response, Error> {
         self.with_retries(request, log, |request| {
-            let mut answered = false;
-            let result = self.client.send_watched(request, &mut |partial| {
-                answered = true;
-                watch(partial);
-            });
-            (result, answered)
+            let mut noted = Noted {
+                receiver: &mut *receiver,
+                answered: false,
+            };
+            let result = self.client.send_to(request, &mut noted);
+            (result, noted.answered)
         })
     }
 
@@ -518,6 +584,23 @@ pub fn replace_file(file: &Path, data: &[u8]) -> io::Result<()> {
     fs::rename(new, file)
 }
 
+/// Keeps every answer in memory and is not interested in its parts.
+#[cfg(test)]
+struct Nobody;
+
+#[cfg(test)]
+impl Receiver for Nobody {
+    fn takes(&mut self, _: Partial) -> bool {
+        false
+    }
+
+    fn piece(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn show(&mut self, _: Partial) {}
+}
+
 #[cfg(test)]
 impl Loader {
     pub fn with_rules(rules: &str) -> Self {
@@ -673,7 +756,7 @@ mod tests {
             cancel: &cancel,
             log: &log,
         };
-        loader.page(visit, &mut |_| {})
+        loader.page(visit, &mut Nobody)
     }
 
     /// Names that never exist, so nothing but this computer is asked.

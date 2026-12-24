@@ -51,7 +51,7 @@ impl HistoryPage {
 }
 
 /// "Today", "Yesterday" or the date, for a local time.
-fn day_name(time: Time, now: Time, text: &Strings) -> String {
+pub fn day_name(time: Time, now: Time, text: &Strings) -> String {
     let (day, today) = (time.div_euclid(DAY), now.div_euclid(DAY));
     let date = date(time, text);
     match today - day {

@@ -10,13 +10,15 @@ use fang_net::Url;
 pub enum Place {
     History,
     Bookmarks,
+    Downloads,
     Settings,
 }
 
 impl Place {
-    const ALL: [(Self, &str); 3] = [
+    const ALL: [(Self, &str); 4] = [
         (Self::History, "fang://history"),
         (Self::Bookmarks, "fang://bookmarks"),
+        (Self::Downloads, "fang://downloads"),
         (Self::Settings, "fang://settings"),
     ];
 

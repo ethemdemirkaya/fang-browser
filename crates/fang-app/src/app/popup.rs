@@ -121,6 +121,7 @@ impl App {
                 show(Place::Bookmarks),
             )),
             Some(Item::new(bar, "Ctrl+Shift+B", Action::ToggleBar)),
+            Some(Item::new(text.downloads, "Ctrl+J", show(Place::Downloads))),
             None,
         ]);
         if has_page {

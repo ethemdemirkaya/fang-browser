@@ -686,6 +686,7 @@ impl App {
         match &mut self.inner {
             Some(Inner::History(page)) => Some(&mut page.search),
             Some(Inner::Bookmarks(page)) => Some(&mut page.search),
+            Some(Inner::Downloads(page)) => Some(&mut page.search),
             Some(Inner::Settings(page)) => Some(&mut page.search),
             Some(Inner::Start(page)) => Some(&mut page.search),
             None => None,

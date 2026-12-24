@@ -342,6 +342,29 @@ impl Tab {
         loaded.complete
     }
 
+    /// The new address was a file, so the tab goes back to what it still shows. Returns `false`
+    /// if there is nothing.
+    pub fn step_out(&mut self) -> bool {
+        self.visit = None;
+        self.may_send = false;
+        let shown = self.loaded.as_ref().map(|loaded| &loaded.url);
+        let shows = |entry: &Entry| Some(&entry.url) == shown;
+        if self.history.get(self.at).is_some_and(shows) {
+            return true;
+        }
+        let near = self.at.checked_sub(1);
+        let near = near.filter(|at| shown.is_none() || shows(&self.history[*at]));
+        let other = || self.history.iter().rposition(shows);
+        let found = near.or_else(other);
+        if self.at + 1 == self.history.len() {
+            self.history.pop();
+        }
+        self.at = found.unwrap_or(0).min(self.history.len().saturating_sub(1));
+        // Pages of the browser itself and others that are not in memory come back.
+        self.waiting = shown.is_none() && !self.history.is_empty();
+        !self.history.is_empty()
+    }
+
     /// Whether a page is shown, and not a problem or nothing.
     pub fn has_page(&self) -> bool {
         self.loaded

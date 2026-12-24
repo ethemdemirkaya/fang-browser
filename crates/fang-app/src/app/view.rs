@@ -202,6 +202,7 @@ impl App {
             menu_open: matches!(&self.overlay, Overlay::Popup(popup) if popup.main),
             shields: self.shields_view(),
             shields_open: matches!(&self.overlay, Overlay::Shields(_)),
+            downloads: self.downloads_view(),
             bar: self.bar_shown().then_some(Bar {
                 items: &items,
                 other: self.has_other.then_some(text.other_folder),
@@ -277,6 +278,7 @@ impl App {
             Overlay::Insecure(_) => self.insecure_panel(&mut panel),
             Overlay::DeleteFolder(_, count) => self.delete_folder_panel(*count, &mut panel),
             Overlay::Site(bubble) => self.site_panel(bubble, &mut panel),
+            Overlay::Downloads => self.downloads_bubble(&mut panel),
             Overlay::Engine(dialog) => self.engine_panel(dialog, &mut panel),
             Overlay::Shields(shields) => self.shields_panel(shields, &mut panel),
             Overlay::Filter(dialog) => self.filter_panel(dialog, &mut panel),
@@ -330,6 +332,7 @@ impl App {
         match &self.inner {
             Some(Inner::History(page)) => self.history_panel(page, &mut panel),
             Some(Inner::Bookmarks(page)) => self.marks_panel(page, &mut panel),
+            Some(Inner::Downloads(page)) => self.downloads_panel(page, &mut panel),
             Some(Inner::Settings(page)) => self.settings_panel(page, &mut panel),
             Some(Inner::Start(page)) => self.start_panel(page, &mut panel),
             None => {}
@@ -341,6 +344,7 @@ impl App {
         match &self.inner {
             Some(Inner::History(page)) => page.height(),
             Some(Inner::Bookmarks(page)) => page.height(),
+            Some(Inner::Downloads(page)) => self.downloads_height(page),
             Some(Inner::Settings(page)) => self.settings_height(page),
             Some(Inner::Start(_)) if self.private => self.private_height(),
             // Always fits, and leaves out what does not.

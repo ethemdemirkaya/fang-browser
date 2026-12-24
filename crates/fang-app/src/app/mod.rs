@@ -3,6 +3,7 @@
 
 mod card;
 mod clear;
+mod downloads;
 mod engines;
 mod find;
 mod forms;
@@ -24,6 +25,7 @@ mod start;
 mod tests;
 mod view;
 
+use crate::downloads::News;
 use crate::filters::Filters;
 use crate::loader::Loader;
 use crate::notice;
@@ -33,6 +35,7 @@ use crate::profile::{BarMode, Profile, Settings, Trouble, Worker, clear_on_exit,
 use crate::strings::strings;
 use crate::tabs::{Tab, Tabs, is_web, shown_address, typed_address, zoom_step};
 use clear::{ClearDialog, CloseDialog, Closing};
+use downloads::{Act, Downloads, DownloadsPage};
 use engines::EngineDialog;
 use fang_css::Viewport;
 use fang_net::Url;
@@ -76,6 +79,7 @@ pub type SendEvent = Arc<dyn Fn(Event) + Send + Sync>;
 
 pub enum Event {
     Page(page::Event),
+    Download(News),
     /// Fang was started again, maybe with an address.
     Open(Option<Url>),
     /// Work on another thread is done; this puts the result to use.
@@ -139,6 +143,12 @@ pub enum Action {
     ClearHistory,
     ClearSites,
     ClearCookies,
+    ClearDownloads,
+    /// Something with the download of this number.
+    Download(u64, Act),
+    ClearList,
+    OpenDownloadFolder,
+    ChooseDownloadFolder,
     /// Deletes the cookies of the open site.
     ForgetCookies,
     AlwaysAsk,
@@ -197,6 +207,8 @@ enum Overlay {
     Awake(AwakeDialog),
     /// What is known about the open site.
     Site(SiteBubble),
+    /// The latest downloads.
+    Downloads,
     /// Asks before a form is sent a second time.
     Resend,
     /// Asks before a secure page sends this over a connection that others can read.
@@ -211,6 +223,7 @@ enum Overlay {
 enum Inner {
     History(HistoryPage),
     Bookmarks(MarksPage),
+    Downloads(DownloadsPage),
     Settings(SettingsPage),
     /// The page of an empty tab, which has no address.
     Start(StartPage),
@@ -221,6 +234,7 @@ impl Inner {
         Some(match self {
             Self::History(_) => Place::History,
             Self::Bookmarks(_) => Place::Bookmarks,
+            Self::Downloads(_) => Place::Downloads,
             Self::Settings(_) => Place::Settings,
             Self::Start(_) => return None,
         })
@@ -270,6 +284,7 @@ pub struct App {
     drawing: RefCell<Drawing>,
     next_drawing: usize,
     engines: Engines,
+    downloads: Downloads,
     filters: Filters,
     /// When to look whether the filter lists are old.
     lists_at: Option<Instant>,
@@ -358,6 +373,8 @@ impl App {
             crashes_again,
             trouble,
             blocked,
+            downloads,
+            folder,
             ..
         } = profile;
         let bounds = last.windows.first().map(|window| Bounds {
@@ -406,6 +423,7 @@ impl App {
             // Not the same one after every start.
             next_drawing: now().rem_euclid(997) as usize,
             engines,
+            downloads: Downloads::default(),
             filters,
             lists_at: None,
             leaving: Leaving::default(),
@@ -458,6 +476,7 @@ impl App {
             app.forget_closed();
         }
         app.worker.run(|store| store.expire_history(now()));
+        app.restore_downloads(downloads, folder);
         app.marks_changed();
         if load {
             app.load(app.tabs.active(), Some(false), Reload::Nothing);
@@ -535,6 +554,7 @@ impl App {
     pub fn event(&mut self, event: Event) {
         match event {
             Event::Page(event) => self.page_event(event),
+            Event::Download(news) => self.download_news(news),
             Event::Open(url) => {
                 self.overlay = Overlay::None;
                 let load = url.is_some();
@@ -690,6 +710,7 @@ impl App {
         }
         self.save_blocked();
         let clear = self.settings.clear_on_exit;
+        self.finish_downloads(clear);
         let window = self.session(self.settings.restore && !clear);
         self.forget_all_closed();
         self.worker.run(move |store| {
@@ -828,6 +849,7 @@ impl App {
         let request = self.requests;
         let url = self.tabs.list().get(index).and_then(Tab::url).cloned();
         let look = self.look(url.as_ref());
+        let starter = self.starter();
         if index == self.tabs.active() {
             self.forget_wishes();
         }
@@ -854,6 +876,7 @@ impl App {
                 reload,
                 look,
                 icon: tab.icon.as_ref().and_then(TabIcon::source),
+                starter: Some(starter),
             };
             let notify = Arc::new(move |event| send(Event::Page(event)));
             tab.start(Some(page::load(request, order, notify)), visit);
@@ -1020,6 +1043,7 @@ impl App {
             self.inner = wanted.map(|place| match place {
                 Some(Place::History) => Inner::History(HistoryPage::default()),
                 Some(Place::Bookmarks) => Inner::Bookmarks(MarksPage::default()),
+                Some(Place::Downloads) => Inner::Downloads(DownloadsPage::default()),
                 Some(Place::Settings) => Inner::Settings(SettingsPage::default()),
                 None => Inner::Start(StartPage::default()),
             });
@@ -1073,6 +1097,7 @@ impl App {
         match tab.url().and_then(Place::of) {
             Some(Place::History) => text.history,
             Some(Place::Bookmarks) => text.bookmarks,
+            Some(Place::Downloads) => text.downloads,
             Some(Place::Settings) => text.settings,
             None => tab.title().unwrap_or(text.new_tab),
         }
@@ -1320,9 +1345,16 @@ impl App {
             Action::ClearRange(_)
             | Action::ClearHistory
             | Action::ClearSites
-            | Action::ClearCookies => {
+            | Action::ClearCookies
+            | Action::ClearDownloads => {
                 self.choose_clear(action);
             }
+            Action::Download(id, act) => self.do_download(id, act),
+            Action::ClearList => self.clear_downloads(fang_store::Time::MIN),
+            Action::OpenDownloadFolder => {
+                crate::downloads::shell::show(&self.download_folder());
+            }
+            Action::ChooseDownloadFolder => self.choose_folder_for_downloads(),
             Action::ForgetCookies => self.forget_cookies(),
             Action::Shields(what) => self.do_shields(what),
             Action::AlwaysAsk => {
@@ -1420,6 +1452,7 @@ impl App {
         match &self.inner {
             Some(Inner::History(_)) => self.read_history(),
             Some(Inner::Bookmarks(_)) => self.read_marks(),
+            Some(Inner::Downloads(_)) => self.read_downloads(),
             Some(Inner::Start(_)) => self.read_start(),
             Some(Inner::Settings(_)) | None => {}
         }

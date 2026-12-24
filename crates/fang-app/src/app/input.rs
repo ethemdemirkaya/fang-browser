@@ -89,7 +89,7 @@ impl App {
         (self.mouse.0 / zoom, (self.mouse.1 - self.top()) / zoom)
     }
 
-    fn find_over(&self) -> Over {
+    pub fn find_over(&self) -> Over {
         let (x, y) = self.mouse;
         if x < 0.0 || y < 0.0 {
             return Over::Nothing;
@@ -360,6 +360,7 @@ impl App {
         let popup = matches!(self.overlay, Overlay::Popup(_));
         let bubble = matches!(self.overlay, Overlay::Site(_));
         let shields = matches!(self.overlay, Overlay::Shields(_));
+        let downloads = matches!(self.overlay, Overlay::Downloads);
         self.leave_overlay();
         if self.over != Over::Chrome(Hit::Address) && self.focus != Focus::Page {
             self.focus = Focus::Page;
@@ -369,6 +370,7 @@ impl App {
             Over::Chrome(Hit::Menu) if popup => {}
             Over::Chrome(Hit::Site) if bubble => {}
             Over::Chrome(Hit::Shields) if shields => {}
+            Over::Chrome(Hit::Downloads) if downloads => {}
             Over::Chrome(hit) => self.chrome_pressed(hit, double),
             Over::Scrollbar => {
                 let y = self.page_mouse().1;
@@ -460,6 +462,7 @@ impl App {
             Hit::Shields => self.open_shields(),
             Hit::Address => self.click_field(Focus::Address, double),
             Hit::Bookmark => self.act(Action::Bookmark),
+            Hit::Downloads => self.open_downloads(),
             Hit::Menu => self.open_main_menu(),
             Hit::BarItem(index) => {
                 if let Some(mark) = self.bar.get(index) {
@@ -709,7 +712,7 @@ impl App {
     fn overlay_key(&mut self, key: &Key, control: bool) -> bool {
         let dialog = match self.overlay {
             Overlay::None => return false,
-            Overlay::Popup(_) | Overlay::Shields(_) => false,
+            Overlay::Popup(_) | Overlay::Shields(_) | Overlay::Downloads => false,
             _ => true,
         };
         let back = self.modifiers.shift_key();
@@ -729,10 +732,14 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => match (&self.overlay, self.action()) {
                 (Overlay::Editor(_), _) => self.save_mark(),
-                (Overlay::Popup(_) | Overlay::Site(_) | Overlay::Shields(_), Some(action)) => {
-                    self.press_action(action, control);
+                (
+                    Overlay::Popup(_) | Overlay::Site(_) | Overlay::Shields(_) | Overlay::Downloads,
+                    action,
+                ) => {
+                    if let Some(action) = action {
+                        self.press_action(action, control);
+                    }
                 }
-                (Overlay::Popup(_) | Overlay::Site(_) | Overlay::Shields(_), None) => {}
                 (_, Some(Action::Cancel)) if self.over_button() => self.close_overlay(),
                 _ if self.is_dialog_new() => {}
                 _ => self.act(Action::Confirm),
@@ -853,6 +860,7 @@ impl App {
                 "b" if shift => self.act(Action::ToggleBar),
                 "o" if shift => self.act(Action::Show(Place::Bookmarks)),
                 "h" => self.act(Action::Show(Place::History)),
+                "j" => self.act(Action::Show(Place::Downloads)),
                 "f" => self.act(Action::Find),
                 "g" => self.act(Action::FindNext(!shift)),
                 "+" | "=" => self.act(Action::ZoomIn),

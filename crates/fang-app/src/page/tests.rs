@@ -65,6 +65,7 @@ impl Test {
             reload: Reload::Nothing,
             look: LOOK,
             icon: None,
+            starter: None,
         };
         Self {
             loading: Some(load_with(loader, connect, 7, order, notify)),
