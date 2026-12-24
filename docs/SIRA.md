@@ -12,8 +12,8 @@ Bitti.
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
 | 1 | Tablo, flex, grid, konumlandırma, stil kuralları | ENG-03…04 | Şart | - | Bitti (eksik: kutu içi kaydırma, sabit öğeler, arka plan resmi) |
-| 2 | Standarda uygun HTML ayrıştırıcı | ENG-02 | Şart | - | Bitti (eksik: akış halinde okuma) |
-| 3 | Ağ: açık bağlantı, çerez, önbellek, HTTP/2; engelleme motoru | ENG-01, SHD-01, SHD-16…17, SHD-22 | Şart | - | Bitti (eksik: HTTP/3, CORS, CSP, HSTS, IPv6 ile aynı anda IPv4 deneme) |
+| 2 | Standarda uygun HTML ayrıştırıcı | ENG-02 | Şart | - | Bitti |
+| 3 | Ağ: açık bağlantı, çerez, önbellek, HTTP/2; engelleme motoru | ENG-01, SHD-01, SHD-16…17, SHD-22 | Şart | - | Bitti (eksik: HTTP/3, CORS, CSP, HSTS) |
 | 4 | Resim çözme ve yerel veritabanı | ENG-07 | Şart | - | Bitti (AVIF ve hareketli PNG eksik; SVG yazısız) |
 
 ## Dalga 2: günlük tarayıcı
@@ -36,7 +36,7 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
-| 14 | JavaScript: Boa ile kendi yorumlayıcımızı ölçüp karar verme, sonra motor | ENG-09 | Şart | 12, 13 | Bekliyor |
+| 14 | JavaScript: Boa ile kendi yorumlayıcımızı ölçüp karar verme, sonra motor | ENG-09 | Şart | 12, 13 | Motor sürüyor (sayfaya bağlanması 12 ve 13'ü bekler) |
 | 15 | DOM bağları ve olaylar | ENG-10 | Şart | 14 | Bekliyor |
 | 16 | fetch, WebSocket, zamanlayıcı, History, site depolaması | ENG-11…12 | Şart | 15 | Bekliyor |
 | 17 | GPU ile çizim, animasyon, canvas | ENG-06, ENG-13…14 | Şart | 15 | Bekliyor |
