@@ -2,9 +2,14 @@
 
 use crate::page;
 
+/// RAM in bytes of this process.
+pub fn own() -> Option<u64> {
+    fang_sandbox::memory(None)
+}
+
 /// RAM in bytes of this process and all page processes.
 pub fn used() -> Option<u64> {
-    Some(fang_sandbox::memory(None)? + page::memory())
+    Some(own()? + page::memory())
 }
 
 #[cfg(test)]

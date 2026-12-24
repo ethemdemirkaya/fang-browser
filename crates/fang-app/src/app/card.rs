@@ -1,5 +1,5 @@
-//! The card under a tab that shows its whole title, its site and how much RAM it uses. It comes
-//! when the mouse stays on the tab.
+//! The card under a tab that shows its whole title, its site and how much RAM it uses, or
+//! gave back when it went to sleep. It comes when the mouse stays on the tab.
 
 use super::input::{Drag, Over};
 use super::motion::Motion;
@@ -7,6 +7,7 @@ use super::start::megabytes;
 use super::view::{Panel, rect};
 use super::{App, Overlay};
 use crate::strings::strings;
+use crate::tabs::Tab;
 use fang_paint::Canvas;
 use fang_ui::motion::{
     CARD_AGAIN, CARD_IN, CARD_MOVE, CARD_OUT, Curve, FAST_OUT_SLOW_IN, Slide, card_delay,
@@ -34,6 +35,14 @@ pub struct Card {
     seen: Option<Instant>,
     /// This tab was pressed. Its card stays away until the mouse leaves it.
     pressed: Option<u64>,
+}
+
+/// What is known about a sleeping tab. Those from an earlier session freed nothing now.
+pub fn asleep(tab: &Tab) -> String {
+    match tab.saved {
+        Some(saved) => strings().asleep_saved.replace("{}", &megabytes(saved)),
+        None => strings().asleep.to_owned(),
+    }
 }
 
 impl Motion {
@@ -74,7 +83,6 @@ impl App {
         let tab = self.tabs.list().get(index)?;
         let left = self.with_state(|state| state.slot(index).x);
         let x = left.min(self.size.0 - WIDTH - 4.0).max(4.0);
-        let memory = tab.loaded.as_ref().and_then(|loaded| loaded.memory());
         Some(Shown {
             tab: tab.id,
             x: Slide::resting(x, now),
@@ -84,7 +92,12 @@ impl App {
                 .and_then(|url| url.host_str())
                 .unwrap_or_default()
                 .to_owned(),
-            memory: memory.map(|bytes| strings().tab_memory.replace("{}", &megabytes(bytes))),
+            memory: if tab.is_waiting() {
+                Some(asleep(tab))
+            } else {
+                let used = tab.memory().map(megabytes);
+                used.map(|used| strings().tab_memory.replace("{}", &used))
+            },
         })
     }
 

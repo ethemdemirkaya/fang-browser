@@ -94,6 +94,10 @@ pub struct Settings {
     pub suggest_sites: bool,
     /// Sends what is typed to the search engine.
     pub suggest_search: bool,
+    /// When hidden tabs go to sleep. 0 is never.
+    pub sleep_minutes: i64,
+    /// More RAM than this many MB lets hidden tabs sleep earlier. 0 is no limit.
+    pub ram_limit: i64,
 }
 
 impl Settings {
@@ -132,6 +136,8 @@ impl Settings {
             suggest_tabs: store.setting(&keys::SUGGEST_TABS)?,
             suggest_sites: store.setting(&keys::SUGGEST_SITES)?,
             suggest_search: store.setting(&keys::SEARCH_SUGGESTIONS)?,
+            sleep_minutes: store.setting(&keys::SLEEP_MINUTES)?.clamp(0, 24 * 60),
+            ram_limit: store.setting(&keys::RAM_LIMIT_MB)?.clamp(0, 1 << 20),
         })
     }
 
@@ -189,6 +195,13 @@ impl Settings {
             self.last_tab_closes,
         )?;
         put(store, &keys::ZOOM, old.zoom.into(), self.zoom.into())?;
+        put(
+            store,
+            &keys::SLEEP_MINUTES,
+            old.sleep_minutes,
+            self.sleep_minutes,
+        )?;
+        put(store, &keys::RAM_LIMIT_MB, old.ram_limit, self.ram_limit)?;
         put(
             store,
             &keys::START_PICTURE,
@@ -256,6 +269,8 @@ pub struct Profile {
     /// The settings of all sites.
     pub sites: Vec<(String, String, String)>,
     pub filters: Filters,
+    /// Hosts whose tabs never sleep.
+    pub awake: Vec<String>,
     pub last: LastSession,
     pub cookies: Vec<Cookie>,
     pub secure_hosts: Vec<SecureHost>,
@@ -321,6 +336,7 @@ impl Profile {
             blocked: store.setting(&keys::BLOCKED)?,
             engines: store.search_engines()?,
             settings,
+            awake: awake(&sites),
             zooms: zooms(&sites),
             sites,
             last,
@@ -337,6 +353,12 @@ pub fn zooms(sites: &[(String, String, String)]) -> HashMap<String, u32> {
     zooms
         .filter_map(|(site, _, value)| Some((site.clone(), value.parse().ok()?)))
         .collect()
+}
+
+/// Hosts whose tabs never sleep, from the settings of all sites.
+pub fn awake(sites: &[(String, String, String)]) -> Vec<String> {
+    let awake = sites.iter().filter(|(_, name, _)| name == "awake");
+    awake.map(|(site, ..)| site.clone()).collect()
 }
 
 type Job = Box<dyn FnOnce(&mut Store) -> Result<()> + Send>;

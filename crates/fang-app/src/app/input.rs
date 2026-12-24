@@ -797,7 +797,7 @@ impl App {
         let (shift, alt) = (self.modifiers.shift_key(), self.modifiers.alt_key());
         if matches!(
             self.overlay,
-            Overlay::Editor(_) | Overlay::Engine(_) | Overlay::Filter(_)
+            Overlay::Editor(_) | Overlay::Engine(_) | Overlay::Awake(_) | Overlay::Filter(_)
         ) {
             return false;
         }

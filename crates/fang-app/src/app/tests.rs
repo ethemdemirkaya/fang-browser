@@ -4,6 +4,7 @@
 mod address_bar;
 mod forms;
 mod shields;
+mod sleep;
 
 use super::*;
 use crate::test::{TempDir, answer, serve, serve_pieces};

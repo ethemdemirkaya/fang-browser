@@ -1,21 +1,26 @@
 //! The page with the settings: chapters at the left, and cards with rows at the right.
 //! It only has what works.
 
+use super::card::asleep;
 use super::shields::{Do, describe, list_state};
+use super::sleep::Usage;
+use super::start::megabytes;
 use super::view::{GROUND, Panel, rect};
-use super::{Action, App, Focus};
+use super::{Action, App, Focus, Inner};
 use crate::backdrop;
 use crate::loader::Loader;
 use crate::profile::{Backdrop, BarMode, Settings};
 use crate::strings::strings;
-use crate::tabs::zoom_step;
+use crate::tabs::{Tab, zoom_step};
+use fang_css::Color;
 use fang_paint::Flat;
 use fang_shields::{Blocking, Cookies, Https, LISTS};
 use fang_store::fold;
-use fang_ui::{Button, CARD, Look, TextField, Type, icons, text_width};
+use fang_ui::{Button, CARD, Look, MOON, TextField, Type, icons, text_width};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Instant;
 
 const HEADER: f32 = 76.0;
 const ROW: f32 = 60.0;
@@ -30,6 +35,8 @@ const WIDTH: f32 = 1000.0;
 const PICTURE: (f32, f32) = (136.0, 76.0);
 const PICTURE_GAP: f32 = 12.0;
 const LOGO: f32 = 56.0;
+/// Width and height of the bars that compare the RAM of the tabs.
+const BAR: (f32, f32) = (120.0, 4.0);
 const SOURCE: &str = "https://github.com/ethemdemirkaya/fang-browser";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,18 +48,20 @@ pub enum Chapter {
     Search,
     Shields,
     Filters,
+    Memory,
     Privacy,
     About,
 }
 
 impl Chapter {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Tabs,
         Self::Look,
         Self::Start,
         Self::Search,
         Self::Shields,
         Self::Filters,
+        Self::Memory,
         Self::Privacy,
         Self::About,
     ];
@@ -66,6 +75,7 @@ impl Chapter {
             Self::Search => text.search,
             Self::Shields => text.shields,
             Self::Filters => text.filter_lists,
+            Self::Memory => text.memory,
             Self::Privacy => text.privacy,
             Self::About => text.about,
         }
@@ -79,6 +89,7 @@ impl Chapter {
             Self::Search => icons::SEARCH,
             Self::Shields => icons::SHIELD,
             Self::Filters => icons::STOP,
+            Self::Memory => MOON,
             Self::Privacy => icons::LOCK,
             Self::About => icons::GLOBE,
         }
@@ -89,6 +100,9 @@ impl Chapter {
 pub struct SettingsPage {
     pub chapter: Chapter,
     pub search: TextField,
+    /// How much RAM everything uses, and when that was measured.
+    pub usage: Option<Usage>,
+    pub measured: Option<Instant>,
     /// Small pictures in the size they are shown in.
     pictures: RefCell<Vec<(usize, Rc<Flat>)>>,
 }
@@ -97,6 +111,10 @@ pub struct SettingsPage {
 const LOGO_NUMBER: usize = usize::MAX;
 
 impl SettingsPage {
+    pub fn shows_usage(&self) -> bool {
+        self.chapter == Chapter::Memory && self.search.text().trim().is_empty()
+    }
+
     fn picture(&self, number: usize, scale: f32) -> Rc<Flat> {
         let pixels = |length: f32| (length * scale).round() as usize;
         let (width, height) = match number {
@@ -142,12 +160,71 @@ enum Control {
         chosen: bool,
         own: bool,
     },
+    /// A site whose tabs stay awake, by its place in the list.
+    AwakeSite(usize),
+    /// RAM of a tab, by its place in the strip, or of something else.
+    Usage {
+        tab: Option<usize>,
+        fact: String,
+        /// Compared with the largest one. 0 has no bar.
+        part: f32,
+    },
     Fact(String),
     /// Logo, name and version.
     Name,
 }
 
+impl Row {
+    /// The name of the card with this row.
+    fn heading(&self) -> &'static str {
+        match self.control {
+            Control::Usage { .. } => strings().memory_used,
+            _ => self.chapter.name(),
+        }
+    }
+}
+
 impl App {
+    /// The RAM of the window and of every tab that has a page or sleeps.
+    fn usage_rows(&self, usage: &Usage) -> Vec<Row> {
+        let text = strings();
+        let largest = usage.tabs.iter().map(|(_, used)| *used);
+        let largest = largest.chain([usage.browser]).max().unwrap_or(0).max(1);
+        let row = |label: &str, tab, fact, part: u64| Row {
+            chapter: Chapter::Memory,
+            label: label.to_owned().into(),
+            detail: "".into(),
+            control: Control::Usage {
+                tab,
+                fact,
+                part: part as f32 / largest as f32,
+            },
+        };
+        let mut rows = vec![
+            row(text.memory_all, None, megabytes(usage.all), 0),
+            row(
+                text.memory_browser,
+                None,
+                megabytes(usage.browser),
+                usage.browser,
+            ),
+        ];
+        for (index, tab) in self.tabs.list().iter().enumerate() {
+            let title = self.title(tab);
+            let used = usage.tabs.iter().find(|(id, _)| *id == tab.id);
+            if tab.is_waiting() {
+                rows.push(row(title, Some(index), asleep(tab), 0));
+            } else if let Some((_, used)) = used {
+                rows.push(row(title, Some(index), megabytes(*used), *used));
+            }
+        }
+        let saved = self.saved_memory();
+        if saved > 0 {
+            rows.push(row(text.memory_saved, None, megabytes(saved), 0));
+        }
+        rows
+    }
+
     fn rows(&self) -> Vec<Row> {
         let text = strings();
         let now = self.settings;
@@ -243,6 +320,16 @@ impl App {
         switch!(debounce, text.debounce, text.debounce_detail);
         switch!(only_ads, text.only_ads, text.only_ads_detail);
 
+        chapter = Chapter::Memory;
+        choice!(sleep_minutes, text.sleep_after, text.sleep_after_detail,
+            text.minutes_5 => 5, text.minutes_30 => 30, text.hour_1 => 60,
+            text.hours_2 => 120, text.bar_never => 0);
+        choice!(ram_limit, text.ram_limit, text.ram_limit_detail,
+            "100 MB" => 100, "200 MB" => 200, "500 MB" => 500, "1 GB" => 1024,
+            text.no_limit => 0);
+        let new = Control::Button(text.add, Action::AddAwakeSite);
+        add(chapter, text.awake_sites, text.awake_sites_detail, new);
+
         chapter = Chapter::Privacy;
         choice!(history_days, text.keep_history, "",
             text.days_7 => 7, text.days_30 => 30, text.days_90 => 90,
@@ -254,7 +341,7 @@ impl App {
         chapter = Chapter::About;
         add(chapter, "Fang", text.about_detail, Control::Name);
         if let Some(used) = crate::memory::used() {
-            let used = Control::Fact(super::start::megabytes(used));
+            let used = Control::Fact(megabytes(used));
             add(chapter, text.memory_used, "", used);
         }
         let source = Control::Button(text.open, Action::OpenSource);
@@ -275,6 +362,23 @@ impl App {
         });
         rows.splice(place..place, engines);
         self.shields_rows(&mut rows);
+        // The sites come below the button that adds one, and then the live numbers.
+        let sites = self.awake.iter().enumerate().map(|(index, site)| Row {
+            chapter: Chapter::Memory,
+            label: site.clone().into(),
+            detail: "".into(),
+            control: Control::AwakeSite(index),
+        });
+        let mut more: Vec<_> = sites.collect();
+        if let Some(Inner::Settings(page)) = &self.inner
+            && page.shows_usage()
+            && let Some(usage) = &page.usage
+        {
+            more.extend(self.usage_rows(usage));
+        }
+        let place = rows.iter().rposition(|row| row.chapter == Chapter::Memory);
+        let place = place.map_or(rows.len(), |place| place + 1);
+        rows.splice(place..place, more);
         rows
     }
 
@@ -374,12 +478,12 @@ impl App {
         {
             panel.dim(rect(x, y, width, 40.0), strings().nothing_found);
         }
-        for rows in rows.chunk_by(|a, b| a.chapter == b.chapter) {
+        for rows in rows.chunk_by(|a, b| a.heading() == b.heading()) {
             let heights: Vec<_> = rows.iter().map(|row| self.row_height(row, width)).collect();
             let height: f32 = heights.iter().sum();
             if let Some(panel) = &mut panel {
                 let top = y - scroll;
-                let name = rows[0].chapter.name();
+                let name = rows[0].heading();
                 panel.text(rect(x + 4.0, top, width, 36.0), name, Type::Heading);
                 let mut top = top + 40.0;
                 panel.add(rect(x, top, width, height), Look::Card, None);
@@ -420,7 +524,7 @@ impl App {
                 ROW + lines as f32 * (PICTURE.1 + PICTURE_GAP) + 8.0
             }
             Control::Name => LOGO + 36.0,
-            Control::Engine { .. } => ENGINE,
+            Control::Engine { .. } | Control::AwakeSite(_) | Control::Usage { .. } => ENGINE,
             _ if !self.choice_width(row, width).1 => ROW + 38.0,
             _ => ROW,
         }
@@ -441,6 +545,18 @@ impl App {
         }
         if let Control::Engine { index, chosen, own } = row.control {
             return self.engine_row(row, (index, chosen, own), area, panel);
+        }
+        if let Control::AwakeSite(index) = row.control {
+            panel.text(
+                rect(left, area.y, end - left - 40.0, ENGINE),
+                row.label.clone(),
+                Type::Normal,
+            );
+            let bin = rect(end - 28.0, area.y + (ENGINE - 28.0) / 2.0, 28.0, 28.0);
+            return panel.icon(bin, icons::BIN, 0, Action::RemoveAwakeSite(index));
+        }
+        if let Control::Usage { tab, fact, part } = &row.control {
+            return self.usage_row(row, (*tab, fact, *part), area, panel);
         }
         let mut label = left;
         if matches!(row.control, Control::Name) {
@@ -510,7 +626,7 @@ impl App {
                 let area = rect(end - width, middle - 16.0, width, 32.0);
                 panel.button(area, *name, Button::Plain, *action);
             }
-            Control::Engine { .. } => {}
+            Control::Engine { .. } | Control::AwakeSite(_) | Control::Usage { .. } => {}
             Control::Remove(action) => {
                 let bin = rect(end - 28.0, middle - 14.0, 28.0, 28.0);
                 panel.icon(bin, icons::BIN, 0, *action);
@@ -556,6 +672,49 @@ impl App {
             let bin = rect(end - 28.0, area.y + (ENGINE - 28.0) / 2.0, 28.0, 28.0);
             panel.icon(bin, icons::BIN, 0, Action::RemoveEngine(index));
         }
+    }
+
+    /// Icon and title of a tab, a bar, and how much RAM it uses.
+    fn usage_row<'a>(
+        &'a self,
+        row: &Row,
+        (tab, fact, part): (Option<usize>, &str, f32),
+        area: fang_layout::Rect,
+        panel: &mut Panel<'a>,
+    ) {
+        let (left, end) = (area.x + 18.0, area.x + area.width - 18.0);
+        let tab = tab.and_then(|index| self.tabs.list().get(index));
+        let width = text_width(&self.fonts, Type::Small, fact) + 1.0;
+        let place = rect(end - width, area.y, width, ENGINE);
+        let mut end = place.x - 12.0;
+        if tab.is_some_and(Tab::is_waiting) {
+            panel.dim(place, fact.to_owned());
+        } else {
+            panel.text(place, fact.to_owned(), Type::Small);
+        }
+        // All bars end at the same place, whatever the numbers are.
+        let bar = rect(
+            area.x + area.width - 18.0 - 64.0 - BAR.0,
+            area.y + (ENGINE - BAR.1) / 2.0,
+            BAR.0,
+            BAR.1,
+        );
+        if part > 0.0 && area.width > 420.0 {
+            panel.add(bar, Look::Shade(Color::rgb(0x3a3a3e)), None);
+            let width = (BAR.0 * part).max(BAR.1);
+            let used = rect(bar.x, bar.y, width, BAR.1);
+            panel.add(used, Look::Shade(Color::rgb(0xfff6e8)), None);
+            end = bar.x - 12.0;
+        }
+        let mut start = left;
+        if let Some(tab) = tab {
+            let icon = rect(left, area.y + (ENGINE - 16.0) / 2.0, 16.0, 16.0);
+            let picture = self.tab_icon(tab).map(|icon| &**icon);
+            panel.add(icon, Look::Site(picture), None);
+            start += 26.0;
+        }
+        let label = rect(start, area.y, end - start, ENGINE);
+        panel.text(label, row.label.clone(), Type::Normal);
     }
 
     fn zoom_buttons(&self, end: f32, middle: f32, panel: &mut Panel) {

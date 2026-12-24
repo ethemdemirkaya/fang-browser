@@ -17,6 +17,7 @@ mod phrases;
 mod popup;
 mod shields;
 mod site;
+mod sleep;
 mod start;
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,7 @@ use options::{Chapter, SettingsPage};
 use popup::Popup;
 use shields::{Do, FilterDialog, Leaving, ShieldsPanel};
 use site::SiteBubble;
+use sleep::AwakeDialog;
 use start::{Drawing, StartPage};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -147,6 +149,10 @@ pub enum Action {
     ChooseEngine(usize),
     AddEngine,
     RemoveEngine(usize),
+    /// Lets the tabs of a site stay awake, or not any more.
+    KeepAwake(usize),
+    AddAwakeSite,
+    RemoveAwakeSite(usize),
     /// Does what the dialog asks about.
     Confirm,
     /// Closes the menu, bubble or dialog without doing anything.
@@ -183,6 +189,8 @@ enum Overlay {
     /// Asks before deleting a folder of bookmarks with this many things in it.
     DeleteFolder(i64, usize),
     Engine(EngineDialog),
+    /// Asks for a site whose tabs stay awake.
+    Awake(AwakeDialog),
     /// What is known about the open site.
     Site(SiteBubble),
     /// Asks before a form is sent a second time.
@@ -262,6 +270,8 @@ pub struct App {
     advanced: bool,
     /// Zoom in percent by host.
     zooms: HashMap<String, u32>,
+    /// Hosts whose tabs never sleep.
+    awake: Vec<String>,
     bar: Vec<Bookmark>,
     icons: Icons,
     /// Whether the folder for other bookmarks has something in it.
@@ -295,6 +305,8 @@ pub struct App {
     /// The window already shows that the page hangs.
     hung: bool,
     save_at: Option<Instant>,
+    /// When the RAM is compared with the limit.
+    limit_at: Option<Instant>,
     /// When the clock of the new tab page changes.
     minute: Option<Instant>,
     expired: Instant,
@@ -331,6 +343,7 @@ impl App {
             zooms,
             sites,
             filters,
+            awake,
             last,
             crashes_again,
             trouble,
@@ -386,6 +399,7 @@ impl App {
             leaving: Leaving::default(),
             advanced: false,
             zooms,
+            awake,
             bar: Vec::new(),
             icons: Icons::default(),
             has_other: false,
@@ -411,6 +425,7 @@ impl App {
             reveal: false,
             hung: false,
             save_at: None,
+            limit_at: None,
             minute: None,
             expired: Instant::now(),
             started: Instant::now(),
@@ -563,6 +578,7 @@ impl App {
         let times = times.chain(self.motion.card_due());
         let times = times.chain(self.omnibox.ask_at());
         let times = times.chain(self.shields_due());
+        let times = times.chain(self.next_sleep()).chain(self.next_usage());
         times.chain(self.next_minute()).min()
     }
 
@@ -591,6 +607,9 @@ impl App {
             self.ask_engine();
         }
         self.tick_shields();
+        let now = Instant::now();
+        self.sleep_tabs(now);
+        self.renew_usage(now);
     }
 
     fn save(&mut self) {
@@ -861,6 +880,7 @@ impl App {
             self.redraw();
         }
         self.take_icon(index);
+        self.watch_limit();
         if index == self.tabs.active() {
             self.follow_page();
             self.update_cursor();
@@ -869,7 +889,7 @@ impl App {
         {
             // It does not need its layout yet.
             loaded.rest();
-            self.redraw();
+            self.redraw_top();
         }
     }
 
@@ -1077,6 +1097,7 @@ impl App {
         if self.tabs.current().url().is_none() {
             self.edit_address();
         }
+        self.watch_limit();
         self.changed();
     }
 
@@ -1160,6 +1181,7 @@ impl App {
             }
             Ok(())
         });
+        self.watch_limit();
         self.relayout();
     }
 
@@ -1276,6 +1298,9 @@ impl App {
             Action::ChooseEngine(index) => self.choose_engine(index),
             Action::AddEngine => self.add_engine(),
             Action::RemoveEngine(index) => self.remove_engine(index),
+            Action::KeepAwake(index) => self.toggle_awake(index),
+            Action::AddAwakeSite => self.add_awake_site(),
+            Action::RemoveAwakeSite(index) => self.remove_awake_site(index),
             Action::Confirm => self.confirm(),
             Action::Cancel => self.close_overlay(),
             Action::Accept(index) => {
@@ -1317,6 +1342,7 @@ impl App {
             Overlay::Resend => self.send_again(),
             Overlay::Insecure(form) => self.send_form(*form),
             Overlay::Filter(dialog) => self.save_filter(dialog),
+            Overlay::Awake(dialog) => self.save_awake_site(dialog),
             Overlay::Close(dialog) => {
                 if !dialog.always_ask {
                     self.set(Settings {

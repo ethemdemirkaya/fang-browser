@@ -279,6 +279,7 @@ impl App {
             Overlay::Engine(dialog) => self.engine_panel(dialog, &mut panel),
             Overlay::Shields(shields) => self.shields_panel(shields, &mut panel),
             Overlay::Filter(dialog) => self.filter_panel(dialog, &mut panel),
+            Overlay::Awake(dialog) => self.awake_panel(dialog, &mut panel),
         }
         panel.elements
     }

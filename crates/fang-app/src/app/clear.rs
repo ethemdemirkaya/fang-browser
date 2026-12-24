@@ -85,6 +85,7 @@ impl App {
             },
             |app, (erased, sites)| {
                 app.warn_unless(erased);
+                app.awake = crate::profile::awake(&sites);
                 app.zooms = crate::profile::zooms(&sites);
                 Loader::shared().restore_sites(&sites);
                 app.renew_icons();

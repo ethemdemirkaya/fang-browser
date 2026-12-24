@@ -168,6 +168,16 @@ impl App {
         items.extend([
             Some(Item::new(text.duplicate, "", Action::Duplicate(index))),
             Some(Item::new(pin, "", Action::Pin(index))),
+        ]);
+        if let Some(url) = tab.url().filter(|url| is_web(url)) {
+            let label = if self.keeps_awake(url) {
+                text.let_sleep
+            } else {
+                text.keep_awake
+            };
+            items.push(Some(Item::new(label, "", Action::KeepAwake(index))));
+        }
+        items.extend([
             None,
             Some(Item::new(text.close_tab, "Ctrl+W", Action::CloseTab(index))),
         ]);
