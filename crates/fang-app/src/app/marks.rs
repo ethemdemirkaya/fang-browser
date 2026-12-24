@@ -106,6 +106,7 @@ impl App {
             |app, (bar, no_other)| {
                 app.bar = bar;
                 app.has_other = !no_other;
+                app.want_bar_icons();
             },
         );
         if matches!(self.inner, Some(Inner::Bookmarks(_))) {
@@ -200,8 +201,10 @@ impl App {
     }
 
     pub fn editor_field(&mut self) -> Option<&mut TextField> {
-        let Overlay::Editor(editor) = &mut self.overlay else {
-            return None;
+        let editor = match &mut self.overlay {
+            Overlay::Editor(editor) => editor,
+            Overlay::Engine(dialog) => return Some(dialog.field(self.focus)),
+            _ => return None,
         };
         match self.focus {
             Focus::Link => editor.link.as_mut(),
@@ -211,12 +214,12 @@ impl App {
 
     /// Goes to the other field of the bubble. Returns whether there is one.
     pub fn next_field(&mut self) -> bool {
-        let Overlay::Editor(editor) = &self.overlay else {
-            return false;
-        };
-        self.focus = match self.focus {
-            Focus::Name if editor.link.is_some() => Focus::Link,
-            _ => Focus::Name,
+        self.focus = match (&self.overlay, self.focus) {
+            (Overlay::Editor(editor), Focus::Name) if editor.link.is_some() => Focus::Link,
+            (Overlay::Engine(_), Focus::Name) => Focus::Keyword,
+            (Overlay::Engine(_), Focus::Keyword) => Focus::Link,
+            (Overlay::Editor(_) | Overlay::Engine(_), _) => Focus::Name,
+            _ => return false,
         };
         if let Some(field) = self.editor_field() {
             field.select_all();
@@ -461,8 +464,11 @@ impl App {
                 {
                     page.folder = folder;
                     page.path = path;
+                    let urls = marks.iter().filter_map(|mark| mark.url.clone());
+                    let urls: Vec<_> = urls.collect();
                     page.marks = marks;
                     page.ready = true;
+                    app.want_icons(urls.iter().map(String::as_str));
                     app.scroll_by(0.0);
                 }
             },
@@ -519,14 +525,17 @@ impl App {
             panel.add(rect(x, y, width, ROW - 2.0), Look::Row, Some(action));
             let own = mark.id > OTHER;
             let end = x + width - if own { 100.0 } else { 40.0 };
-            let title = rect(x + 12.0, y, (width - 120.0) * 0.55, ROW - 2.0);
+            let title = rect(x + 40.0, y, (width - 148.0) * 0.55, ROW - 2.0);
             match &mark.url {
                 Some(url) => {
+                    let icon = rect(x + 12.0, y + 10.0, 16.0, 16.0);
+                    panel.add(icon, Look::Site(self.site_icon(url)), None);
                     panel.text(title, mark_title(mark), Type::Normal);
                     let left = title.x + title.width + 12.0;
                     panel.dim(rect(left, y, end - left - 8.0, ROW - 2.0), url.as_str());
                 }
                 None => {
+                    let title = rect(x + 12.0, title.y, title.width, title.height);
                     panel.text(title, mark_title(mark), Type::Heading);
                     panel.dim(rect(end - 20.0, y, 20.0, ROW - 2.0), "›");
                 }
@@ -680,10 +689,7 @@ impl App {
 
     pub fn search_changed(&mut self) {
         self.tabs.current_mut().scroll = 0.0;
-        // The new tab page does not depend on its search text.
-        if !matches!(self.inner, Some(Inner::Start(_))) {
-            self.refresh_inner();
-        }
+        self.refresh_inner();
     }
 }
 

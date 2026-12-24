@@ -1,9 +1,9 @@
 //! Mouse and keyboard.
 
 use super::{Action, App, Focus, Overlay};
+use crate::loader::Loader;
 use crate::page::Reload;
 use crate::place::Place;
-use crate::tabs::typed_address;
 use fang_net::Url;
 use fang_ui::motion::{KEY_SCROLL, wheel_length};
 use fang_ui::{Hit, Look, Move, field_offset, hit_panel};
@@ -277,6 +277,8 @@ impl App {
             self.edit_address();
         } else if fresh {
             self.focus = focus;
+            self.sync();
+            self.reset_omnibox();
         }
         let at = self.text_at_mouse();
         let extend = self.modifiers.shift_key();
@@ -290,6 +292,9 @@ impl App {
         if !double {
             let fresh = fresh && focus == Focus::Address;
             self.drag = Drag::Text { fresh };
+        }
+        if focus == Focus::Address {
+            self.address_clicked();
         }
         self.redraw();
     }
@@ -327,8 +332,10 @@ impl App {
             if let Some(Action::Focus(focus)) = action {
                 return self.click_field(focus, double);
             }
-            if !in_panel {
+            // The button of the search field needs what is typed there.
+            if !in_panel && action != Some(Action::StartSearch) && self.focus != Focus::Page {
                 self.focus = Focus::Page;
+                self.sync();
             }
             if let Some(action) = action {
                 let switches = self.switches();
@@ -339,6 +346,7 @@ impl App {
         }
         // A click next to a menu only closes it.
         let popup = matches!(self.overlay, Overlay::Popup(_));
+        let bubble = matches!(self.overlay, Overlay::Site(_));
         self.leave_overlay();
         if self.over != Over::Chrome(Hit::Address) && self.focus != Focus::Page {
             self.focus = Focus::Page;
@@ -346,6 +354,7 @@ impl App {
         }
         match self.over {
             Over::Chrome(Hit::Menu) if popup => {}
+            Over::Chrome(Hit::Site) if bubble => {}
             Over::Chrome(hit) => self.chrome_pressed(hit, double),
             Over::Scrollbar => {
                 let y = self.page_mouse().1;
@@ -367,6 +376,10 @@ impl App {
                 }
                 self.look_under_mouse();
                 if let Some(url) = self.link() {
+                    // The click is only complete when the button goes up. Until then there is
+                    // time to connect.
+                    let from = self.tabs.current().loaded.as_ref().map(|page| &page.url);
+                    Loader::shared().preconnect(url, from);
                     self.drag = Drag::Link(url.clone());
                 }
             }
@@ -385,13 +398,15 @@ impl App {
 
     /// Runs an action from a panel. In menus it also closes the menu.
     fn press_action(&mut self, action: Action, new_tab: bool) {
-        if matches!(self.overlay, Overlay::Popup(_)) {
+        let leads_away = matches!(action, Action::Show(_));
+        if matches!(self.overlay, Overlay::Popup(_)) || leads_away {
             self.close_overlay();
         }
         let action = match action {
             Action::OpenMark(id) if new_tab => Action::OpenMarkInTab(id),
             Action::OpenSite(index) if new_tab => Action::OpenSiteInTab(index),
             Action::OpenVisit(id) if new_tab => Action::OpenVisitInTab(id),
+            Action::OpenSuggestion(index) if new_tab => Action::OpenSuggestionInTab(index),
             action => action,
         };
         self.act(action);
@@ -423,6 +438,7 @@ impl App {
                 }
                 self.redraw();
             }
+            Hit::Site => self.open_site_bubble(),
             Hit::Address => self.click_field(Focus::Address, double),
             Hit::Bookmark => self.act(Action::Bookmark),
             Hit::Menu => self.open_main_menu(),
@@ -464,7 +480,12 @@ impl App {
                 }
             }
             Over::Panel(_) | Over::Inner(_) => {
-                if let Some(action @ (Action::OpenMark(_) | Action::OpenVisit(_))) = self.action() {
+                if let Some(
+                    action @ (Action::OpenMark(_)
+                    | Action::OpenVisit(_)
+                    | Action::OpenSuggestion(_)),
+                ) = self.action()
+                {
                     self.press_action(action, true);
                 }
             }
@@ -581,7 +602,7 @@ impl App {
     pub fn commit_text(&mut self, text: &str) {
         if let Some(field) = self.field() {
             field.insert(text);
-            self.edited();
+            self.edited(true);
         }
     }
 
@@ -591,6 +612,9 @@ impl App {
         let control = self.modifiers.control_key() && !self.modifiers.alt_key();
         if self.overlay_key(key, control) || self.shortcut(key, control) {
             return;
+        }
+        if self.is_typing() && self.suggestion_key(key, control) {
+            return self.redraw();
         }
         if self.field().is_some() {
             return self.edit(key, text, control);
@@ -643,9 +667,11 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => match (&self.overlay, self.action()) {
                 (Overlay::Editor(_), _) => self.save_mark(),
-                (Overlay::Popup(_), Some(action)) => self.press_action(action, control),
-                (Overlay::Popup(_), None) => {}
-                (_, Some(Action::Cancel)) => self.close_overlay(),
+                (Overlay::Popup(_) | Overlay::Site(_), Some(action)) => {
+                    self.press_action(action, control);
+                }
+                (Overlay::Popup(_) | Overlay::Site(_), None) => {}
+                (_, Some(Action::Cancel)) if self.over_button() => self.close_overlay(),
                 _ => self.act(Action::Confirm),
             },
             Key::Named(
@@ -662,6 +688,17 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// Whether a button is under the mouse, or marked with the keyboard. The dark area around
+    /// a dialog is not one.
+    fn over_button(&self) -> bool {
+        let Over::Panel(index) = self.over else {
+            return false;
+        };
+        let panels = self.panels();
+        let look = panels.get(index).map(|element| &element.look);
+        self.focus == Focus::Page && matches!(look, Some(Look::Button { .. }))
     }
 
     /// Marks the next thing in the menu or dialog that can be chosen.
@@ -697,7 +734,7 @@ impl App {
     /// Shortcuts that work everywhere. Returns whether the key was one.
     fn shortcut(&mut self, key: &Key, control: bool) -> bool {
         let (shift, alt) = (self.modifiers.shift_key(), self.modifiers.alt_key());
-        if matches!(self.overlay, Overlay::Editor(_)) {
+        if matches!(self.overlay, Overlay::Editor(_) | Overlay::Engine(_)) {
             return false;
         }
         let letter = match key {
@@ -776,7 +813,7 @@ impl App {
             Focus::Address => Some(&mut self.address),
             Focus::Find => self.find.as_mut().map(|find| &mut find.field),
             Focus::Search => self.search_field(),
-            Focus::Name | Focus::Link => self.editor_field(),
+            Focus::Name | Focus::Link | Focus::Keyword => self.editor_field(),
         }
     }
 
@@ -788,7 +825,7 @@ impl App {
             Key::Named(NamedKey::Escape) => return self.leave_field(),
             Key::Character(letter) if control => {
                 if self.clipboard(&letter.to_lowercase()) {
-                    self.edited();
+                    self.edited(false);
                 }
                 return self.redraw();
             }
@@ -813,19 +850,13 @@ impl App {
                 }
             }
         }
-        self.edited();
+        let deletes = matches!(key, Key::Named(NamedKey::Backspace | NamedKey::Delete));
+        self.edited(!deletes);
     }
 
     fn enter(&mut self, shift: bool) {
-        match self.focus {
-            Focus::Address => {
-                if let Some(url) = typed_address(self.address.text()) {
-                    self.go(url, None, true);
-                }
-            }
-            Focus::Find => self.find_next(!shift),
-            Focus::Search => self.start_search(),
-            _ => {}
+        if self.focus == Focus::Find {
+            self.find_next(!shift);
         }
     }
 
@@ -837,9 +868,11 @@ impl App {
         self.sync();
     }
 
-    /// The text in the focused field may have changed.
-    fn edited(&mut self) {
+    /// The text in the focused field may have changed. `typed`: characters were added one by
+    /// one, neither pasted nor deleted.
+    fn edited(&mut self, typed: bool) {
         match self.focus {
+            _ if self.is_typing() => self.address_edited(typed),
             Focus::Find => self.find_again(true),
             Focus::Search => self.search_changed(),
             _ => {}

@@ -25,6 +25,8 @@ fang-ui.workspace = true
 png = "0.18"
 # The file dialog of Windows, for importing and exporting bookmarks.
 rfd = { version = "0.18", default-features = false }
+# Suggestions of search engines. The shields use it already.
+serde_json = "1"
 softbuffer = { version = "0.4", default-features = false }
 sys-locale = "0.3"
 # A named pipe, through which a second start reaches the running window.

@@ -31,7 +31,7 @@ mod suggest;
 pub use bookmarks::{Bookmark, Folder, OTHER, TOOLBAR};
 pub use cookies::{Cookie, SameSite};
 pub use downloads::{Download, DownloadState, NewDownload};
-pub use fold::fold;
+pub use fold::{fold, fold_address, words};
 pub use history::Visit;
 pub use icons::icon_site;
 pub use search::{BUILT_IN_ENGINES, Engines, SearchEngine};

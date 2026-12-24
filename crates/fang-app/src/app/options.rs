@@ -11,11 +11,13 @@ use fang_paint::Flat;
 use fang_shields::Blocking;
 use fang_store::fold;
 use fang_ui::{Button, CARD, Look, TextField, Type, icons, text_width};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 const HEADER: f32 = 76.0;
 const ROW: f32 = 60.0;
+const ENGINE: f32 = 42.0;
 const CHAPTER_ROW: f32 = 44.0;
 const GAP: f32 = 24.0;
 /// Width of everything together, if there is room.
@@ -32,16 +34,18 @@ pub enum Chapter {
     Tabs,
     Look,
     Start,
+    Search,
     Shields,
     Privacy,
     About,
 }
 
 impl Chapter {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Tabs,
         Self::Look,
         Self::Start,
+        Self::Search,
         Self::Shields,
         Self::Privacy,
         Self::About,
@@ -53,6 +57,7 @@ impl Chapter {
             Self::Tabs => text.tabs,
             Self::Look => text.appearance,
             Self::Start => text.start_page,
+            Self::Search => text.search,
             Self::Shields => text.shields,
             Self::Privacy => text.privacy,
             Self::About => text.about,
@@ -64,6 +69,7 @@ impl Chapter {
             Self::Tabs => icons::HOME,
             Self::Look => icons::SIDEBAR,
             Self::Start => icons::PLUS,
+            Self::Search => icons::SEARCH,
             Self::Shields => icons::SHIELD,
             Self::Privacy => icons::LOCK,
             Self::About => icons::GLOBE,
@@ -107,9 +113,9 @@ impl SettingsPage {
 /// One thing that can be set.
 struct Row {
     chapter: Chapter,
-    label: &'static str,
+    label: Cow<'static, str>,
     /// A sentence below the label.
-    detail: &'static str,
+    detail: Cow<'static, str>,
     control: Control,
 }
 
@@ -120,6 +126,12 @@ enum Control {
     Zoom,
     Button(&'static str, Action),
     Backdrops,
+    /// A search engine, by its place in the list. `chosen`: it is the one for all searches.
+    Engine {
+        index: usize,
+        chosen: bool,
+        own: bool,
+    },
     Fact(String),
     /// Logo, name and version.
     Name,
@@ -131,11 +143,11 @@ impl App {
         let now = self.settings;
         let mut rows = Vec::new();
         let mut chapter = Chapter::Tabs;
-        let mut add = |chapter, label, detail, control| {
+        let mut add = |chapter, label: &'static str, detail: &'static str, control| {
             rows.push(Row {
                 chapter,
-                label,
-                detail,
+                label: label.into(),
+                detail: detail.into(),
                 control,
             });
         };
@@ -184,6 +196,19 @@ impl App {
         switch!(sites, text.show_sites, text.show_sites_detail);
         switch!(numbers, text.show_numbers, text.show_numbers_detail);
 
+        chapter = Chapter::Search;
+        switch!(suggest_history, text.suggest_history, "");
+        switch!(suggest_bookmarks, text.suggest_bookmarks, "");
+        switch!(suggest_tabs, text.suggest_tabs, "");
+        switch!(suggest_sites, text.suggest_sites, "");
+        switch!(
+            suggest_search,
+            text.suggest_search,
+            text.suggest_search_note
+        );
+        let new = Control::Button(text.add, Action::AddEngine);
+        add(chapter, text.add_engine, text.engine_hint, new);
+
         chapter = Chapter::Shields;
         choice!(blocking, text.blocking, text.blocking_detail,
             text.blocking_off => Blocking::Off,
@@ -213,6 +238,21 @@ impl App {
         }
         let source = Control::Button(text.open, Action::OpenSource);
         add(chapter, text.source, text.license, source);
+        // The engines come first in their chapter.
+        let place = rows.iter().position(|row| row.chapter == Chapter::Search);
+        let place = place.unwrap_or_default();
+        let engines = self.engines.list.iter().enumerate();
+        let engines = engines.map(|(index, engine)| Row {
+            chapter: Chapter::Search,
+            label: engine.name.clone(),
+            detail: engine.keyword.clone(),
+            control: Control::Engine {
+                index,
+                chosen: index == self.engines.chosen,
+                own: engine.is_own(),
+            },
+        });
+        rows.splice(place..place, engines);
         rows
     }
 
@@ -245,7 +285,11 @@ impl App {
         let mut rows = self.rows();
         rows.retain(|row| {
             let text = fold(&format!(
-                "{} {} {}",
+                "{} {} {} {}",
+                match row.control {
+                    Control::Engine { .. } => strings().search_engine,
+                    _ => "",
+                },
                 row.chapter.name(),
                 row.label,
                 row.detail
@@ -294,8 +338,8 @@ impl App {
             .iter()
             .map(|(name, _)| self.button_width(name) + 6.0);
         let buttons = buttons.sum::<f32>() - 6.0;
-        let label = text_width(&self.fonts, Type::Normal, row.label);
-        let detail = text_width(&self.fonts, Type::Small, row.detail);
+        let label = text_width(&self.fonts, Type::Normal, &row.label);
+        let detail = text_width(&self.fonts, Type::Small, &row.detail);
         (buttons, buttons + label.max(detail) + 56.0 < width)
     }
 
@@ -308,6 +352,7 @@ impl App {
                 ROW + lines as f32 * (PICTURE.1 + PICTURE_GAP) + 8.0
             }
             Control::Name => LOGO + 36.0,
+            Control::Engine { .. } => ENGINE,
             _ if !self.choice_width(row, width).1 => ROW + 38.0,
             _ => ROW,
         }
@@ -326,6 +371,9 @@ impl App {
             let inside = rect(area.x + 4.0, area.y + 4.0, area.width - 8.0, ROW - 8.0);
             panel.add(inside, Look::Row, Some(Action::Set(change)));
         }
+        if let Control::Engine { index, chosen, own } = row.control {
+            return self.engine_row(row, (index, chosen, own), area, panel);
+        }
         let mut label = left;
         if matches!(row.control, Control::Name) {
             let flat = page.picture(LOGO_NUMBER, self.scale() * self.zoom());
@@ -342,13 +390,13 @@ impl App {
         if row.detail.is_empty() {
             panel.text(
                 rect(label, middle - 12.0, width, 24.0),
-                row.label,
+                row.label.clone(),
                 Type::Normal,
             );
         } else {
             panel.text(
                 rect(label, middle - 21.0, width, 22.0),
-                row.label,
+                row.label.clone(),
                 Type::Normal,
             );
             let detail = rect(label, middle + 1.0, width, 18.0);
@@ -356,7 +404,10 @@ impl App {
                 Control::Switch(..) | Control::Button(..) => width - 60.0,
                 _ => width,
             };
-            panel.dim(rect(detail.x, detail.y, room, detail.height), row.detail);
+            panel.dim(
+                rect(detail.x, detail.y, room, detail.height),
+                row.detail.clone(),
+            );
         }
         match &row.control {
             Control::Switch(on, _) => {
@@ -390,6 +441,7 @@ impl App {
                 let area = rect(end - width, middle - 16.0, width, 32.0);
                 panel.button(area, *name, Button::Plain, *action);
             }
+            Control::Engine { .. } => {}
             Control::Backdrops => self.backdrops(page, left, area.y + ROW, end, panel),
             Control::Fact(fact) => {
                 let width = text_width(&self.fonts, Type::Normal, fact) + 1.0;
@@ -405,6 +457,31 @@ impl App {
                     Type::Normal,
                 );
             }
+        }
+    }
+
+    /// A radio button with the name and keyword of a search engine.
+    fn engine_row(
+        &self,
+        row: &Row,
+        (index, chosen, own): (usize, bool, bool),
+        area: fang_layout::Rect,
+        panel: &mut Panel,
+    ) {
+        let (left, end) = (area.x + 18.0, area.x + area.width - 18.0);
+        let inside = rect(area.x + 4.0, area.y + 2.0, area.width - 8.0, ENGINE - 4.0);
+        panel.add(inside, Look::Row, Some(Action::ChooseEngine(index)));
+        let half = (end - left) * 0.6;
+        let look = Look::Choice {
+            label: row.label.clone(),
+            on: chosen,
+        };
+        panel.add(rect(left, area.y, half, ENGINE), look, None);
+        let keyword = rect(left + half + 12.0, area.y, half * 0.4, ENGINE);
+        panel.dim(keyword, row.detail.clone());
+        if own {
+            let bin = rect(end - 28.0, area.y + (ENGINE - 28.0) / 2.0, 28.0, 28.0);
+            panel.icon(bin, icons::BIN, 0, Action::RemoveEngine(index));
         }
     }
 

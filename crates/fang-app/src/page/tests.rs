@@ -63,6 +63,7 @@ impl Test {
             from: None,
             reload: Reload::Nothing,
             look: LOOK,
+            icon: None,
         };
         Self {
             loading: Some(load_with(loader, connect, 7, order, notify)),
@@ -263,6 +264,28 @@ fn loads_files_through_the_browser_process() {
 }
 
 #[test]
+fn gets_the_icon_as_pixels_and_only_once() {
+    const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='99' height='99'>\
+                       <rect width='99' height='99' fill='%23f00'/></svg>";
+    let icon = |test: &mut Test| {
+        test.complete();
+        let icon = test.until(|page| page.icon.is_some()).icon.take();
+        icon.unwrap()
+    };
+    let page = format!("<link rel=icon href=\"data:image/svg+xml,{SVG}\"><p>x");
+    let inside = icon(&mut html(&page));
+    assert_eq!(inside.url, None);
+    let picture = inside.picture.unwrap();
+    assert_eq!((picture.width, picture.height), (32, 32));
+    assert_eq!(picture.pixels, [255, 0, 0, 255].repeat(32 * 32));
+
+    // There is nothing at the usual place.
+    let missing = icon(&mut html("<p>x"));
+    assert!(missing.url.unwrap().as_str().ends_with("/favicon.ico"));
+    assert_eq!(missing.picture, None);
+}
+
+#[test]
 fn hides_empty_ad_places() {
     let body = "<style>*{margin:0}p{height:100px}</style>\
                 <p>text<p class='ad-box x'>ad<p id=banner>ad<p class=other>more";
@@ -337,7 +360,18 @@ fn loaded() -> FromPage {
 
 #[test]
 fn ends_pages_that_break_the_rules() {
-    let too_much: [Connect; 4] = [
+    let too_much: [Connect; 6] = [
+        // More than one icon.
+        || hostile(|to| (0..2).for_each(|_| say(to, &FromPage::Icon(None)))),
+        || {
+            hostile(|to| {
+                for id in 0..2 {
+                    let url = "ftp://a.test/".into();
+                    let kind = Wanted::Icon;
+                    say(to, &FromPage::Ask { id, kind, url });
+                }
+            })
+        },
         // Another greeting.
         || hostile(|to| say(to, &FromPage::Hello { version: VERSION })),
         // Not a message.
@@ -437,6 +471,8 @@ fn gives_a_page_only_files_that_it_can_use() {
         (Wanted::Image, Some("application/json"), 200, b"{}", false),
         (Wanted::Image, None, 200, svg, false),
         (Wanted::Image, Some("image/png"), 404, png, false),
+        (Wanted::Icon, None, 200, png, true),
+        (Wanted::Icon, Some("text/html"), 200, secret, false),
         (Wanted::Style, Some("text/css"), 200, b"p{}", true),
         (Wanted::Style, None, 200, b"p{}", true),
         (Wanted::Style, Some("text/html"), 200, secret, false),

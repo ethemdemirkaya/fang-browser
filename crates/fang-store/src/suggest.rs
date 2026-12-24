@@ -1,7 +1,7 @@
 use crate::fold::{fold_address, words};
 use crate::{Result, Store, Time, icon_site, keys};
 use rusqlite::{OptionalExtension, named_params};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

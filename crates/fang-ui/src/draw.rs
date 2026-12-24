@@ -5,6 +5,7 @@ use crate::{
     TOOLBAR_HEIGHT, TabView, TextField, rect,
 };
 use fang_css::{Color, Family};
+use fang_image::Image;
 use fang_layout::Rect;
 use fang_paint::Canvas;
 use fang_text::{Font, Fonts};
@@ -116,6 +117,24 @@ impl Pen<'_, '_> {
         let s = self.scale;
         self.canvas
             .outlines(&turned, (x * s, y * s), size * s / icons::SIZE, color);
+    }
+
+    /// Draws the picture of a site, or the globe if it has none.
+    pub fn site_icon(
+        &mut self,
+        picture: Option<&Image>,
+        (x, y): (f32, f32),
+        size: f32,
+        color: Color,
+    ) {
+        match picture {
+            Some(picture) => {
+                let half = size / 2.0;
+                let area = self.scaled(rect(x - half, y - half, size, size));
+                self.canvas.picture(area, area, picture);
+            }
+            None => self.icon(icons::GLOBE, (x, y), size, color),
+        }
     }
 
     fn cross(&mut self, (x, y): (f32, f32), half: f32, color: Color) {
@@ -231,7 +250,7 @@ fn tab(
             let part = (start.to_radians(), length.to_radians());
             pen.ring((x, y), 6.0, Some(part), ACCENT);
         } else {
-            pen.icon(icons::GLOBE, (x, y), 16.0, color);
+            pen.site_icon(tab.icon, (x, y), 16.0, color);
         }
     }
     let end = close.map_or(area.x + area.width, |(close, _)| close.x);
@@ -339,12 +358,22 @@ fn toolbar(state: &State, pen: &mut Pen) {
     }
 }
 
+/// Around the name of a search engine in the address bar, and after it.
+const ENGINE_SPACE: f32 = 26.0;
+
+fn engine<'a>(state: &State<'a>) -> Option<&'a str> {
+    state.engine.filter(|_| state.editing)
+}
+
 /// Where the text of the address bar is.
-fn address_text(state: &State, fonts: &Fonts) -> Rect {
+pub fn address_text(state: &State, fonts: &Fonts) -> Rect {
     let area = state.address();
     let mut start = area.x + 38.0;
     if !state.editing && state.security == Security::NotSecure {
         start += fonts.width(SMALL, state.not_secure) + 10.0;
+    }
+    if let Some(engine) = engine(state) {
+        start += fonts.width(SMALL, engine) + ENGINE_SPACE;
     }
     rect(start, area.y, area.x + area.width - 12.0 - start, 32.0)
 }
@@ -435,6 +464,15 @@ fn address(state: &State, pen: &mut Pen) {
     if !state.editing {
         pen.rounded(area, 8.0, lit(state.glow(Hit::Address) * 0.46));
     }
+    if let Some(button) = state.site_button(pen.fonts) {
+        pen.rounded(button, 6.0, lit(state.glow(Hit::Site)));
+    }
+    if let Some(engine) = engine(state) {
+        let width = pen.fonts.width(SMALL, engine) + 16.0;
+        let label = rect(area.x + 34.0, area.y + 5.0, width, 22.0);
+        pen.rounded(label, 5.0, SELECTION);
+        pen.text(label.x + 8.0, area.y + 20.0, engine, SMALL, TEXT);
+    }
     let (x, y) = (area.x + 16.0, area.y + 16.0);
     if state.editing || state.security == Security::Internal {
         pen.icon(icons::SEARCH, (x, y), 17.0, ICON);
@@ -457,7 +495,7 @@ fn address(state: &State, pen: &mut Pen) {
     let inside = address_text(state, pen.fonts);
     let baseline = area.y + 21.0;
     let text = state.address.text();
-    if text.is_empty() {
+    if text.is_empty() && engine(state).is_none() {
         pen.text(inside.x, baseline, state.placeholder, NORMAL, DIM);
     }
     if state.editing {
@@ -499,7 +537,12 @@ fn bar(state: &State, pen: &mut Pen) {
         };
         let (mut x, y) = (area.x + 8.0, area.y + area.height / 2.0);
         if !folder {
-            pen.icon(icons::GLOBE, (x + 7.0, y), 14.0, DIM);
+            let icon = match hit {
+                Hit::BarItem(index) => bar.items[index].icon,
+                _ => None,
+            };
+            let size = if icon.is_some() { 16.0 } else { 14.0 };
+            pen.site_icon(icon, (x + 7.0, y), size, DIM);
             x += 20.0;
         }
         let title = fit(pen.fonts, SMALL, title, BAR_TEXT_MAX + 0.1);

@@ -128,6 +128,7 @@ impl App {
                 page.reading = false;
                 page.ready = true;
                 page.now = now;
+                let urls: Vec<_> = visits.iter().map(|visit| visit.url.clone()).collect();
                 if skip == 0 {
                     page.visits = visits;
                 } else {
@@ -135,6 +136,7 @@ impl App {
                     visits.retain(|visit| page.visits.iter().rev().all(|old| old.id != visit.id));
                     page.visits.append(&mut visits);
                 }
+                app.want_icons(urls.iter().map(String::as_str));
                 app.scroll_by(0.0);
             },
         );
@@ -201,7 +203,9 @@ impl App {
             let url = Url::parse(&visit.url).ok();
             let shown = url.as_ref().map_or(visit.url.as_str(), shown_address);
             let shown = shown.to_owned();
-            let (left, room) = (x + 64.0, width - 64.0 - 40.0);
+            let icon = rect(x + 62.0, y + 9.0, 16.0, 16.0);
+            panel.add(icon, Look::Site(self.site_icon(&visit.url)), None);
+            let (left, room) = (x + 88.0, width - 88.0 - 40.0);
             let title = if visit.title.is_empty() {
                 shown.clone()
             } else {

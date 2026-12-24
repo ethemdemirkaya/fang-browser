@@ -517,6 +517,7 @@ dependencies = [
  "fang-ui",
  "png",
  "rfd",
+ "serde_json",
  "softbuffer",
  "sys-locale",
  "windows-sys 0.61.2",
@@ -632,6 +633,7 @@ name = "fang-ui"
 version = "0.0.1"
 dependencies = [
  "fang-css",
+ "fang-image",
  "fang-layout",
  "fang-paint",
  "fang-text",

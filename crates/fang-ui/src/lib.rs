@@ -11,11 +11,13 @@ pub mod motion;
 mod panel;
 
 pub use draw::{address_offset, draw};
+use fang_image::Image;
 use fang_layout::Rect;
 use fang_text::Fonts;
 pub use field::{Move, TextField};
 pub use panel::{
-    Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, text_width,
+    Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, marked_width,
+    text_width,
 };
 
 pub const STRIP_HEIGHT: f32 = 40.0;
@@ -48,6 +50,8 @@ pub enum Hit {
     Back,
     Forward,
     Reload,
+    /// The sign at the start of the address bar that tells about the connection.
+    Site,
     Address,
     Bookmark,
     Menu,
@@ -77,6 +81,8 @@ pub enum Security {
 pub struct TabView<'a> {
     pub title: &'a str,
     pub loading: bool,
+    /// The icon of the site, or else a globe.
+    pub icon: Option<&'a Image>,
     /// Pinned tabs come first and only show their icon.
     pub pinned: bool,
 }
@@ -105,6 +111,7 @@ pub struct Moving<'a> {
 pub struct BarItem<'a> {
     pub title: &'a str,
     pub folder: bool,
+    pub icon: Option<&'a Image>,
 }
 
 /// The bookmark bar.
@@ -124,6 +131,8 @@ pub struct State<'a> {
     pub spin: f32,
     pub address: &'a TextField,
     pub editing: bool,
+    /// The search engine that the typed words are for, in front of them.
+    pub engine: Option<&'a str>,
     /// Shown in the empty address bar.
     pub placeholder: &'a str,
     pub not_secure: &'a str,
@@ -250,6 +259,16 @@ impl State<'_> {
         rect(x, STRIP_HEIGHT + 4.0, width, 32.0)
     }
 
+    /// The sign for the connection, with its text. Pages of the browser itself have none.
+    fn site_button(&self, fonts: &Fonts) -> Option<Rect> {
+        if self.editing || self.security == Security::Internal {
+            return None;
+        }
+        let area = self.address();
+        let end = draw::address_text(self, fonts).x;
+        Some(rect(area.x + 3.0, area.y + 3.0, end - area.x - 6.0, 26.0))
+    }
+
     fn menu_button(&self) -> Rect {
         self.button(self.width - 20.0)
     }
@@ -292,6 +311,8 @@ impl State<'_> {
         match hit {
             Hit::Bookmark => Some(self.bookmark_button()),
             Hit::Menu => Some(self.menu_button()),
+            Hit::Address => Some(self.address()),
+            Hit::Site => self.site_button(fonts),
             _ => {
                 let mut places = self.bar_places(fonts).into_iter();
                 places
@@ -336,6 +357,12 @@ impl State<'_> {
                 false => Hit::Strip,
             });
         }
+        if self
+            .site_button(fonts)
+            .is_some_and(|rect| rect.contains(x, y))
+        {
+            return Some(Hit::Site);
+        }
         let buttons = [
             (self.button(20.0), Hit::Back),
             (self.button(50.0), Hit::Forward),
@@ -356,6 +383,7 @@ mod tests {
     const TAB: TabView = TabView {
         title: "Işık",
         loading: false,
+        icon: None,
         pinned: false,
     };
 
@@ -367,6 +395,7 @@ mod tests {
             spin: 0.0,
             address,
             editing: false,
+            engine: None,
             placeholder: "",
             not_secure: "",
             security: Security::Secure,
@@ -406,6 +435,7 @@ mod tests {
                 (50.0, 60.0, Hit::Forward),
                 (80.0, 60.0, Hit::Reload),
                 (202.0, 60.0, Hit::Bookmark),
+                (240.0, 60.0, Hit::Site),
                 (600.0, 60.0, Hit::Address),
                 (1080.0, 60.0, Hit::Menu),
                 (150.0, 60.0, Hit::Nothing),
@@ -415,6 +445,23 @@ mod tests {
             assert_eq!(state.hit(&fonts, 500.0, 300.0), None);
             assert_eq!(state.hit(&fonts, 500.0, HEIGHT), None);
         });
+    }
+
+    #[test]
+    fn only_web_pages_tell_about_their_connection() {
+        let fonts = Fonts::new();
+        let address = TextField::default();
+        let mut state = state(&[TAB], 1100.0, &address);
+        let hit = |state: &State, x| state.hit(&fonts, x, 60.0);
+        assert_eq!(hit(&state, 280.0), Some(Hit::Address));
+        state.not_secure = "Not secure";
+        state.security = Security::NotSecure;
+        assert_eq!(hit(&state, 280.0), Some(Hit::Site));
+        state.editing = true;
+        assert_eq!(hit(&state, 240.0), Some(Hit::Address));
+        state.editing = false;
+        state.security = Security::Internal;
+        assert_eq!(hit(&state, 240.0), Some(Hit::Address));
     }
 
     #[test]
@@ -462,6 +509,7 @@ mod tests {
             .map(|_| BarItem {
                 title: "Bookmark",
                 folder: false,
+                icon: None,
             })
             .collect();
         let address = TextField::default();

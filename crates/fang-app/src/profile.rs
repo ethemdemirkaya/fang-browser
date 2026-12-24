@@ -3,7 +3,9 @@
 
 use crate::app::{App, Event, SendEvent};
 use fang_shields::Blocking;
-use fang_store::{Clear, Cookie, Error, Key, LastSession, Result, Store, Value, keys, now};
+use fang_store::{
+    Clear, Cookie, Engines, Error, Key, LastSession, Result, Store, Value, keys, now,
+};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{Sender, channel};
@@ -95,6 +97,13 @@ pub struct Settings {
     pub upgrade_https: bool,
     pub strip_tracking: bool,
     pub debounce: bool,
+    // Where the suggestions in the address bar come from.
+    pub suggest_history: bool,
+    pub suggest_bookmarks: bool,
+    pub suggest_tabs: bool,
+    pub suggest_sites: bool,
+    /// Sends what is typed to the search engine.
+    pub suggest_search: bool,
 }
 
 impl Settings {
@@ -119,6 +128,11 @@ impl Settings {
             upgrade_https: store.setting(&keys::UPGRADE_HTTPS)?,
             strip_tracking: store.setting(&keys::STRIP_TRACKING)?,
             debounce: store.setting(&keys::DEBOUNCE)?,
+            suggest_history: store.setting(&keys::SUGGEST_HISTORY)?,
+            suggest_bookmarks: store.setting(&keys::SUGGEST_BOOKMARKS)?,
+            suggest_tabs: store.setting(&keys::SUGGEST_TABS)?,
+            suggest_sites: store.setting(&keys::SUGGEST_SITES)?,
+            suggest_search: store.setting(&keys::SEARCH_SUGGESTIONS)?,
         })
     }
 
@@ -194,6 +208,23 @@ impl Settings {
                 self.strip_tracking,
             ),
             (&keys::DEBOUNCE, old.debounce, self.debounce),
+            (
+                &keys::SUGGEST_HISTORY,
+                old.suggest_history,
+                self.suggest_history,
+            ),
+            (
+                &keys::SUGGEST_BOOKMARKS,
+                old.suggest_bookmarks,
+                self.suggest_bookmarks,
+            ),
+            (&keys::SUGGEST_TABS, old.suggest_tabs, self.suggest_tabs),
+            (&keys::SUGGEST_SITES, old.suggest_sites, self.suggest_sites),
+            (
+                &keys::SEARCH_SUGGESTIONS,
+                old.suggest_search,
+                self.suggest_search,
+            ),
         ];
         for (key, old, new) in switches {
             put(store, key, old, new)?;
@@ -206,6 +237,7 @@ impl Settings {
 pub struct Profile {
     pub store: Store,
     pub settings: Settings,
+    pub engines: Engines,
     /// Zoom in percent by host, for sites that have their own.
     pub zooms: HashMap<String, u32>,
     pub last: LastSession,
@@ -268,6 +300,7 @@ impl Profile {
         Ok(Self {
             cookies: store.cookies()?,
             blocked: store.setting(&keys::BLOCKED)?,
+            engines: store.search_engines()?,
             settings,
             zooms,
             last,

@@ -3,13 +3,18 @@
 
 mod card;
 mod clear;
+mod engines;
 mod find;
 mod history;
+mod icons;
 mod input;
 mod marks;
 mod motion;
+mod omnibox;
 mod options;
+mod phrases;
 mod popup;
+mod site;
 mod start;
 #[cfg(test)]
 mod tests;
@@ -21,23 +26,28 @@ use crate::page::{self, Order, Reload};
 use crate::place::Place;
 use crate::profile::{BarMode, Profile, Settings, Trouble, Worker, clear_on_exit, erased};
 use crate::strings::strings;
-use crate::tabs::{Tab, Tabs, is_web, shown_address, zoom_step};
+use crate::tabs::{Tab, Tabs, is_web, shown_address, typed_address, zoom_step};
 use clear::{ClearDialog, CloseDialog, Closing};
+use engines::EngineDialog;
 use fang_css::Viewport;
 use fang_net::Url;
 use fang_sandbox::message::Look;
-use fang_store::{Bookmark, keys, now};
+use fang_store::{Bookmark, Engines, keys, now};
 use fang_text::Fonts;
 use fang_ui::{Hit, TextField};
 use find::FindBar;
 use history::HistoryPage;
+use icons::Icons;
+pub use icons::TabIcon;
 pub use input::Button;
 use input::{Drag, Over};
 use marks::{Editor, MarksPage};
 use motion::Motion;
 pub use motion::{Part, wait_for_screen};
+use omnibox::{Omnibox, Target};
 use options::{Chapter, SettingsPage};
 use popup::Popup;
+use site::SiteBubble;
 use start::{Drawing, StartPage};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -119,8 +129,18 @@ pub enum Action {
     ClearHistory,
     ClearSites,
     ClearCookies,
+    /// Deletes the cookies of the open site.
+    ForgetCookies,
     AlwaysAsk,
+    /// Opens a row under the address bar.
+    OpenSuggestion(usize),
+    OpenSuggestionInTab(usize),
+    DeleteSuggestion(usize),
     Set(Settings),
+    /// Makes a search engine the one for all searches.
+    ChooseEngine(usize),
+    AddEngine,
+    RemoveEngine(usize),
     /// Does what the dialog asks about.
     Confirm,
     /// Closes the menu, bubble or dialog without doing anything.
@@ -140,9 +160,11 @@ pub enum Focus {
     Find,
     /// Search field of one of the browser's own pages.
     Search,
-    /// Name and address in the bubble of a bookmark.
+    /// Name and address of a bookmark or search engine.
     Name,
     Link,
+    /// In the dialog for a search engine.
+    Keyword,
 }
 
 /// What is shown above everything else. There is only one at a time.
@@ -154,6 +176,9 @@ enum Overlay {
     Close(CloseDialog),
     /// Asks before deleting a folder of bookmarks with this many things in it.
     DeleteFolder(i64, usize),
+    Engine(EngineDialog),
+    /// What is known about the open site.
+    Site(SiteBubble),
 }
 
 /// The content of one of the browser's own pages. It only exists while it is visible.
@@ -203,6 +228,8 @@ pub struct App {
     pub bounds: Option<Bounds>,
     send: SendEvent,
     worker: Worker,
+    /// Nothing about this session is kept, and nothing typed is sent anywhere.
+    private: bool,
     fonts: Fonts,
     tabs: Tabs,
     requests: u64,
@@ -212,14 +239,17 @@ pub struct App {
     blocked_saved: u64,
     drawing: RefCell<Drawing>,
     next_drawing: usize,
+    engines: Engines,
     /// Zoom in percent by host.
     zooms: HashMap<String, u32>,
     bar: Vec<Bookmark>,
+    icons: Icons,
     /// Whether the folder for other bookmarks has something in it.
     has_other: bool,
     /// The address that was last looked up in the bookmarks, and its bookmark.
     marked: (Option<Url>, Option<i64>),
     address: TextField,
+    omnibox: Omnibox,
     focus: Focus,
     find: Option<FindBar>,
     overlay: Overlay,
@@ -274,6 +304,7 @@ impl App {
         let Profile {
             store,
             settings,
+            engines,
             zooms,
             last,
             crashes_again,
@@ -312,6 +343,7 @@ impl App {
             window: None,
             size: (1100.0, 750.0),
             bounds,
+            private: store.is_private(),
             worker: Worker::new(store, send.clone()),
             send,
             fonts: Fonts::new(),
@@ -323,11 +355,14 @@ impl App {
             drawing: RefCell::default(),
             // Not the same one after every start.
             next_drawing: now().rem_euclid(997) as usize,
+            engines,
             zooms,
             bar: Vec::new(),
+            icons: Icons::default(),
             has_other: false,
             marked: (None, None),
             address: TextField::default(),
+            omnibox: Omnibox::default(),
             focus: Focus::Page,
             find: None,
             overlay: Overlay::None,
@@ -410,6 +445,7 @@ impl App {
                 maximized: false,
             });
         }
+        self.scale_icons(window.scale_factor() as f32);
         let size = size.to_logical(window.scale_factor());
         self.resized((size.width, size.height));
         self.changed();
@@ -487,6 +523,7 @@ impl App {
         let hung = page.filter(|_| !self.hung).and_then(|page| page.hung_at());
         let times = self.save_at.into_iter().chain(hung);
         let times = times.chain(self.motion.card_due());
+        let times = times.chain(self.omnibox.ask_at());
         times.chain(self.next_minute()).min()
     }
 
@@ -511,6 +548,9 @@ impl App {
             self.redraw();
         }
         self.minute = self.next_minute();
+        if self.omnibox.ask_at().is_some_and(|at| at <= Instant::now()) {
+            self.ask_engine();
+        }
     }
 
     fn save(&mut self) {
@@ -707,12 +747,16 @@ impl App {
             return;
         };
         if is_web(&url) {
+            if reload == Reload::Everything {
+                tab.icon = None;
+            }
             let send = self.send.clone();
             let order = Order {
                 url,
                 from: tab.from.clone(),
                 reload,
                 look,
+                icon: tab.icon.as_ref().and_then(TabIcon::source),
             };
             let notify = Arc::new(move |event| send(Event::Page(event)));
             tab.start(Some(page::load(request, order, notify)), visit);
@@ -760,6 +804,7 @@ impl App {
             // The sign of the tab stops turning.
             self.redraw();
         }
+        self.take_icon(index);
         if index == self.tabs.active() {
             self.follow_page();
             self.update_cursor();
@@ -800,6 +845,15 @@ impl App {
         if let Some(place) = jump {
             self.show_match(place);
         }
+    }
+
+    /// Where typed text leads: an address, or a search with the chosen engine.
+    fn typed(&self, text: &str) -> Option<Url> {
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        typed_address(text).or_else(|| Url::parse(&self.engines.search(text)).ok())
     }
 
     /// Opens an address in this tab. `from` is the page with the link, if there was one, and
@@ -870,12 +924,17 @@ impl App {
             self.motion.stop_scroll();
             self.tabs.current_mut().scroll = 0.0;
             self.refresh_inner();
+            self.release_icons();
         }
         self.find_mark();
         if self.focus != Focus::Address {
             let shown = self.tabs.current().url().map_or("", shown_address);
             self.address.set(shown);
         }
+        if !self.is_typing() {
+            self.reset_omnibox();
+        }
+        self.close_old_bubble();
         self.name_window();
         let tab = self.tabs.current();
         let target = tab.target.unwrap_or(tab.scroll);
@@ -952,6 +1011,7 @@ impl App {
         self.inner = None;
         self.focus = Focus::Page;
         self.relayout();
+        self.want_tab_icons();
         if self.tabs.current().url().is_none() {
             self.edit_address();
         }
@@ -963,6 +1023,7 @@ impl App {
         let full = self.tabs.current().url().map_or("", Url::as_str);
         self.address.set(full);
         self.address.select_all();
+        self.reset_omnibox();
         self.redraw();
     }
 
@@ -1136,12 +1197,21 @@ impl App {
             | Action::ClearCookies => {
                 self.choose_clear(action);
             }
+            Action::ForgetCookies => self.forget_cookies(),
             Action::AlwaysAsk => {
                 if let Overlay::Close(dialog) = &mut self.overlay {
                     dialog.always_ask = !dialog.always_ask;
                 }
             }
+            Action::OpenSuggestion(index) => self.open_suggestion(index, Target::Here),
+            Action::OpenSuggestionInTab(index) => {
+                self.open_suggestion(index, Target::Background);
+            }
+            Action::DeleteSuggestion(index) => self.delete_suggestion(index),
             Action::Set(settings) => self.set(settings),
+            Action::ChooseEngine(index) => self.choose_engine(index),
+            Action::AddEngine => self.add_engine(),
+            Action::RemoveEngine(index) => self.remove_engine(index),
             Action::Confirm => self.confirm(),
             Action::Cancel => self.close_overlay(),
             Action::Accept(index) => {
@@ -1168,7 +1238,7 @@ impl App {
 
     fn close_overlay(&mut self) {
         self.overlay = Overlay::None;
-        if matches!(self.focus, Focus::Name | Focus::Link) {
+        if matches!(self.focus, Focus::Name | Focus::Link | Focus::Keyword) {
             self.focus = Focus::Page;
         }
         self.redraw();
@@ -1179,6 +1249,7 @@ impl App {
         match std::mem::replace(&mut self.overlay, Overlay::None) {
             Overlay::Clear(dialog) => self.clear_data(dialog),
             Overlay::DeleteFolder(id, _) => self.delete_mark_now(id),
+            Overlay::Engine(dialog) => self.save_engine(dialog),
             Overlay::Close(dialog) => {
                 if !dialog.always_ask {
                     self.set(Settings {

@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -21,6 +21,9 @@ const MAX_KIND: usize = 1 << 10;
 pub const MAX_FIND: usize = 4 << 10;
 /// Larger windows than any screen are refused. This also limits the shared memory.
 pub const MAX_SIDE: u32 = 16_384;
+
+/// Width and height of the picture of a site, at most.
+pub const ICON_SIDE: u32 = 32;
 
 /// What part of the page to show, and how.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,6 +50,16 @@ pub struct FrameHandle {
 pub enum Wanted {
     Style,
     Image,
+    /// The small picture of the site.
+    Icon,
+}
+
+/// The picture of a site as pixels: red, green, blue, alpha, premultiplied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Icon {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 /// Which match to go to.
@@ -148,6 +161,9 @@ pub enum FromPage {
         number: u32,
         found: Found,
     },
+    /// The picture of the site, or `None` if it has none that can be shown. Comes once, after
+    /// the whole document.
+    Icon(Option<Icon>),
 }
 
 impl Look {
@@ -362,6 +378,20 @@ fn read_found(from: &mut Reader) -> Result<Found> {
     }
 }
 
+fn read_icon(from: &mut Reader) -> Result<Icon> {
+    let (width, height) = (from.u32()?, from.u32()?);
+    let sides = 1..=ICON_SIDE;
+    if !sides.contains(&width) || !sides.contains(&height) {
+        return Err(Broken::TooLarge);
+    }
+    let pixels = from.bytes((width * height * 4) as usize)?.to_vec();
+    Ok(Icon {
+        width,
+        height,
+        pixels,
+    })
+}
+
 fn read_height(from: &mut Reader) -> Result<f32> {
     let height = from.f32()?;
     if height >= 0.0 {
@@ -385,6 +415,7 @@ impl FromPage {
                 out.u8(match kind {
                     Wanted::Style => 0,
                     Wanted::Image => 1,
+                    Wanted::Icon => 2,
                 });
                 out.text(url);
             }
@@ -432,6 +463,15 @@ impl FromPage {
                     out.f32(height);
                 }
             }
+            Self::Icon(icon) => {
+                out.u8(7);
+                out.u8(icon.is_some().into());
+                if let Some(icon) = icon {
+                    out.u32(icon.width);
+                    out.u32(icon.height);
+                    out.0.extend(&icon.pixels);
+                }
+            }
         }
         send(to, out, &[])
     }
@@ -451,6 +491,7 @@ impl FromPage {
                 kind: match from.u8()? {
                     0 => Wanted::Style,
                     1 => Wanted::Image,
+                    2 => Wanted::Icon,
                     _ => return Err(Broken::Value),
                 },
                 url: from.text(MAX_URL)?,
@@ -480,6 +521,11 @@ impl FromPage {
                 number: from.u32()?,
                 found: read_found(&mut from)?,
             },
+            7 => Self::Icon(if from.bool()? {
+                Some(read_icon(&mut from)?)
+            } else {
+                None
+            }),
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -580,6 +626,17 @@ mod tests {
                     place: Some((99.5, 20.0)),
                 },
             },
+            FromPage::Ask {
+                id: 2,
+                kind: Wanted::Icon,
+                url: "https://a.test/favicon.ico".into(),
+            },
+            FromPage::Icon(None),
+            FromPage::Icon(Some(Icon {
+                width: 2,
+                height: 1,
+                pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            })),
         ]
     }
 
@@ -599,6 +656,26 @@ mod tests {
         for message in from_page() {
             assert_eq!(FromPage::receive(&mut from).unwrap(), message);
         }
+    }
+
+    #[test]
+    fn takes_only_small_icons_with_all_their_pixels() {
+        let icon = |width: u32, height: u32, bytes: usize| {
+            let mut out = Writer::default();
+            out.u8(7);
+            out.u8(1);
+            out.u32(width);
+            out.u32(height);
+            out.0.resize(out.0.len() + bytes, 0);
+            FromPage::parse(&out.0).err()
+        };
+        assert_eq!(icon(32, 32, 4096), None);
+        assert_eq!(icon(32, 32, 4095), Some(Broken::Short));
+        assert_eq!(icon(32, 32, 4097), Some(Broken::Long));
+        assert_eq!(icon(33, 1, 132), Some(Broken::TooLarge));
+        assert_eq!(icon(0, 1, 0), Some(Broken::TooLarge));
+        // Would be 0 bytes if the product was cut to 32 bits.
+        assert_eq!(icon(1 << 31, 2, 0), Some(Broken::TooLarge));
     }
 
     #[test]
@@ -639,7 +716,7 @@ mod tests {
             Err(Broken::Short)
         );
         assert_eq!(FromPage::parse(&[4, 0]), Err(Broken::Long));
-        assert_eq!(FromPage::parse(&[7]), Err(Broken::Value));
+        assert_eq!(FromPage::parse(&[8]), Err(Broken::Value));
         assert_eq!(FromPage::parse(&[]), Err(Broken::Short));
         assert_eq!(
             FromPage::parse(&[3, 1, 0, 0, 0, 0xff]),

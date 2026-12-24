@@ -10,9 +10,11 @@ use super::input::{Drag, Over};
 use super::view::{GROUND, pixel};
 use super::{Action, App, Inner, Overlay};
 use crate::tabs::Tab;
+use fang_image::Image;
 use fang_ui::motion::{BUTTON_GLOW, Curve, FADE, FADE_AWAY, SWITCH, Slide, TAB, TAB_GLOW};
 use fang_ui::{Closing, Element, Hit, Look, STRIP_HEIGHT, TabView};
 use std::mem::{Discriminant, discriminant};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How much of the window has to be drawn again.
@@ -29,6 +31,7 @@ struct Placed {
     x: Slide,
     width: Slide,
     title: Box<str>,
+    icon: Option<Rc<Image>>,
     pinned: bool,
     active: bool,
 }
@@ -131,6 +134,7 @@ impl Motion {
             tab: TabView {
                 title: &tab.title,
                 loading: false,
+                icon: tab.icon.as_deref(),
                 pinned: tab.pinned,
             },
             x: tab.x.at(now),
@@ -451,6 +455,7 @@ impl App {
                     x: Slide::resting(slot.x, now),
                     width: Slide::resting(if jump { slot.width } else { 0.0 }, now),
                     title: title.into(),
+                    icon: None,
                     pinned: tab.pinned,
                     active,
                 },
@@ -464,6 +469,7 @@ impl App {
             if *placed.title != *title {
                 placed.title = title.into();
             }
+            placed.icon = self.tab_icon(tab).cloned();
             (placed.pinned, placed.active) = (tab.pinned, active);
             tabs.push(placed);
         }

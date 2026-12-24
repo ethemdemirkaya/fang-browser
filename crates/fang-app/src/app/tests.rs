@@ -1,6 +1,8 @@
 //! Uses the browser like a person would, but without a window. With `FANG_SHOTS` set to a folder,
 //! pictures of what it looks like are saved there.
 
+mod address_bar;
+
 use super::*;
 use crate::test::{TempDir, answer, serve, serve_pieces};
 use fang_paint::Canvas;
@@ -83,7 +85,10 @@ impl Browser {
             "Escape" => Some(NamedKey::Escape),
             "Tab" => Some(NamedKey::Tab),
             "Delete" => Some(NamedKey::Delete),
+            "Backspace" => Some(NamedKey::Backspace),
             "Down" => Some(NamedKey::ArrowDown),
+            "Up" => Some(NamedKey::ArrowUp),
+            "Right" => Some(NamedKey::ArrowRight),
             "End" => Some(NamedKey::End),
             "PageDown" => Some(NamedKey::PageDown),
             "F3" => Some(NamedKey::F3),
@@ -130,7 +135,9 @@ impl Browser {
             Look::Text { text: label, .. }
             | Look::Button { label, .. }
             | Look::Check { label, .. }
+            | Look::Choice { label, .. }
             | Look::Item { label, .. } => label == wanted,
+            Look::Marked { text, .. } => *text == wanted,
             _ => false,
         };
         let middle =
@@ -241,14 +248,19 @@ fn remembers_typed_visits_and_titles() {
 }
 
 impl Browser {
-    /// Looks with the mouse for a link of the page, and clicks it.
     fn click_link(&mut self, part: &str) {
+        let place = self.move_to_link(part);
+        self.click(place, Button::Left);
+    }
+
+    /// Looks with the mouse for a link of the page.
+    fn move_to_link(&mut self, part: &str) -> (f32, f32) {
         for y in (self.app.top() as u16..self.app.size.1 as u16).step_by(4) {
             self.app.mouse_moved(12.0, y.into());
             self.app.show_page(LONG);
             let link = self.app.link();
             if link.is_some_and(|link| link.as_str().contains(part)) {
-                return self.click((12.0, y.into()), Button::Left);
+                return (12.0, y.into());
             }
         }
         panic!("no link to {part}");

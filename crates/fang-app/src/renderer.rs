@@ -5,11 +5,13 @@
 
 use crate::content::{Assembly, Content, Step};
 use crate::find::{self, Match};
+use data_url::DataUrl;
 use fang_css::Viewport;
+use fang_image::Limits;
 use fang_layout::Page;
 use fang_net::Url;
 use fang_sandbox::message::{
-    Found, FromPage, Go, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
+    Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::{Canvas, lock_down, pipes};
 use fang_text::Fonts;
@@ -21,6 +23,14 @@ use std::time::{Duration, Instant};
 /// Pictures that arrive within this time are shown together, because each new size can
 /// move the whole page.
 const GATHER: Duration = Duration::from_millis(200);
+
+/// An icon is small, so a large picture in its place is not worth the time.
+const ICON_LIMITS: Limits = Limits {
+    max_width: 2048,
+    max_height: 2048,
+    max_pixels: 2048 * 2048,
+    max_bytes: 16 << 20,
+};
 
 /// Runs as a page process. `read` and `write` are the arguments of `fang_sandbox::start`.
 pub fn main(read: &str, write: &str, locked: bool) -> io::Result<()> {
@@ -169,6 +179,10 @@ impl<W: Write> Renderer<W> {
                         self.gather.get_or_insert(now + GATHER);
                     }
                 }
+                Some((Wanted::Icon, _)) => {
+                    let icon = body.and_then(|bytes| icon(&bytes));
+                    self.tell(&FromPage::Icon(icon))?;
+                }
                 None => {}
             },
             ToPage::Show {
@@ -277,6 +291,7 @@ impl<W: Write> Renderer<W> {
                 height: finite(layout.height),
             })?;
         }
+        let icon = new.icon.take();
         if new.complete {
             self.assembly = None;
         } else if let Some(assembly) = &mut self.assembly {
@@ -286,7 +301,16 @@ impl<W: Write> Renderer<W> {
         self.layout = Some(layout);
         self.painted = None;
         self.find.iter_mut().for_each(|find| find.old = true);
-        Ok(())
+        match icon {
+            Some(url) if url.scheme() == "data" => {
+                let file = DataUrl::process(url.as_str()).ok();
+                let bytes = file.and_then(|file| Some(file.decode_to_vec().ok()?.0));
+                let icon = bytes.and_then(|bytes| self::icon(&bytes));
+                self.tell(&FromPage::Icon(icon))
+            }
+            Some(url) => self.ask(Wanted::Icon, url),
+            None => Ok(()),
+        }
     }
 
     fn ask(&mut self, kind: Wanted, url: Url) -> io::Result<()> {
@@ -406,6 +430,16 @@ impl<W: Write> Renderer<W> {
             link,
         })
     }
+}
+
+/// The picture of a site in the size that the browser process wants.
+fn icon(bytes: &[u8]) -> Option<Icon> {
+    let image = fang_image::decode(bytes, Some((ICON_SIDE, ICON_SIDE)), &ICON_LIMITS).ok()?;
+    Some(Icon {
+        width: image.width,
+        height: image.height,
+        pixels: image.pixels,
+    })
 }
 
 /// Strange styles can lead to heights that the protocol does not allow.

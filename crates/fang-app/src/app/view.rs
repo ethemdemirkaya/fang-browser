@@ -148,6 +148,7 @@ impl App {
             .map(|tab| TabView {
                 title: self.title(tab),
                 loading: tab.request.is_some(),
+                icon: self.tab_icon(tab).map(|icon| &**icon),
                 pinned: tab.pinned,
             })
             .collect();
@@ -156,6 +157,7 @@ impl App {
             .map(|mark| BarItem {
                 title: mark_title(mark),
                 folder: mark.url.is_none(),
+                icon: mark.url.as_ref().and_then(|url| self.site_icon(url)),
             })
             .collect();
         let now = self.motion.now();
@@ -179,6 +181,7 @@ impl App {
             spin: self.started.elapsed().as_secs_f32(),
             address: &self.address,
             editing: self.focus == Focus::Address,
+            engine: self.omnibox.engine_name(),
             placeholder: text.placeholder,
             not_secure: text.not_secure,
             security: match url.map(Url::scheme) {
@@ -218,7 +221,7 @@ impl App {
         })
     }
 
-    /// Notices and the find bar.
+    /// Notices, the find bar, and what is under the address bar.
     fn base_panels(&self) -> Panel<'_> {
         let mut panel = Panel::default();
         let text = strings();
@@ -253,6 +256,7 @@ impl App {
             }
         }
         self.find_panel(self.top(), &mut panel);
+        self.suggestion_panel(&mut panel);
         panel
     }
 
@@ -266,6 +270,8 @@ impl App {
             Overlay::Clear(dialog) => self.clear_panel(dialog, &mut panel),
             Overlay::Close(dialog) => self.close_panel(dialog, &mut panel),
             Overlay::DeleteFolder(_, count) => self.delete_folder_panel(*count, &mut panel),
+            Overlay::Site(bubble) => self.site_panel(bubble, &mut panel),
+            Overlay::Engine(dialog) => self.engine_panel(dialog, &mut panel),
         }
         panel.elements
     }

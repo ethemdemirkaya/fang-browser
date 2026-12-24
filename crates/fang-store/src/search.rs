@@ -130,20 +130,26 @@ impl Engines {
         self.list.iter().find(|engine| engine.keyword == word)
     }
 
-    /// The address to open for a search typed in the address bar.
-    pub fn search(&self, text: &str) -> String {
+    /// The engine for a search typed in the address bar, and the words for it.
+    pub fn pick<'a>(&self, text: &'a str) -> (&SearchEngine, &'a str) {
         let text = text.trim();
         if let Some((first, words)) = text.split_once(char::is_whitespace) {
             if let Some(engine) = self.by_keyword(first) {
-                return engine.search(words);
+                return (engine, words.trim());
             }
             // Brave Search knows thousands of these shortcuts to other sites, others may not.
             let bang = first.strip_prefix('!');
             if bang.is_some_and(|name| name.starts_with(char::is_alphanumeric)) {
-                return BUILT_IN_ENGINES[0].search(text);
+                return (&BUILT_IN_ENGINES[0], text);
             }
         }
-        self.default_engine().search(text)
+        (self.default_engine(), text)
+    }
+
+    /// The address to open for a search typed in the address bar.
+    pub fn search(&self, text: &str) -> String {
+        let (engine, words) = self.pick(text);
+        engine.search(words)
     }
 }
 

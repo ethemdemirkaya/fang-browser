@@ -1,8 +1,8 @@
 //! Connects the network client with the shields.
 
 use fang_net::{
-    CacheMode, Cancel, Client, Config, Cookie, Error, Guard, Kind, Partial, Request, Response,
-    SameSite, Url, Verdict,
+    CacheMode, Cancel, Certificate, Client, Config, Cookie, Error, Guard, Kind, Partial, Request,
+    Response, SameSite, Site, Url, Verdict,
 };
 use fang_shields::{Decision, LISTS, Shields};
 use fang_store::Time;
@@ -16,6 +16,9 @@ const LIST_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 
 /// Files of visited sites on disk, in bytes.
 const CACHE: usize = 256 << 20;
+
+const MAX_ICON: u64 = 1 << 20;
+const MAX_PHRASES: u64 = 64 << 10;
 
 /// Shared by all tabs.
 static SHARED: LazyLock<Loader> = LazyLock::new(|| {
@@ -176,6 +179,53 @@ impl Loader {
         })
     }
 
+    /// Loads the icon of the page `top`. If another site has it, that one learns no more than
+    /// from any other picture on the page, and gets no cookies.
+    pub fn icon(
+        &self,
+        url: Url,
+        top: &Url,
+        cancel: &Cancel,
+        cache: CacheMode,
+    ) -> Result<Response, Error> {
+        self.client.send(&Request {
+            credentials: Site::of(&url) == Site::of(top),
+            cache,
+            max_body: Some(MAX_ICON),
+            cancel: cancel.clone(),
+            ..Request::resource(Kind::Image, url, top)
+        })
+    }
+
+    /// Asks a search engine for suggestions. It learns the text in the address, but gets no
+    /// cookies, and nothing of it is kept on the disk.
+    pub fn phrases(&self, url: Url, cancel: &Cancel) -> Option<Vec<u8>> {
+        let response = self.client.send(&Request {
+            kind: Kind::Fetch,
+            credentials: false,
+            cache: CacheMode::Off,
+            max_body: Some(MAX_PHRASES),
+            timeout: Duration::from_secs(5),
+            cancel: cancel.clone(),
+            ..Request::page(url)
+        });
+        let response = response.ok().filter(|response| response.status == 200)?;
+        Some(response.body)
+    }
+
+    /// Opens the connection for a page that will probably be opened next. `from` is the page
+    /// with the link. Nothing is sent to the site yet.
+    pub fn preconnect(&self, url: &Url, from: Option<&Url>) {
+        // Tests use made-up sites, and only talk to this computer.
+        if cfg!(test) && url.host_str() != Some("127.0.0.1") {
+            return;
+        }
+        self.client.preconnect(&match from {
+            Some(from) => Request::link(url.clone(), from),
+            None => Request::page(url.clone()),
+        });
+    }
+
     /// A style sheet that hides the empty places of blocked ads.
     pub fn hiding_css<'a>(
         &self,
@@ -228,6 +278,20 @@ impl Loader {
             let _ = replace_file(file, &data);
         }
         self.client.close_idle();
+    }
+
+    pub fn certificate(&self, url: &Url) -> Option<Certificate> {
+        self.client.certificate(url)
+    }
+
+    /// How many cookies [`Self::forget_cookies`] would delete.
+    pub fn count_cookies(&self, url: &Url) -> usize {
+        self.client.cookies().count_site(url)
+    }
+
+    /// Deletes the cookies of a site, and those of others on its pages.
+    pub fn forget_cookies(&self, url: &Url) {
+        self.client.cookies().clear_site(url);
     }
 
     /// The cookies that outlive the session.
@@ -309,11 +373,15 @@ impl Loader {
     }
 
     pub fn add_cookie(&self, name: &str) {
+        self.add_cookie_for("a.test", name);
+    }
+
+    pub fn add_cookie_for(&self, domain: &str, name: &str) {
         let now = fang_store::now() as u64 / 1000;
         self.client.cookies().import([Cookie {
             name: name.into(),
             value: "1".into(),
-            domain: "a.test".into(),
+            domain: domain.into(),
             host_only: false,
             path: "/".into(),
             secure: true,

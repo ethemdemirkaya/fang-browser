@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 /// A temporary folder that is removed at the end of the test.
 pub struct TempDir(PathBuf);
@@ -37,49 +38,74 @@ impl Drop for TempDir {
     }
 }
 
+const NO_ICON: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
 /// Serves pages on this computer until the test ends. `answer` gets the path and returns HTML,
 /// or an address to redirect to if it starts with `>`. The cache may keep answers with `!` in
-/// front. Returns the address without a last slash.
+/// front. Nothing is at `/favicon.ico`. Returns the address without a last slash.
 pub fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
+    let answer = Arc::new(Mutex::new(answer));
+    // One thread each, because the browser opens some connections before it needs them.
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut request = Vec::new();
-            let mut byte = [0];
-            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                request.push(byte[0]);
-            }
-            let request = String::from_utf8_lossy(&request);
-            let body = answer(request.split(' ').nth(1).unwrap_or(""));
-            let (cache, body) = match body.strip_prefix('!') {
-                Some(body) => ("max-age=1000", body),
-                None => ("no-store", &*body),
-            };
-            let head = match body.strip_prefix('>') {
-                Some(to) => format!("302 Found\r\nLocation: {to}"),
-                None => "200 OK\r\nContent-Type: text/html; charset=utf-8".into(),
-            };
-            let length = body.len();
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {head}\r\nCache-Control: {cache}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-            );
+            let (mut stream, answer) = (stream.unwrap(), answer.clone());
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split(' ').nth(1).unwrap_or("");
+                // Every page asks for this one, which would only be in the way.
+                if path == "/favicon.ico" {
+                    let _ = stream.write_all(NO_ICON);
+                    return;
+                }
+                if path.is_empty() {
+                    return;
+                }
+                let body = answer.lock().unwrap()(path);
+                let (cache, body) = match body.strip_prefix('!') {
+                    Some(body) => ("max-age=1000", body),
+                    None => ("no-store", &*body),
+                };
+                let head = match body.strip_prefix('>') {
+                    Some(to) => format!("302 Found\r\nLocation: {to}"),
+                    None if body.starts_with("<svg") => {
+                        "200 OK\r\nContent-Type: image/svg+xml".to_owned()
+                    }
+                    None => "200 OK\r\nContent-Type: text/html; charset=utf-8".into(),
+                };
+                let length = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nCache-Control: {cache}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+            });
         }
     });
     address
 }
 
 /// Answers every request with the next answer, which are pieces. Waits for a signal before
-/// every piece but the first.
+/// every piece but the first. Requests for the icon do not count.
 pub fn serve_pieces(answers: Vec<Vec<Vec<u8>>>, next: Receiver<()>) -> Url {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     std::thread::spawn(move || {
         for pieces in answers {
-            let (mut stream, _) = server.accept().unwrap();
-            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let mut stream = loop {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = [0; 4096];
+                let length = stream.read(&mut request).unwrap();
+                if !request[..length].starts_with(b"GET /favicon.ico ") {
+                    break stream;
+                }
+                let _ = stream.write_all(NO_ICON);
+            };
             for (index, piece) in pieces.iter().enumerate() {
                 if index > 0 && next.recv().is_err() {
                     return;

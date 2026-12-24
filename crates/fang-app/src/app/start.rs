@@ -1,5 +1,6 @@
 //! The page of an empty tab: a drawing, the time, a search field and the sites that are used most.
 
+use super::omnibox::Target;
 use super::options::Chapter;
 use super::view::{Panel, rect};
 use super::{Action, App, Focus, Inner};
@@ -8,10 +9,11 @@ use crate::loader::Loader;
 use crate::place::Place;
 use crate::profile::Backdrop;
 use crate::strings::strings;
-use crate::tabs::typed_address;
 use fang_css::Color;
+use fang_image::Image;
+use fang_layout::Rect;
 use fang_paint::{Canvas, Flat};
-use fang_store::{Time, TopSite, now};
+use fang_store::{Time, TopSite, icon_site, now};
 use fang_ui::{Look, TextField, Type, icons, text_width};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -42,7 +44,8 @@ const SAVED_PER_REQUEST: u64 = 50;
 #[derive(Default)]
 pub struct StartPage {
     pub search: TextField,
-    sites: Vec<TopSite>,
+    /// The sites that are used most, and their icons.
+    sites: Vec<(TopSite, Option<Image>)>,
     /// Local time minus UTC, once it is known.
     offset: Option<Time>,
 }
@@ -98,6 +101,7 @@ fn tile_color(host: &str) -> Color {
 impl App {
     pub fn read_start(&mut self) {
         let sites = self.settings.sites;
+        let side = self.large_icon_side();
         self.worker.ask(
             move |store| {
                 let time = now();
@@ -106,6 +110,9 @@ impl App {
                 } else {
                     Vec::new()
                 };
+                let icons = sites.iter().map(|site| icon_site(&site.url)).collect();
+                let icons = super::icons::read(store, icons, side)?.into_iter();
+                let sites: Vec<_> = sites.into_iter().zip(icons.map(|(_, icon)| icon)).collect();
                 Ok((sites, store.local_time(time)? - time))
             },
             |app, (sites, offset)| {
@@ -129,7 +136,7 @@ impl App {
 
     pub fn open_site(&mut self, index: usize, new_tab: bool) {
         if let Some(Inner::Start(page)) = &self.inner
-            && let Some(site) = page.sites.get(index)
+            && let Some((site, _)) = page.sites.get(index)
         {
             let url = site.url.clone();
             self.open_saved(&url, new_tab);
@@ -140,7 +147,7 @@ impl App {
         if let Some(Inner::Start(page)) = &mut self.inner
             && index < page.sites.len()
         {
-            let site = page.sites.remove(index);
+            let (site, _) = page.sites.remove(index);
             self.worker
                 .run(move |store| store.hide_top_site(&site.host));
             self.read_start();
@@ -149,43 +156,57 @@ impl App {
 
     /// Searches for the text in the field of the page, or opens it if it is an address.
     pub fn start_search(&mut self) {
-        let Some(Inner::Start(page)) = &self.inner else {
-            return;
-        };
-        let text = page.search.text();
-        let own = Place::typed(text.trim()).map(Place::url);
-        if let Some(url) = own.or_else(|| typed_address(text)) {
-            self.go(url, None, true);
+        if matches!(self.inner, Some(Inner::Start(_))) {
+            self.focus = Focus::Search;
+            self.enter_address(Target::Here, false);
         }
+    }
+
+    /// The search field, if there is room for it, and where the next things can start.
+    fn start_field(&self, page: &StartPage) -> (Option<Rect>, f32) {
+        let view = self.viewport();
+        let numbers = self.settings.numbers && view.width > 800.0;
+        let clock = self.settings.clock && page.offset.is_some();
+        let top: f32 = if numbers || clock { 92.0 } else { 24.0 };
+        let width = (view.width - 2.0 * EDGE).min(600.0);
+        let y = top.max((view.height * 0.24).min(view.height - 330.0));
+        let field = rect((view.width - width) / 2.0, y, width, 48.0);
+        ((y + 48.0 < view.height).then_some(field), y + 48.0)
+    }
+
+    /// The search field in logical pixels of the window, for the suggestions under it.
+    pub fn start_field_in_window(&self, page: &StartPage) -> Option<Rect> {
+        let field = self.start_field(page).0?;
+        let zoom = self.zoom();
+        let y = self.top() + field.y * zoom;
+        Some(rect(
+            field.x * zoom,
+            y,
+            field.width * zoom,
+            field.height * zoom,
+        ))
     }
 
     pub fn start_panel<'a>(&'a self, page: &'a StartPage, panel: &mut Panel<'a>) {
         let view = self.viewport();
-        let wide = view.width > 800.0;
-        let mut top: f32 = 24.0;
-        if self.settings.numbers && wide {
+        if self.settings.numbers && view.width > 800.0 {
             self.numbers(panel);
-            top = 92.0;
         }
         if self.settings.clock
             && let Some(offset) = page.offset
         {
             self.clock(now() + offset, panel);
-            top = 92.0;
         }
 
-        let text = strings();
-        let width = (view.width - 2.0 * EDGE).min(600.0);
-        let x = (view.width - width) / 2.0;
-        let y = top.max((view.height * 0.24).min(view.height - 330.0));
-        if y + 48.0 < view.height {
-            let field = rect(x, y, width, 48.0);
-            let (search, now) = (&page.search, self.focus);
-            panel.field(field, search, text.search_web, Focus::Search, now);
-            let button = rect(x + width - 42.0, y + 8.0, 32.0, 32.0);
+        let (field, end) = self.start_field(page);
+        if let Some(field) = field {
+            let engine = self.omnibox.engine_name().filter(|_| self.is_typing());
+            let hint = engine.unwrap_or(strings().search_web);
+            panel.field(field, &page.search, hint, Focus::Search, self.focus);
+            let button = rect(field.x + field.width - 42.0, field.y + 8.0, 32.0, 32.0);
             panel.icon(button, icons::SEARCH, 0, Action::StartSearch);
         }
-        let y = y + 48.0 + 28.0;
+        let y = end + 28.0;
         if y + TILE.1 < view.height {
             self.tiles(page, y, panel);
         }
@@ -229,7 +250,7 @@ impl App {
         let room = ((view - 2.0 * EDGE) / TILE.0).max(1.0) as usize;
         let count = page.sites.len().min(room);
         let left = (view - count as f32 * TILE.0) / 2.0;
-        for (index, site) in page.sites.iter().take(count).enumerate() {
+        for (index, (site, icon)) in page.sites.iter().take(count).enumerate() {
             let x = left + index as f32 * TILE.0;
             let title = if site.title.is_empty() {
                 &site.host
@@ -237,6 +258,7 @@ impl App {
                 &site.title
             };
             let look = Look::Tile {
+                icon: icon.as_ref(),
                 letter: site
                     .host
                     .chars()

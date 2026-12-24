@@ -148,6 +148,7 @@ fn screenshot(dir: Option<PathBuf>, url: Url, file: &str) -> Result<(), Box<dyn 
         from: None,
         reload: Reload::Nothing,
         look,
+        icon: None,
     };
     let _loading = page::load(1, order, notify);
     let end = Instant::now() + SCREENSHOT_TIME;

@@ -12,9 +12,10 @@ use crate::tabs::is_web;
 use fang_image::Format;
 use fang_net::{CacheMode, Cancel, Kind, Response, Url};
 use fang_sandbox::message::{
-    Found, FromPage, Go, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
+    Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::{Frame, Mode, Process};
+use fang_store::icon_site;
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +107,8 @@ pub struct Order {
     pub reload: Reload,
     /// How the page will be shown.
     pub look: Look,
+    /// A site and the address of its icon, if the tab has it already. It is not loaded again.
+    pub icon: Option<(String, Url)>,
 }
 
 /// How to reach a page process.
@@ -150,6 +153,14 @@ pub fn page_process(arguments: &[&str]) -> Option<io::Result<()>> {
     }
 }
 
+/// The picture of the site of a page.
+pub struct PageIcon {
+    /// `None` if it was in the page itself.
+    pub url: Option<Url>,
+    /// `None` if it cannot be shown.
+    pub picture: Option<Icon>,
+}
+
 /// What the page process has told so far. The threads write it, the window reads it.
 struct State {
     url: Url,
@@ -164,6 +175,7 @@ struct State {
     painted: bool,
     /// The page has to be painted again.
     changed: bool,
+    icon: Option<PageIcon>,
     /// The newest answer to a search, and its number.
     found: (u32, Found),
     problem: Option<Problem>,
@@ -287,6 +299,7 @@ fn load_with(
             waiting: 0,
             painted: false,
             changed: false,
+            icon: None,
             found: Default::default(),
             problem: None,
             reported: false,
@@ -307,7 +320,14 @@ fn load_with(
     };
     // The process starts while the server is still thinking, so it costs no time.
     let (serving, sender, cache) = (link.clone(), send.clone(), order.reload.files());
-    std::thread::spawn(move || serve(&serving, loader, cache, connect, sender, messages));
+    let known = order.icon.clone();
+    std::thread::spawn(move || {
+        let icons = Icons {
+            known,
+            ..Icons::default()
+        };
+        serve(&serving, loader, (cache, icons), connect, sender, messages);
+    });
     std::thread::spawn(move || {
         let mut feed = Feed {
             link: &link,
@@ -404,7 +424,7 @@ impl Feed<'_> {
 fn serve(
     link: &Arc<Link>,
     loader: &'static Loader,
-    cache: CacheMode,
+    (cache, icons): (CacheMode, Icons),
     connect: Connect,
     send: Sender<ToPage>,
     messages: mpsc::Receiver<ToPage>,
@@ -443,6 +463,7 @@ fn serve(
         to,
         asked: 0,
         names: 0,
+        icons,
         queue: Arc::default(),
     };
     while let Ok(message) = FromPage::receive(&mut from)
@@ -463,6 +484,17 @@ struct Queue {
     threads: usize,
 }
 
+/// The rules for the icon of a page: one request and one answer.
+#[derive(Default)]
+struct Icons {
+    /// See [`Order::icon`].
+    known: Option<(String, Url)>,
+    asked: Option<Url>,
+    answered: bool,
+    /// The tab keeps the icon that it has.
+    kept: bool,
+}
+
 /// Answers the messages of a page process.
 struct Files {
     link: Arc<Link>,
@@ -471,6 +503,7 @@ struct Files {
     to: Pipe,
     asked: usize,
     names: usize,
+    icons: Icons,
     queue: Arc<Mutex<Queue>>,
 }
 
@@ -485,7 +518,19 @@ impl Files {
                     return None;
                 }
                 // The network client checks the scheme, the port and mixed content.
-                self.load(id, kind, Url::parse(&url).ok()?);
+                let url = Url::parse(&url).ok()?;
+                if kind == Wanted::Icon {
+                    if self.icons.asked.replace(url.clone()).is_some() {
+                        return None;
+                    }
+                    let site = icon_site(self.link.state().url.as_str());
+                    if self.icons.known.take() == Some((site, url.clone())) {
+                        self.icons.kept = true;
+                        let (kind, body) = (String::new(), None);
+                        return send.send(ToPage::File { id, kind, body }).ok();
+                    }
+                }
+                self.load(id, kind, url);
             }
             FromPage::Names { classes, ids } => {
                 self.names += 1;
@@ -534,6 +579,16 @@ impl Files {
             FromPage::Found { number, found } => {
                 self.link.change(|state| state.found = (number, found));
             }
+            FromPage::Icon(picture) => {
+                if std::mem::replace(&mut self.icons.answered, true) {
+                    return None;
+                }
+                let url = self.icons.asked.clone();
+                if !self.icons.kept {
+                    let icon = PageIcon { url, picture };
+                    self.link.change(|state| state.icon = Some(icon));
+                }
+            }
         }
         Some(())
     }
@@ -576,11 +631,12 @@ fn fetch(
     cancel: &Cancel,
     cache: CacheMode,
 ) -> Option<(String, Vec<u8>)> {
-    let request = match kind {
-        Wanted::Style => Kind::Style,
-        Wanted::Image => Kind::Image,
+    let response = match kind {
+        Wanted::Style => loader.resource(Kind::Style, url, top, cancel, cache),
+        Wanted::Image => loader.resource(Kind::Image, url, top, cancel, cache),
+        Wanted::Icon => loader.icon(url, top, cancel, cache),
     };
-    let response = loader.resource(request, url, top, cancel, cache).ok()?;
+    let response = response.ok()?;
     may_have(kind, &response).then(|| {
         let kind = response.header("content-type").unwrap_or("").to_owned();
         (kind, response.body)
@@ -594,7 +650,7 @@ fn may_have(kind: Wanted, response: &Response) -> bool {
     response.status == 200
         && match kind {
             Wanted::Style => mime.is_none_or(|mime| mime == "text/css"),
-            Wanted::Image => match fang_image::sniff(&response.body) {
+            Wanted::Image | Wanted::Icon => match fang_image::sniff(&response.body) {
                 // Other pages can also contain "<svg".
                 Some(Format::Svg) => mime.is_some_and(|mime| mime == "image/svg+xml"),
                 format => format.is_some(),
@@ -616,6 +672,8 @@ pub struct Loaded {
     /// Pictures that the page process is still waiting for.
     pub waiting: u32,
     pub found: Found,
+    /// Comes once, after the page is complete.
+    pub icon: Option<PageIcon>,
     /// The person searched for something, and this is where it is.
     pub jump: Option<(f32, f32)>,
     /// There are new pixels, or something else is new. Kept until the window asks.
@@ -697,6 +755,7 @@ impl Loaded {
             link: None,
             waiting: 0,
             found: Found::default(),
+            icon: None,
             jump: None,
             painted: true,
             changed: true,
@@ -717,6 +776,9 @@ impl Loaded {
         self.height = state.height;
         self.link.clone_from(&state.link);
         self.waiting = state.waiting;
+        if let Some(icon) = state.icon.take() {
+            self.icon = Some(icon);
+        }
         side.answered = state.answered;
         self.painted |= std::mem::take(&mut state.painted);
         if std::mem::take(&mut state.changed) {

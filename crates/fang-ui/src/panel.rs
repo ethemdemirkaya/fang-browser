@@ -5,14 +5,21 @@ use crate::draw::{ACCENT, DIM, FIELD, ICON, Pen, SELECTION, TEXT, center, draw_f
 use crate::icons::Icon;
 use crate::{TextField, rect};
 use fang_css::{Color, Family};
+use fang_image::Image;
 use fang_layout::Rect;
 use fang_paint::{Canvas, Flat};
 use fang_text::{Font, Fonts};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Background of [`Look::Card`], for pictures that lie on one.
 pub const CARD: Color = Color::rgb(0x1f1f23);
+
+const CHOSEN: Color = Color {
+    a: 44,
+    ..Color::WHITE
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -45,8 +52,40 @@ impl Type {
     }
 }
 
+impl Type {
+    fn marked(self, bold: bool) -> Font {
+        let font = self.font();
+        Font {
+            bold: font.bold || bold,
+            ..font
+        }
+    }
+}
+
 pub fn text_width(fonts: &Fonts, kind: Type, text: &str) -> f32 {
     fonts.width(kind.font(), text)
+}
+
+/// The width of a [`Look::Marked`] text.
+pub fn marked_width(fonts: &Fonts, kind: Type, text: &str, marks: &[Range<usize>]) -> f32 {
+    let parts = parts(text, marks).map(|(part, bold)| fonts.width(kind.marked(bold), part));
+    parts.sum()
+}
+
+/// Splits text into the marked parts and what is between them.
+fn parts<'a>(text: &'a str, marks: &'a [Range<usize>]) -> impl Iterator<Item = (&'a str, bool)> {
+    let mut end = 0;
+    let marked = marks.iter().flat_map(move |mark| {
+        let before = end..mark.start;
+        end = mark.end;
+        [(before, false), (mark.clone(), true)]
+    });
+    let rest = marks.last().map_or(0, |mark| mark.end)..text.len();
+    marked
+        .chain([(rest, false)])
+        // Marks that do not fit the text are only a missing emphasis.
+        .filter_map(|(range, bold)| Some((text.get(range)?, bold)))
+        .filter(|(part, _)| !part.is_empty())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +111,22 @@ pub enum Look<'a> {
     Row,
     /// Nothing to see. Keeps the place of something that comes and goes.
     Blank,
+    /// A row that is chosen with the keyboard.
+    ChosenRow,
+    /// The icon of a site, or a globe.
+    Site(Option<&'a Image>),
+    /// Text in which some parts stand out, in the order they come.
+    Marked {
+        text: &'a str,
+        marks: &'a [Range<usize>],
+        kind: Type,
+        dim: bool,
+    },
+    /// One of several choices below each other.
+    Choice {
+        label: Cow<'a, str>,
+        on: bool,
+    },
     Text {
         text: Cow<'a, str>,
         kind: Type,
@@ -95,8 +150,9 @@ pub enum Look<'a> {
         label: Cow<'a, str>,
         chosen: bool,
     },
-    /// A site: a letter on a square, with a name below.
+    /// A site: its icon, or a letter if it has none, on a square with a name below.
     Tile {
+        icon: Option<&'a Image>,
         letter: char,
         color: Color,
         label: Cow<'a, str>,
@@ -223,6 +279,7 @@ fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
             }
         }
         Look::Tile {
+            icon,
             letter,
             color,
             label: text,
@@ -231,11 +288,17 @@ fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
                 pen.rounded(area, 10.0, lit(glow));
             }
             let square = rect(x + (area.width - 48.0) / 2.0, area.y + 10.0, 48.0, 48.0);
-            pen.rounded(square, 14.0, *color);
-            let font = Type::Number.font();
-            let letter = letter.to_string();
-            let left = x + (area.width - pen.fonts.width(font, &letter)) / 2.0;
-            pen.text(left, area.y + 43.0, &letter, font, ICON);
+            if icon.is_some() {
+                // Icons are made for bright tabs, so dark ones would vanish on a dark square.
+                pen.rounded(square, 14.0, Color::rgb(0xf1f0ee));
+                pen.site_icon(*icon, center(square), 32.0, DIM);
+            } else {
+                pen.rounded(square, 14.0, *color);
+                let font = Type::Number.font();
+                let letter = letter.to_string();
+                let left = x + (area.width - pen.fonts.width(font, &letter)) / 2.0;
+                pen.text(left, area.y + 43.0, &letter, font, ICON);
+            }
             let font = Type::Small.font();
             let text = fit(pen.fonts, font, text, area.width - 10.0);
             let left = x + (area.width - pen.fonts.width(font, &text)) / 2.0;
@@ -255,6 +318,44 @@ fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
                 pen.rounded(edge, 5.0, color);
             }
             pen.flat(flat, (x, area.y));
+        }
+        Look::ChosenRow => pen.rounded(area, 6.0, CHOSEN),
+        Look::Site(picture) => {
+            let size = area.width.min(area.height);
+            pen.site_icon(*picture, center(area), size, DIM);
+        }
+        Look::Marked {
+            text,
+            marks,
+            kind,
+            dim,
+        } => {
+            let color = if *dim { DIM } else { TEXT };
+            let mut left = x;
+            for (part, bold) in parts(text, marks) {
+                let font = kind.marked(bold);
+                let room = x + area.width - left;
+                let shown = fit(pen.fonts, font, part, room);
+                pen.text(left, middle + font.size * 0.35, &shown, font, color);
+                if shown != part {
+                    break;
+                }
+                left += pen.fonts.width(font, part);
+            }
+        }
+        Look::Choice { label: text, on } => {
+            let at = (x + 8.0, middle);
+            let circle = |size: f32| rect(at.0 - size / 2.0, at.1 - size / 2.0, size, size);
+            pen.rounded(circle(16.0), 8.0, if *on { SELECTION } else { DIM });
+            if !on {
+                pen.rounded(circle(13.0), 6.5, FIELD);
+            } else {
+                pen.rounded(circle(8.0), 4.0, TEXT);
+            }
+            if hover {
+                pen.rounded(circle(16.0), 8.0, lit(glow));
+            }
+            label(pen, x + 26.0, text, Type::Normal, area.width - 26.0, TEXT);
         }
         Look::Text { text, kind, dim } => {
             let color = if *dim { DIM } else { TEXT };
@@ -368,6 +469,13 @@ mod tests {
         let mut field = TextField::default();
         field.set("ışık ".repeat(20).as_str());
         field.select_all();
+        let long = "wide".repeat(100);
+        let picture = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+            complete: true,
+        };
         let looks = || {
             [
                 Look::Box,
@@ -390,6 +498,25 @@ mod tests {
                     text: "x".repeat(200).into(),
                     kind: Type::Normal,
                     color: Color::WHITE,
+                },
+                Look::Tile {
+                    icon: Some(&picture),
+                    letter: 'a',
+                    color: Color::WHITE,
+                    label: "a".into(),
+                },
+                Look::ChosenRow,
+                Look::Site(None),
+                Look::Site(Some(&picture)),
+                Look::Marked {
+                    text: &long,
+                    marks: &[0..5, 10..300],
+                    kind: Type::Normal,
+                    dim: false,
+                },
+                Look::Choice {
+                    label: "a".into(),
+                    on: true,
                 },
                 Look::Check {
                     label: "a".into(),
@@ -420,6 +547,28 @@ mod tests {
             let changed = pixels.iter().any(|pixel| *pixel != 0);
             assert!(changed || index == 1, "look {index} draws nothing");
         }
+    }
+
+    #[test]
+    fn splits_marked_text() {
+        let split = |marks: &[Range<usize>]| -> Vec<(String, bool)> {
+            let parts = parts("ışık ses", marks);
+            parts.map(|(part, bold)| (part.to_owned(), bold)).collect()
+        };
+        let part = |text: &str, bold| (text.to_owned(), bold);
+        assert_eq!(split(&[]), [part("ışık ses", false)]);
+        assert_eq!(
+            split(&[0..2, 8..11]),
+            [part("ı", true), part("şık ", false), part("ses", true)]
+        );
+        // Not at the border of a character.
+        assert_eq!(
+            split(std::slice::from_ref(&(1..2))),
+            [part("şık ses", false)]
+        );
+        let fonts = Fonts::new();
+        let bold = marked_width(&fonts, Type::Small, "abc", std::slice::from_ref(&(0..3)));
+        assert!(bold > text_width(&fonts, Type::Small, "abc"));
     }
 
     #[test]

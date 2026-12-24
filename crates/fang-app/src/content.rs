@@ -7,11 +7,13 @@ use fang_css::{Styles, Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_layout::Page;
 use fang_net::Url;
-use fang_sandbox::message::FromPage;
+use fang_sandbox::message::{FromPage, ICON_SIDE};
 use fang_text::Fonts;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+/// Longer addresses with the icon inside are ignored.
+const MAX_ICON_URL: usize = 256 << 10;
 const MAX_STYLESHEETS: usize = 32;
 /// A growing page is not laid out more often, because that takes most of the time.
 const BETWEEN_PARTS: Duration = Duration::from_millis(500);
@@ -22,6 +24,8 @@ pub struct Content {
     pub title: String,
     /// `false` while more of the page is arriving.
     pub complete: bool,
+    /// Where the picture of the site is. `None` while more of the page is arriving.
+    pub icon: Option<Url>,
     base: Url,
     doc: Document,
     css: Vec<String>,
@@ -194,6 +198,7 @@ struct Draft {
     base: Url,
     doc: Document,
     sheets: Vec<Sheet>,
+    icon: Option<Url>,
     complete: bool,
 }
 
@@ -206,7 +211,9 @@ impl Draft {
             .filter_map(|id| stylesheet(&doc, &base, id))
             .take(MAX_STYLESHEETS)
             .collect();
+        let icon = icon(&doc, &base, url).filter(|_| complete);
         Self {
+            icon,
             base,
             doc,
             sheets,
@@ -251,6 +258,7 @@ impl Draft {
         Content {
             title: title.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
             complete: self.complete,
+            icon: self.icon,
             pictures: Pictures::find(&self.doc, &self.base),
             base: self.base,
             doc: self.doc,
@@ -265,6 +273,32 @@ fn base(doc: &Document, url: &Url) -> Url {
         .and_then(|id| doc.element(id)?.attr("href"))
         .and_then(|href| url.join(href).ok())
         .unwrap_or_else(|| url.clone())
+}
+
+/// The icon that a page names, or else the usual place for one.
+fn icon(doc: &Document, base: &Url, page: &Url) -> Option<Url> {
+    let links = doc.ids().filter_map(|id| {
+        let link = doc.element(id).filter(|link| &*link.name == "link")?;
+        let mut rel = link.attr("rel")?.split_ascii_whitespace();
+        rel.find(|word| word.eq_ignore_ascii_case("icon"))?;
+        let href = link
+            .attr("href")
+            .filter(|href| href.len() <= MAX_ICON_URL)?;
+        let url = base.join(href.trim()).ok()?;
+        if !matches!(url.scheme(), "http" | "https" | "data") {
+            return None;
+        }
+        let sizes = link.attr("sizes").unwrap_or("").to_ascii_lowercase();
+        let side = sizes
+            .split_once('x')
+            .and_then(|(side, _)| side.parse().ok());
+        let side: u32 = side.unwrap_or(ICON_SIDE);
+        // The smallest one that is large enough, or else the largest.
+        let small = side < ICON_SIDE;
+        Some(((small, side.abs_diff(ICON_SIDE)), url))
+    });
+    let named = links.min_by_key(|(rank, _)| *rank).map(|(_, url)| url);
+    named.or_else(|| page.join("/favicon.ico").ok())
 }
 
 fn escape(text: &str) -> String {
@@ -502,6 +536,34 @@ mod tests {
             content.doc.text(content.doc.root()),
             "<title>x</title>&amp;"
         );
+    }
+
+    #[test]
+    fn finds_the_best_icon() {
+        let find = |html: &str| {
+            let content = content("text/html", html.as_bytes());
+            content.icon.map(String::from).unwrap()
+        };
+        let usual = "https://a.test/favicon.ico";
+        assert_eq!(find("<p>x"), usual);
+        for other in [
+            "<link rel=apple-touch-icon href=/a.png>",
+            "<link rel=mask-icon href=/a.svg>",
+            "<link rel=icon href='file:///C:/x.ico'>",
+            "<link rel=icon href='javascript:x'>",
+            "<link rel=icon>",
+        ] {
+            assert_eq!(find(other), usual, "{other}");
+        }
+        assert_eq!(
+            find("<link rel='SHORTCUT Icon' href=i.ico>"),
+            "https://a.test/b/i.ico"
+        );
+        let sizes = "<link rel=icon sizes=16x16 href=/16><link rel=icon sizes=192x192 href=/192>
+                     <link rel=icon sizes=48X48 href=//cdn.test/48>";
+        assert_eq!(find(sizes), "https://cdn.test/48");
+        let small = "<link rel=icon sizes=8x8 href=/8><link rel=icon sizes=16x16 href=/16>";
+        assert_eq!(find(small), "https://a.test/16");
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Open tabs and where they have been. Knows nothing about windows or drawing.
 
+use crate::app::TabIcon;
 use crate::page::{Loaded, Loading};
 use crate::place::Place;
 use fang_net::{Url, parse_address};
 
-const SEARCH: &str = "https://search.brave.com/search";
 const MAX_CLOSED: usize = 25;
 const ZOOM_STEPS: [u32; 15] = [
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 200, 300, 400, 500,
@@ -53,6 +53,7 @@ pub struct Tab {
     pub pinned: bool,
     /// Which drawing an empty tab shows, if they take turns.
     pub drawing: Option<usize>,
+    pub icon: Option<TabIcon>,
     /// Title from the last time, until the page is loaded.
     old_title: Box<str>,
     /// Counts up each time a tab is shown.
@@ -494,12 +495,9 @@ impl Tabs {
     }
 }
 
-/// Turns typed text into an address: either the address itself or a search.
+/// The address that a person typed. `None` if the text is rather meant as a search.
 pub fn typed_address(text: &str) -> Option<Url> {
     let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
     if let Some(place) = Place::typed(text) {
         return Some(place.url());
     }
@@ -517,7 +515,7 @@ pub fn typed_address(text: &str) -> Option<Url> {
             return Some(url);
         }
     }
-    Url::parse_with_params(SEARCH, [("q", text)]).ok()
+    None
 }
 
 fn host(text: &str) -> &str {
@@ -598,18 +596,10 @@ mod tests {
             "hi.",
             "file:///C:/x",
             "fang://nothing",
+            "  ",
         ] {
-            assert_eq!(
-                typed_address(search).unwrap().host_str(),
-                Some("search.brave.com"),
-                "{search}"
-            );
+            assert_eq!(typed_address(search), None, "{search}");
         }
-        check(
-            "ışık & ses",
-            "https://search.brave.com/search?q=%C4%B1%C5%9F%C4%B1k+%26+ses",
-        );
-        assert_eq!(typed_address("  "), None);
     }
 
     #[test]
