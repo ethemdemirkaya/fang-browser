@@ -1,0 +1,1049 @@
+//! What the browser does, apart from talking to Windows: `window.rs` passes on what happens to
+//! the window, and tests can do the same without one.
+
+mod clear;
+mod find;
+mod history;
+mod input;
+mod marks;
+mod options;
+mod popup;
+#[cfg(test)]
+mod tests;
+mod view;
+
+use crate::loader::Loader;
+use crate::page::{self, Loaded, Reload};
+use crate::pictures::{Files, download};
+use crate::place::Place;
+use crate::profile::{BarMode, Profile, Settings, Trouble, Worker, clear_on_exit, erased};
+use crate::strings::strings;
+use crate::tabs::{Tab, Tabs, is_web, shown_address, zoom_step};
+use clear::{ClearDialog, CloseDialog, Closing};
+use fang_css::Viewport;
+use fang_net::Url;
+use fang_store::{Bookmark, keys, now};
+use fang_text::Fonts;
+use fang_ui::{Hit, TextField};
+use find::FindBar;
+use history::HistoryPage;
+pub use input::Button;
+use input::{Drag, Over};
+use marks::{Editor, MarksPage};
+use popup::Popup;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::keyboard::ModifiersState;
+use winit::window::{Fullscreen, Window};
+
+/// How long after a change the open tabs are saved. Nothing is written while nothing changes.
+const SAVE_DELAY: Duration = Duration::from_secs(5);
+/// Old history is deleted at the start and then after this time.
+const EXPIRE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Passes events to the thread of the interface, from any thread.
+pub type SendEvent = Arc<dyn Fn(Event) + Send + Sync>;
+
+pub enum Event {
+    /// A page, or what has arrived of it so far, and the number of its request.
+    Loaded(u64, Box<Loaded>),
+    /// Pictures for the page that came with this request.
+    Pictures(u64, Files),
+    /// Fang was started again, maybe with an address.
+    Open(Option<Url>),
+    /// Work on another thread is done; this puts the result to use.
+    Answer(Box<dyn FnOnce(&mut App) + Send>),
+    Trouble(Trouble),
+}
+
+/// Everything that a click, menu or key can do. Pages from the web cannot create these.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    NewTab,
+    ReopenTab,
+    CloseTab(usize),
+    CloseOthers(usize),
+    CloseRight(usize),
+    Duplicate(usize),
+    Pin(usize),
+    ReloadTab(usize, Reload),
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FullScreen,
+    Find,
+    FindNext(bool),
+    MatchCase,
+    CloseFind,
+    Show(Place),
+    /// Adds the page to the bookmarks, or edits its bookmark.
+    Bookmark,
+    ToggleBar,
+    /// Opens a bookmark or shows what is in a folder.
+    OpenMark(i64),
+    OpenMarkInTab(i64),
+    OpenFolder(i64),
+    EditMark(i64),
+    DeleteMark(i64),
+    MoveMark(i64, bool),
+    ChooseFolder,
+    MoveToFolder(i64),
+    SaveMark,
+    EnterFolder(i64),
+    AddFolder,
+    Import,
+    Export,
+    OpenVisit(i64),
+    OpenVisitInTab(i64),
+    DeleteVisit(i64),
+    MoreFromSite(i64),
+    ClearData,
+    ClearRange(usize),
+    ClearHistory,
+    ClearSites,
+    ClearCookies,
+    AlwaysAsk,
+    Set(Settings),
+    /// Does what the dialog asks about.
+    Confirm,
+    /// Closes the menu, bubble or dialog without doing anything.
+    Cancel,
+    /// Agrees to what a notice offers.
+    Accept(usize),
+    Dismiss(usize),
+    Focus(Focus),
+    Exit,
+}
+
+/// Where typed text goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Page,
+    Address,
+    Find,
+    /// Search field of one of the browser's own pages.
+    Search,
+    /// Name and address in the bubble of a bookmark.
+    Name,
+    Link,
+}
+
+/// What is shown above everything else. There is only one at a time.
+enum Overlay {
+    None,
+    Popup(Popup),
+    Editor(Editor),
+    Clear(ClearDialog),
+    Close(CloseDialog),
+    /// Asks before deleting a folder of bookmarks with this many things in it.
+    DeleteFolder(i64, usize),
+}
+
+/// The content of one of the browser's own pages. It only exists while it is visible.
+enum Inner {
+    History(HistoryPage),
+    Bookmarks(MarksPage),
+    Settings,
+}
+
+impl Inner {
+    fn place(&self) -> Place {
+        match self {
+            Self::History(_) => Place::History,
+            Self::Bookmarks(_) => Place::Bookmarks,
+            Self::Settings => Place::Settings,
+        }
+    }
+}
+
+/// A line under the toolbar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Notice {
+    Text(String),
+    /// Offers the tabs from before a crash.
+    Restore,
+}
+
+/// Position and size of the window in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+pub struct App {
+    /// Missing in tests.
+    pub window: Option<Rc<Window>>,
+    /// Size of the window in logical pixels.
+    size: (f32, f32),
+    /// The window as it is when neither maximized nor full screen.
+    pub bounds: Option<Bounds>,
+    send: SendEvent,
+    worker: Worker,
+    fonts: Fonts,
+    tabs: Tabs,
+    requests: u64,
+    settings: Settings,
+    /// Zoom in percent by host.
+    zooms: HashMap<String, u32>,
+    bar: Vec<Bookmark>,
+    /// Whether the folder for other bookmarks has something in it.
+    has_other: bool,
+    /// The address that was last looked up in the bookmarks, and its bookmark.
+    marked: (Option<Url>, Option<i64>),
+    address: TextField,
+    focus: Focus,
+    find: Option<FindBar>,
+    overlay: Overlay,
+    inner: Option<Inner>,
+    notices: Vec<Notice>,
+    /// Windows from before a crash that the person can still get back. They are saved again
+    /// with the open tabs, so that a second crash does not lose them.
+    offer: Vec<fang_store::Window>,
+    over: Over,
+    mouse: (f32, f32),
+    drag: Drag,
+    last_click: Option<(Instant, (f32, f32))>,
+    modifiers: ModifiersState,
+    full_screen: bool,
+    /// Shows tabs and toolbar over a full screen page.
+    reveal: bool,
+    save_at: Option<Instant>,
+    expired: Instant,
+    started: Instant,
+    recovering: bool,
+    quit: bool,
+}
+
+fn tab_from(saved: &fang_store::Tab) -> Tab {
+    let url = Url::parse(&saved.url).ok();
+    let url = url.filter(|url| is_web(url) || Place::of(url).is_some());
+    Tab::restored(url, &saved.title, saved.scroll as f32, saved.pinned)
+}
+
+/// The tabs of all windows, and which one to show.
+fn tabs_from(windows: &[fang_store::Window]) -> (Vec<Tab>, usize) {
+    let tabs = windows.iter().flat_map(|window| &window.tabs);
+    let active = windows.first().map_or(0, |window| window.active);
+    (tabs.map(tab_from).collect(), active)
+}
+
+fn count_tabs(windows: &[fang_store::Window]) -> usize {
+    let tabs = windows.iter().flat_map(|window| &window.tabs);
+    tabs.filter(|tab| !tab.url.is_empty()).count()
+}
+
+impl App {
+    /// Starts with the tabs of the last time, if the settings want that, and `url`.
+    pub fn new(profile: Profile, url: Option<Url>, send: SendEvent) -> Self {
+        let Profile {
+            store,
+            settings,
+            zooms,
+            last,
+            crashes_again,
+            trouble,
+            ..
+        } = profile;
+        let bounds = last.windows.first().map(|window| Bounds {
+            x: window.x,
+            y: window.y,
+            width: window.width,
+            height: window.height,
+            maximized: window.maximized,
+        });
+        // Tabs that crash Fang at every start must not come back on their own.
+        let restore = settings.restore && !crashes_again;
+        let mut offer = Vec::new();
+        let mut tabs = if restore && !last.windows.is_empty() {
+            let (tabs, active) = tabs_from(&last.windows);
+            Tabs::restored(tabs, active)
+        } else {
+            if last.crashed && count_tabs(&last.windows) > 0 {
+                offer = last.windows;
+            }
+            Tabs::new(None)
+        };
+        let load = url.is_some();
+        if let Some(url) = url {
+            if tabs.list().len() == 1 && tabs.current().url().is_none() {
+                tabs = Tabs::new(Some(url));
+            } else {
+                tabs.open(Some(url), false);
+            }
+        }
+        let mut app = Self {
+            window: None,
+            size: (1100.0, 750.0),
+            bounds,
+            worker: Worker::new(store, send.clone()),
+            send,
+            fonts: Fonts::new(),
+            tabs,
+            requests: 0,
+            settings,
+            zooms,
+            bar: Vec::new(),
+            has_other: false,
+            marked: (None, None),
+            address: TextField::default(),
+            focus: Focus::Page,
+            find: None,
+            overlay: Overlay::None,
+            inner: None,
+            notices: Vec::new(),
+            offer,
+            over: Over::Nothing,
+            mouse: (-1.0, -1.0),
+            drag: Drag::None,
+            last_click: None,
+            modifiers: ModifiersState::empty(),
+            full_screen: false,
+            reveal: false,
+            save_at: None,
+            expired: Instant::now(),
+            started: Instant::now(),
+            recovering: last.crashed,
+            quit: false,
+        };
+        if !app.offer.is_empty() {
+            app.notices.push(Notice::Restore);
+        }
+        if let Some(trouble) = trouble {
+            app.trouble(&trouble);
+        }
+        app.worker.run(|store| store.expire_history(now()));
+        app.marks_changed();
+        if load {
+            app.load(app.tabs.active(), Some(false), Reload::Nothing);
+        }
+        app.shown_tab_changed();
+        app
+    }
+
+    fn redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// The window was moved or got another size.
+    pub fn window_changed(&mut self) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if window.is_minimized() == Some(true) {
+            return;
+        }
+        let size = window.inner_size();
+        if window.is_maximized() {
+            if let Some(bounds) = &mut self.bounds {
+                bounds.maximized = true;
+            }
+        } else if !self.full_screen
+            && let Ok(at) = window.outer_position()
+        {
+            self.bounds = Some(Bounds {
+                x: at.x,
+                y: at.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            });
+        }
+        let size = size.to_logical(window.scale_factor());
+        self.resized((size.width, size.height));
+        self.changed();
+    }
+
+    fn resized(&mut self, size: (f32, f32)) {
+        if size != self.size {
+            self.size = size;
+            self.relayout();
+        }
+        self.redraw();
+    }
+
+    /// Whether the window should close now. Then call [`Self::finish`].
+    pub fn wants_to_quit(&self) -> bool {
+        self.quit
+    }
+
+    pub fn event(&mut self, event: Event) {
+        match event {
+            Event::Loaded(request, loaded) => self.loaded(request, loaded),
+            Event::Pictures(request, files) => self.add_pictures(request, files),
+            Event::Open(url) => {
+                self.overlay = Overlay::None;
+                let load = url.is_some();
+                let index = self.tabs.open(url, false);
+                if load {
+                    self.load(index, Some(false), Reload::Nothing);
+                }
+                self.shown_tab_changed();
+                if let Some(window) = &self.window {
+                    window.set_minimized(false);
+                    window.focus_window();
+                }
+            }
+            Event::Answer(answer) => {
+                answer(self);
+                self.redraw();
+            }
+            Event::Trouble(trouble) => self.trouble(&trouble),
+        }
+    }
+
+    fn trouble(&mut self, trouble: &Trouble) {
+        let text = strings();
+        self.notify(match trouble {
+            Trouble::MovedAside => text.moved_aside.into(),
+            Trouble::Newer => text.newer_profile.into(),
+            Trouble::InUse => text.profile_in_use.into(),
+            Trouble::Unavailable(reason) => text.no_profile.replace("{}", reason),
+            Trouble::Failed(reason) => text.not_saved.replace("{}", reason),
+            Trouble::NotErased => text.not_erased.into(),
+        });
+    }
+
+    fn notify(&mut self, text: String) {
+        let notice = Notice::Text(text);
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+            self.relayout();
+        }
+    }
+
+    // Saving the open tabs.
+
+    /// Notes that the open tabs should be saved soon.
+    fn changed(&mut self) {
+        if self.save_at.is_none() {
+            self.save_at = Some(Instant::now() + SAVE_DELAY);
+        }
+    }
+
+    /// When [`Self::tick`] has something to do. `None` while nothing changes.
+    pub fn next_tick(&self) -> Option<Instant> {
+        self.save_at
+    }
+
+    pub fn tick(&mut self) {
+        if self.save_at.is_some_and(|at| at <= Instant::now()) {
+            self.save();
+        }
+    }
+
+    fn save(&mut self) {
+        self.save_at = None;
+        let mut windows = vec![self.session(true)];
+        windows.extend_from_slice(&self.offer);
+        // The restored tab works, so it was not the cause of the crash.
+        let recovered = self.recovering && self.tabs.current().loaded.is_some();
+        self.recovering &= !recovered;
+        self.worker.run(move |store| {
+            if recovered {
+                store.set_setting(&keys::RECOVERING, &false)?;
+            }
+            store.save_cookies(Loader::shared().cookies())?;
+            store.save_session(&windows)
+        });
+    }
+
+    fn session(&self, with_tabs: bool) -> fang_store::Window {
+        let mut window = fang_store::Window {
+            active: self.tabs.active(),
+            ..Default::default()
+        };
+        if let Some(bounds) = self.bounds {
+            (window.x, window.y) = (bounds.x, bounds.y);
+            (window.width, window.height) = (bounds.width, bounds.height);
+            window.maximized = bounds.maximized;
+        }
+        if with_tabs {
+            let tabs = self.tabs.list().iter();
+            window.tabs = tabs
+                .map(|tab| fang_store::Tab {
+                    url: tab.url().map_or(String::new(), |url| url.as_str().into()),
+                    title: tab.title().unwrap_or_default().into(),
+                    scroll: tab.place().into(),
+                    pinned: tab.pinned,
+                })
+                .collect();
+        }
+        window
+    }
+
+    /// Saves everything before the program ends.
+    pub fn finish(&mut self) {
+        let clear = self.settings.clear_on_exit;
+        let window = self.session(self.settings.restore && !clear);
+        self.worker.run(move |store| {
+            if clear {
+                // Closing the database, which comes next, also removes the last traces.
+                erased(clear_on_exit(store))?;
+                Loader::shared().forget(fang_store::Time::MIN);
+            } else {
+                store.save_cookies(Loader::shared().cookies())?;
+            }
+            store.save_session(&[window])?;
+            store.end_session()
+        });
+        self.worker.finish();
+    }
+
+    // Loading and moving between pages.
+
+    fn viewport(&self) -> Viewport {
+        let (width, height) = self.size;
+        let zoom = self.zoom();
+        Viewport {
+            width: (width / zoom).max(1.0),
+            height: ((height - self.top()) / zoom).max(1.0),
+        }
+    }
+
+    /// The host whose zoom applies to a page. The browser's own pages share one.
+    fn zoom_key(url: &Url) -> &str {
+        if is_web(url) {
+            url.host_str().unwrap_or_default()
+        } else {
+            ""
+        }
+    }
+
+    fn zoom_percent(&self) -> u32 {
+        let own = self
+            .tabs
+            .current()
+            .url()
+            .and_then(|url| self.zooms.get(Self::zoom_key(url)));
+        own.copied().unwrap_or(self.settings.zoom)
+    }
+
+    fn zoom(&self) -> f32 {
+        self.zoom_percent() as f32 / 100.0
+    }
+
+    fn set_zoom(&mut self, percent: u32) {
+        let Some(url) = self.tabs.current().url().cloned() else {
+            return;
+        };
+        let own = (percent != self.settings.zoom).then_some(percent);
+        let key = Self::zoom_key(&url).to_owned();
+        match own {
+            Some(percent) => self.zooms.insert(key, percent),
+            None => self.zooms.remove(&key),
+        };
+        if is_web(&url) {
+            self.worker
+                .run(move |store| store.set_zoom(url.as_str(), own, now()));
+        }
+        self.relayout();
+    }
+
+    /// Starts loading the address of a tab. `visit` says whether it counts as a visit, and then
+    /// whether the address was typed.
+    fn load(&mut self, index: usize, visit: Option<bool>, reload: Reload) {
+        self.requests += 1;
+        let request = self.requests;
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(url) = tab.url().cloned() else {
+            return;
+        };
+        if is_web(&url) {
+            tab.start(Some(request), visit);
+            let from = tab.from.clone();
+            let send = self.send.clone();
+            std::thread::spawn(move || {
+                let loaded = page::load(&url, from.as_ref(), reload, &mut |part| {
+                    send(Event::Loaded(request, Box::new(part)));
+                });
+                send(Event::Loaded(request, Box::new(loaded)));
+            });
+        } else {
+            // One of our own pages. It has nothing to load, only something to read again.
+            tab.start(None, None);
+            tab.loaded = None;
+            tab.page = None;
+            if index == self.tabs.active() {
+                self.inner = None;
+            }
+        }
+        self.sync();
+    }
+
+    fn loaded(&mut self, request: u64, mut loaded: Box<Loaded>) {
+        // The tab may be closed, or already loading something else.
+        let Some(index) = self.tabs.by_request(request) else {
+            return;
+        };
+        // The old page stays until there is something to see.
+        let first = !loaded.complete && self.tabs.by_page(request).is_none();
+        if first && loaded.layout(&self.fonts, self.viewport()).items.is_empty() {
+            return;
+        }
+        let complete = loaded.complete;
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        // The title can still be missing before the end.
+        if complete
+            && let Some(typed) = tab.visit.take()
+            && !loaded.failed
+        {
+            let (url, title) = (String::from(loaded.url.clone()), loaded.title.clone());
+            let expire = self.expired.elapsed() > EXPIRE_EVERY;
+            if expire {
+                self.expired = Instant::now();
+            }
+            self.worker.run(move |store| {
+                store.add_visit(&url, &title, now(), typed)?;
+                if expire {
+                    store.expire_history(now())?;
+                }
+                Ok(())
+            });
+        }
+        tab.show(loaded);
+        if complete {
+            self.changed();
+        }
+        if index == self.tabs.active() {
+            self.sync();
+        } else {
+            self.redraw();
+        }
+    }
+
+    /// Downloads the pictures near the visible part of the page.
+    fn load_pictures(&mut self) {
+        let view = self.viewport().height;
+        let tab = self.tabs.current_mut();
+        let id = tab.shown();
+        let (Some(id), Some(loaded), Some(page)) = (id, &mut tab.loaded, &tab.page) else {
+            return;
+        };
+        let urls = loaded.pictures.wanted(page, tab.scroll, view);
+        if urls.is_empty() {
+            return;
+        }
+        let (top, cancel) = (loaded.url.clone(), loaded.cancel().clone());
+        let cache = loaded.files;
+        let send = self.send.clone();
+        std::thread::spawn(move || {
+            download(Loader::shared(), urls, &top, &cancel, cache, |files| {
+                send(Event::Pictures(id, files));
+            });
+        });
+    }
+
+    fn add_pictures(&mut self, request: u64, files: Files) {
+        let Some(index) = self.tabs.by_page(request) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            if let Some(loaded) = &mut tab.loaded {
+                loaded.pictures.add(files);
+            }
+            // The new pictures can move everything.
+            tab.page = None;
+        }
+        self.sync();
+    }
+
+    /// Opens an address in this tab. `from` is the page with the link, if there was one, and
+    /// `typed` says that a person entered the address.
+    fn go(&mut self, url: Url, from: Option<Url>, typed: bool) {
+        let tab = self.tabs.current_mut();
+        tab.from = from;
+        tab.go(url);
+        self.focus = Focus::Page;
+        self.find = None;
+        self.load(self.tabs.active(), Some(typed), Reload::Nothing);
+        self.changed();
+    }
+
+    /// Opens an address in this tab, or in a new one behind it.
+    fn open(&mut self, url: Url, from: Option<Url>, new_tab: bool) {
+        if new_tab {
+            let index = self.tabs.open(Some(url), true);
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.from = from;
+            }
+            self.load(index, Some(false), Reload::Nothing);
+            self.changed();
+        } else {
+            self.go(url, from, false);
+        }
+    }
+
+    fn travel(&mut self, forward: bool) {
+        if self.tabs.current_mut().travel(forward) {
+            self.find = None;
+            self.load(self.tabs.active(), None, Reload::Nothing);
+            self.changed();
+        }
+    }
+
+    /// Updates everything that depends on the current tab.
+    fn sync(&mut self) {
+        if self.tabs.current().is_waiting() {
+            return self.load(self.tabs.active(), None, Reload::Nothing);
+        }
+        let place = self.tabs.current().url().and_then(Place::of);
+        if place != self.inner.as_ref().map(Inner::place) {
+            self.inner = place.map(|place| match place {
+                Place::History => Inner::History(HistoryPage::default()),
+                Place::Bookmarks => Inner::Bookmarks(MarksPage::default()),
+                Place::Settings => Inner::Settings,
+            });
+            self.tabs.current_mut().page = None;
+            self.tabs.current_mut().scroll = 0.0;
+            self.refresh_inner();
+        }
+        self.find_mark();
+        let viewport = self.viewport();
+        let tab = self.tabs.current_mut();
+        if tab.page.is_none()
+            && let Some(loaded) = &mut tab.loaded
+        {
+            tab.page = Some(loaded.layout(&self.fonts, viewport));
+            self.find_again(false);
+        }
+        if self.focus != Focus::Address {
+            let shown = self.tabs.current().url().map_or("", shown_address);
+            self.address.set(shown);
+        }
+        if let Some(window) = &self.window {
+            window.set_title(&format!("{} - Fang", self.title(self.tabs.current())));
+        }
+        let tab = self.tabs.current();
+        let target = tab.target.unwrap_or(tab.scroll);
+        self.scroll_to(target);
+        let tab = self.tabs.current_mut();
+        if tab.request.is_some() && tab.page.is_some() && tab.scroll < target {
+            tab.target = Some(target);
+        }
+    }
+
+    fn title<'a>(&self, tab: &'a Tab) -> &'a str {
+        let text = strings();
+        match tab.url().and_then(Place::of) {
+            Some(Place::History) => text.history,
+            Some(Place::Bookmarks) => text.bookmarks,
+            Some(Place::Settings) => text.settings,
+            None => tab.title().unwrap_or(text.new_tab),
+        }
+    }
+
+    fn relayout(&mut self) {
+        self.tabs.current_mut().page = None;
+        self.sync();
+    }
+
+    fn page_height(&self) -> f32 {
+        match &self.inner {
+            Some(_) => self.inner_height(),
+            None => self.tabs.current().page.as_ref().map_or(0.0, |p| p.height),
+        }
+    }
+
+    fn scroll_to(&mut self, y: f32) {
+        let end = self.page_height() - self.viewport().height;
+        let tab = self.tabs.current_mut();
+        let y = y.min(end).max(0.0);
+        // While a page is still loading there is nothing to scroll, and its place is kept.
+        if tab.page.is_some() || self.inner.is_some() {
+            tab.target = None;
+            if tab.scroll != y {
+                tab.scroll = y;
+                self.changed();
+            }
+            self.more_visits();
+            self.load_pictures();
+        }
+        self.redraw();
+    }
+
+    fn scroll_by(&mut self, y: f32) {
+        self.scroll_to(self.tabs.current().scroll + y);
+    }
+
+    // Tabs.
+
+    fn select_tab(&mut self, index: usize) {
+        self.tabs.select(index);
+        self.shown_tab_changed();
+    }
+
+    fn shown_tab_changed(&mut self) {
+        self.find = None;
+        self.inner = None;
+        self.focus = Focus::Page;
+        self.relayout();
+        if self.tabs.current().url().is_none() {
+            self.edit_address();
+        }
+        self.changed();
+    }
+
+    fn edit_address(&mut self) {
+        self.focus = Focus::Address;
+        let full = self.tabs.current().url().map_or("", Url::as_str);
+        self.address.set(full);
+        self.address.select_all();
+        self.redraw();
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if self.tabs.close(index) {
+            self.shown_tab_changed();
+        } else if self.settings.last_tab_closes {
+            self.quit = true;
+        } else if self.tabs.current().url().is_some() {
+            self.tabs.open(None, false);
+            self.close_tab(0);
+        }
+    }
+
+    /// Closes tabs, after asking if there are several.
+    fn close_tabs(&mut self, closing: Closing) {
+        let count = match closing {
+            Closing::Window => self.tabs.list().len(),
+            Closing::Others { index, only_right } => self.tabs.others(index, only_right).len(),
+        };
+        if count > 1 && self.settings.warn_close {
+            self.overlay = Overlay::Close(CloseDialog {
+                closing,
+                count,
+                always_ask: true,
+            });
+            self.focus = Focus::Page;
+            self.redraw();
+        } else {
+            self.close_now(closing);
+        }
+    }
+
+    fn close_now(&mut self, closing: Closing) {
+        match closing {
+            Closing::Window => self.quit = true,
+            Closing::Others { index, only_right } => {
+                let others = self.tabs.others(index, only_right);
+                self.tabs.close_all(&others, index);
+                self.shown_tab_changed();
+            }
+        }
+    }
+
+    /// The person wants to close the window.
+    pub fn ask_to_quit(&mut self) {
+        if !matches!(self.overlay, Overlay::Close(_)) {
+            self.close_tabs(Closing::Window);
+        }
+    }
+
+    fn toggle_full_screen(&mut self) {
+        self.full_screen = !self.full_screen;
+        self.reveal = false;
+        if let Some(window) = &self.window {
+            let mode = self.full_screen.then_some(Fullscreen::Borderless(None));
+            window.set_fullscreen(mode);
+        }
+        self.relayout();
+    }
+
+    fn set(&mut self, settings: Settings) {
+        let old = std::mem::replace(&mut self.settings, settings);
+        self.worker.run(move |store| {
+            settings.write(old, store)?;
+            if settings.history_days != old.history_days {
+                store.expire_history(now())?;
+            }
+            Ok(())
+        });
+        self.relayout();
+    }
+
+    /// Tabs from before a crash come back.
+    fn restore_offer(&mut self) {
+        let (tabs, active) = tabs_from(&std::mem::take(&mut self.offer));
+        if self.tabs.list().len() == 1 && self.tabs.current().url().is_none() {
+            self.tabs = Tabs::restored(tabs, active);
+        } else {
+            self.tabs.add(tabs);
+        }
+        self.shown_tab_changed();
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::NewTab => {
+                self.tabs.open(None, false);
+                self.shown_tab_changed();
+            }
+            Action::ReopenTab => {
+                if self.tabs.reopen() {
+                    self.shown_tab_changed();
+                }
+            }
+            Action::CloseTab(index) => self.close_tab(index),
+            Action::CloseOthers(index) => self.close_tabs(Closing::Others {
+                index,
+                only_right: false,
+            }),
+            Action::CloseRight(index) => self.close_tabs(Closing::Others {
+                index,
+                only_right: true,
+            }),
+            Action::Duplicate(index) => {
+                self.tabs.duplicate(index);
+                self.shown_tab_changed();
+            }
+            Action::Pin(index) => {
+                self.tabs.toggle_pin(index);
+                self.changed();
+            }
+            Action::ReloadTab(index, reload) => self.load(index, None, reload),
+            Action::ZoomIn => self.set_zoom(zoom_step(self.zoom_percent(), true)),
+            Action::ZoomOut => self.set_zoom(zoom_step(self.zoom_percent(), false)),
+            Action::ZoomReset => self.set_zoom(self.settings.zoom),
+            Action::FullScreen => self.toggle_full_screen(),
+            Action::Find => self.open_find(),
+            Action::FindNext(forward) => self.find_next(forward),
+            Action::MatchCase => self.toggle_match_case(),
+            Action::CloseFind => self.close_find(),
+            Action::Show(place) => self.show(place),
+            Action::Bookmark => self.bookmark_page(),
+            Action::ToggleBar => {
+                let bar = match self.settings.bar {
+                    BarMode::Always => BarMode::NewTab,
+                    _ => BarMode::Always,
+                };
+                self.set(Settings {
+                    bar,
+                    ..self.settings
+                });
+            }
+            Action::OpenMark(id) => self.open_mark(id, false),
+            Action::OpenMarkInTab(id) => self.open_mark(id, true),
+            Action::OpenFolder(id) => self.open_folder(id),
+            Action::EditMark(id) => self.edit_mark(id),
+            Action::DeleteMark(id) => self.delete_mark(id),
+            Action::MoveMark(id, up) => self.move_mark(id, up),
+            Action::ChooseFolder => self.choose_folder(),
+            Action::MoveToFolder(id) => self.move_to_folder(id),
+            Action::SaveMark => self.save_mark(),
+            Action::EnterFolder(id) => self.enter_folder(id),
+            Action::AddFolder => self.add_folder(),
+            Action::Import => self.import(),
+            Action::Export => self.export(),
+            Action::OpenVisit(id) => self.open_visit(id, false),
+            Action::OpenVisitInTab(id) => self.open_visit(id, true),
+            Action::DeleteVisit(id) => self.delete_visit(id),
+            Action::MoreFromSite(id) => self.more_from_site(id),
+            Action::ClearData => {
+                self.overlay = Overlay::Clear(ClearDialog::default());
+                self.focus = Focus::Page;
+            }
+            Action::ClearRange(_)
+            | Action::ClearHistory
+            | Action::ClearSites
+            | Action::ClearCookies => {
+                self.choose_clear(action);
+            }
+            Action::AlwaysAsk => {
+                if let Overlay::Close(dialog) = &mut self.overlay {
+                    dialog.always_ask = !dialog.always_ask;
+                }
+            }
+            Action::Set(settings) => self.set(settings),
+            Action::Confirm => self.confirm(),
+            Action::Cancel => self.close_overlay(),
+            Action::Accept(index) => {
+                self.dismiss(index);
+                self.restore_offer();
+            }
+            Action::Dismiss(index) => {
+                if self.dismiss(index) == Some(Notice::Restore) {
+                    self.offer.clear();
+                    self.changed();
+                }
+            }
+            Action::Focus(focus) => self.focus = focus,
+            Action::Exit => self.ask_to_quit(),
+        }
+        self.redraw();
+    }
+
+    fn dismiss(&mut self, index: usize) -> Option<Notice> {
+        let found = (index < self.notices.len()).then(|| self.notices.remove(index));
+        self.relayout();
+        found
+    }
+
+    fn close_overlay(&mut self) {
+        self.overlay = Overlay::None;
+        if matches!(self.focus, Focus::Name | Focus::Link) {
+            self.focus = Focus::Page;
+        }
+        self.redraw();
+    }
+
+    /// Does what the open dialog asks about.
+    fn confirm(&mut self) {
+        match std::mem::replace(&mut self.overlay, Overlay::None) {
+            Overlay::Clear(dialog) => self.clear_data(dialog),
+            Overlay::DeleteFolder(id, _) => self.delete_mark_now(id),
+            Overlay::Close(dialog) => {
+                if !dialog.always_ask {
+                    self.set(Settings {
+                        warn_close: false,
+                        ..self.settings
+                    });
+                }
+                self.close_now(dialog.closing);
+            }
+            other => self.overlay = other,
+        }
+    }
+
+    /// Shows one of the browser's own pages: the tab that already has it, or else an empty tab
+    /// or a new one.
+    fn show(&mut self, place: Place) {
+        let mut tabs = self.tabs.list().iter();
+        let open = tabs.position(|tab| tab.url().and_then(Place::of) == Some(place));
+        if let Some(index) = open {
+            self.select_tab(index);
+        } else {
+            if self.tabs.current().url().is_some() {
+                self.tabs.open(None, false);
+            }
+            self.go(place.url(), None, false);
+        }
+        if place != Place::Settings {
+            self.focus = Focus::Search;
+        }
+    }
+
+    fn refresh_inner(&mut self) {
+        match &self.inner {
+            Some(Inner::History(_)) => self.read_history(),
+            Some(Inner::Bookmarks(_)) => self.read_marks(),
+            Some(Inner::Settings) | None => {}
+        }
+    }
+
+    /// The button or bookmark under the toolbar that a menu belongs to.
+    fn chrome_area(&self, hit: Hit) -> Option<fang_layout::Rect> {
+        self.with_state(|state| state.area(hit, &self.fonts))
+    }
+}

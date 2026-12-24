@@ -1,11 +1,13 @@
 //! Connects the network client with the shields.
 
 use fang_net::{
-    CacheMode, Cancel, Client, Config, Error, Guard, Kind, Partial, Request, Response, Url, Verdict,
+    CacheMode, Cancel, Client, Config, Cookie, Error, Guard, Kind, Partial, Request, Response,
+    SameSite, Url, Verdict,
 };
 use fang_shields::{Decision, LISTS, Shields};
-use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use fang_store::Time;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io};
 
@@ -17,22 +19,49 @@ const CACHE: usize = 256 << 20;
 
 /// Shared by all tabs.
 static SHARED: LazyLock<Loader> = LazyLock::new(|| {
-    let config = Config {
-        cache: CACHE,
-        cache_dir: rules_file().map(|file| file.with_file_name("cache")),
-        ..Config::default()
+    let start = std::mem::take(&mut *START.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut config = Config::default();
+    if let Some(folder) = &start.folder {
+        config.cache = CACHE;
+        config.cache_dir = Some(folder.join("cache"));
+    }
+    let loader = Loader {
+        rules: start.folder.map(|folder| folder.join("filters.dat")),
+        ..Loader::with(config)
     };
-    let loader = Loader::with(config);
-    if let Some(data) = rules_file().and_then(|file| fs::read(file).ok()) {
+    if let Some(data) = loader.rules.as_ref().and_then(|file| fs::read(file).ok()) {
         // Rules of another version are refused and downloaded again.
         let _ = loader.shields.restore(&data);
     }
+    let cookies = start.cookies.into_iter().filter_map(from_saved);
+    loader.client.cookies().import(cookies);
     loader
 });
+
+/// Has to be filled before the first use of the shared loader.
+static START: Mutex<Start> = Mutex::new(Start {
+    folder: None,
+    cookies: Vec::new(),
+});
+
+#[derive(Default)]
+pub struct Start {
+    /// The folder of the profile. Without it, nothing is read from the disk or written to it.
+    pub folder: Option<PathBuf>,
+    pub cookies: Vec<fang_store::Cookie>,
+}
+
+impl Start {
+    pub fn set(self) {
+        *START.lock().unwrap_or_else(PoisonError::into_inner) = self;
+    }
+}
 
 pub struct Loader {
     client: Client,
     shields: Arc<Shields>,
+    /// Where the filter rules are kept.
+    rules: Option<PathBuf>,
 }
 
 struct ShieldGuard(Arc<Shields>);
@@ -77,7 +106,11 @@ impl Loader {
             guard: Some(Arc::new(ShieldGuard(shields.clone()))),
             ..config
         });
-        Self { client, shields }
+        Self {
+            client,
+            shields,
+            rules: None,
+        }
     }
 
     pub fn shared() -> &'static Self {
@@ -147,9 +180,11 @@ impl Loader {
     /// Downloads the filter lists again if they are old. If that fails, the old ones stay
     /// and the next start tries again.
     pub fn update_lists(&self) {
-        let Some(file) = rules_file() else { return };
-        let age = fs::metadata(&file).and_then(|data| data.modified());
-        let fresh = age.is_ok_and(|time| time.elapsed().is_ok_and(|age| age < LIST_AGE));
+        let saved = self.rules.as_ref().and_then(|file| {
+            let changed = fs::metadata(file).ok()?.modified().ok()?;
+            changed.elapsed().ok()
+        });
+        let fresh = saved.is_some_and(|age| age < LIST_AGE);
         if fresh && self.shields.save().is_some() {
             return;
         }
@@ -176,16 +211,72 @@ impl Loader {
             String::from_utf8(response.body).map_err(|error| error.to_string())
         });
         if updated.is_ok()
+            && let Some(file) = &self.rules
             && let Some(data) = self.shields.save()
         {
-            let _ = replace_file(&file, &data);
+            let _ = replace_file(file, &data);
         }
         self.client.close_idle();
     }
+
+    /// The cookies that outlive the session.
+    pub fn cookies(&self) -> Vec<fang_store::Cookie> {
+        let all = self.client.cookies().export().into_iter();
+        all.filter_map(to_saved).collect()
+    }
+
+    /// Forgets cookies that were created since this time, and all files.
+    pub fn forget(&self, since: Time) {
+        let jar = self.client.cookies();
+        let mut old = jar.export();
+        old.retain(|cookie| (cookie.created as Time) < since / 1000);
+        jar.clear();
+        jar.import(old);
+        self.client.clear_cache();
+    }
 }
 
-fn rules_file() -> Option<std::path::PathBuf> {
-    Some(fang_store::profile_dir("Default")?.join("filters.dat"))
+/// `None` for a cookie that ends with the session.
+fn to_saved(cookie: Cookie) -> Option<fang_store::Cookie> {
+    Some(fang_store::Cookie {
+        expires: cookie.expires?.try_into().ok()?,
+        created: cookie.created.try_into().ok()?,
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        host_only: cookie.host_only,
+        path: cookie.path,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: match cookie.same_site {
+            SameSite::None => fang_store::SameSite::None,
+            SameSite::Lax => fang_store::SameSite::Lax,
+            SameSite::Strict => fang_store::SameSite::Strict,
+        },
+        partition: cookie.partition,
+    })
+}
+
+fn from_saved(cookie: fang_store::Cookie) -> Option<Cookie> {
+    let created = cookie.created.try_into().ok()?;
+    Some(Cookie {
+        expires: Some(cookie.expires.try_into().ok()?),
+        created,
+        last_used: created,
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        host_only: cookie.host_only,
+        path: cookie.path,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: match cookie.same_site {
+            fang_store::SameSite::None => SameSite::None,
+            fang_store::SameSite::Lax => SameSite::Lax,
+            fang_store::SameSite::Strict => SameSite::Strict,
+        },
+        partition: cookie.partition,
+    })
 }
 
 /// A crash in the middle leaves the old file.
@@ -204,5 +295,66 @@ impl Loader {
         let loader = Self::new();
         loader.shields.load([rules.to_owned()]).unwrap();
         loader
+    }
+
+    pub fn add_cookie(&self, name: &str) {
+        let now = fang_store::now() as u64 / 1000;
+        self.client.cookies().import([Cookie {
+            name: name.into(),
+            value: "1".into(),
+            domain: "a.test".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Strict,
+            expires: Some(now + 1000),
+            created: now,
+            last_used: now,
+            partition: None,
+        }]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie(name: &str, created: u64, expires: Option<u64>) -> Cookie {
+        Cookie {
+            name: name.into(),
+            value: "1".into(),
+            domain: "a.test".into(),
+            host_only: false,
+            path: "/x".into(),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Strict,
+            expires,
+            created,
+            last_used: created,
+            partition: Some("https://b.test".into()),
+        }
+    }
+
+    #[test]
+    fn saves_only_lasting_cookies() {
+        let far = Some(10_000_000_000);
+        let loader = Loader::new();
+        let all = [cookie("a", 10, far), cookie("session", 10, None)];
+        loader.client.cookies().import(all);
+        let saved = loader.cookies();
+        assert_eq!(saved.len(), 1);
+        let back: Vec<_> = saved.into_iter().filter_map(from_saved).collect();
+        assert_eq!(back, [cookie("a", 10, far)]);
+    }
+
+    #[test]
+    fn forgets_new_cookies() {
+        let loader = Loader::new();
+        let all = [cookie("old", 10, None), cookie("new", 20, None)];
+        loader.client.cookies().import(all);
+        loader.forget(20_500);
+        assert_eq!(loader.client.cookies().export(), [cookie("old", 10, None)]);
     }
 }

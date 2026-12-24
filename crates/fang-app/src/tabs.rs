@@ -1,50 +1,121 @@
 //! Open tabs and where they have been. Knows nothing about windows or drawing.
 
 use crate::page::Loaded;
+use crate::place::Place;
 use fang_layout::Page;
 use fang_net::{Url, parse_address};
 
 const SEARCH: &str = "https://search.brave.com/search";
 const MAX_CLOSED: usize = 25;
-const ZOOM_STEPS: [f32; 13] = [
-    0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0, 4.0,
+const ZOOM_STEPS: [u32; 15] = [
+    25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 200, 300, 400, 500,
 ];
 
+/// The next larger or smaller zoom in percent.
+pub fn zoom_step(percent: u32, closer: bool) -> u32 {
+    let next = if closer {
+        ZOOM_STEPS.iter().find(|step| **step > percent)
+    } else {
+        ZOOM_STEPS.iter().rev().find(|step| **step < percent)
+    };
+    next.copied().unwrap_or(percent)
+}
+
+/// A visited address.
+#[derive(Clone)]
+struct Entry {
+    url: Url,
+    /// Where to scroll to when it is shown again.
+    scroll: f32,
+}
+
+#[derive(Default)]
 pub struct Tab {
     /// Visited addresses. Empty for a new tab.
-    history: Vec<Url>,
+    history: Vec<Entry>,
     at: usize,
     /// The page with the link that led here. Servers and shields treat such visits
     /// differently from typed addresses.
     pub from: Option<Url>,
     /// The running download, if any. Answers with another number are too late.
     pub request: Option<u64>,
+    /// The page has to be loaded when the tab is shown, as in tabs from an earlier session.
+    waiting: bool,
+    /// Whether the download counts as a visit, and then whether the address was typed.
+    pub visit: Option<bool>,
     pub loaded: Option<Box<Loaded>>,
     /// The request that `loaded` came from.
     shown: Option<u64>,
     /// The layout. Only the visible tab has one, to save memory.
     pub page: Option<Page>,
     pub scroll: f32,
-    pub zoom: f32,
+    /// Where to scroll as soon as enough of the page has arrived.
+    pub target: Option<f32>,
+    pub pinned: bool,
+    /// Title from the last time, until the page is loaded.
+    old_title: Box<str>,
+    /// Counts up each time a tab is shown.
+    used: u64,
 }
 
 impl Tab {
     fn new(url: Option<Url>) -> Self {
+        let mut tab = Self::default();
+        if let Some(url) = url {
+            tab.go(url);
+        }
+        tab
+    }
+
+    /// A tab from an earlier session. It loads nothing until it is shown.
+    pub fn restored(url: Option<Url>, title: &str, scroll: f32, pinned: bool) -> Self {
+        let mut tab = Self::new(url);
+        if let Some(entry) = tab.history.first_mut() {
+            entry.scroll = scroll;
+        }
+        tab.old_title = title.into();
+        tab.pinned = pinned;
+        tab.waiting = true;
+        tab
+    }
+
+    /// The same addresses in a tab that is not loaded.
+    fn copy(&mut self) -> Self {
+        self.keep_scroll();
         Self {
-            history: url.into_iter().collect(),
-            at: 0,
-            from: None,
-            request: None,
-            loaded: None,
-            shown: None,
-            page: None,
-            scroll: 0.0,
-            zoom: 1.0,
+            history: self.history.clone(),
+            at: self.at,
+            pinned: self.pinned,
+            waiting: true,
+            old_title: self.title().unwrap_or_default().into(),
+            ..Self::default()
         }
     }
 
     pub fn url(&self) -> Option<&Url> {
-        self.history.get(self.at)
+        self.history.get(self.at).map(|entry| &entry.url)
+    }
+
+    /// Whether what is loaded belongs to the current address.
+    fn is_current(&self) -> bool {
+        let loaded = self.loaded.as_ref().map(|loaded| &loaded.url);
+        loaded.is_some() && loaded == self.url()
+    }
+
+    /// How far the page is scrolled, or will be once it is loaded.
+    pub fn place(&self) -> f32 {
+        if self.is_current() {
+            return self.target.unwrap_or(self.scroll);
+        }
+        self.history.get(self.at).map_or(0.0, |entry| entry.scroll)
+    }
+
+    /// Notes the position for the next time this address is shown.
+    pub fn keep_scroll(&mut self) {
+        let place = self.place();
+        if let Some(entry) = self.history.get_mut(self.at) {
+            entry.scroll = place;
+        }
     }
 
     pub fn can_travel(&self, forward: bool) -> bool {
@@ -59,7 +130,9 @@ impl Tab {
     pub fn travel(&mut self, forward: bool) -> bool {
         let can = self.can_travel(forward);
         if can {
+            self.keep_scroll();
             self.from = None;
+            self.old_title = "".into();
             self.at = if forward { self.at + 1 } else { self.at - 1 };
         }
         can
@@ -69,32 +142,56 @@ impl Tab {
         if self.url() == Some(&url) {
             return;
         }
+        self.keep_scroll();
         self.history.truncate(self.at + 1);
-        self.history.push(url);
+        self.history.push(Entry { url, scroll: 0.0 });
         self.at = self.history.len() - 1;
+        self.old_title = "".into();
     }
 
     /// Shows a page that has arrived, or the part of it that has arrived so far.
     pub fn show(&mut self, mut loaded: Box<Loaded>) {
         if self.shown != self.request {
-            self.scroll = 0.0;
+            self.keep_scroll();
+            self.target = self.history.get(self.at).map(|entry| entry.scroll);
         } else if let Some(old) = self.loaded.take() {
             loaded.replace(*old);
         }
         self.shown = self.request;
         if loaded.complete {
             self.request = None;
+            self.old_title = "".into();
         }
         // Going back must not land on an address that only redirects.
-        if let Some(url) = self.history.get_mut(self.at) {
-            *url = loaded.url.clone();
+        if let Some(entry) = self.history.get_mut(self.at) {
+            entry.url = loaded.url.clone();
         }
         self.loaded = Some(loaded);
         self.page = None;
     }
 
+    /// Whether the page still has to be loaded.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting && self.url().is_some()
+    }
+
     pub fn shown(&self) -> Option<u64> {
         self.shown
+    }
+
+    /// Notes that the current address is being loaded.
+    pub fn start(&mut self, request: Option<u64>, visit: Option<bool>) {
+        self.keep_scroll();
+        self.waiting = false;
+        self.request = request;
+        self.visit = visit;
+    }
+
+    /// Forgets where the tab was before.
+    pub fn forget_history(&mut self) {
+        self.keep_scroll();
+        self.history = self.history.drain(..).skip(self.at).take(1).collect();
+        self.at = 0;
     }
 
     /// The title, or else the address. `None` for a new tab.
@@ -102,36 +199,55 @@ impl Tab {
         let url = self.url()?;
         match &self.loaded {
             Some(loaded) if loaded.url == *url && !loaded.title.is_empty() => Some(&loaded.title),
+            _ if !self.old_title.is_empty() => Some(&self.old_title),
             _ => Some(url.as_str()),
         }
     }
-
-    pub fn step_zoom(&mut self, closer: bool) {
-        let next = if closer {
-            ZOOM_STEPS.iter().find(|step| **step > self.zoom + 0.01)
-        } else {
-            ZOOM_STEPS
-                .iter()
-                .rev()
-                .find(|step| **step < self.zoom - 0.01)
-        };
-        self.zoom = next.copied().unwrap_or(self.zoom);
-    }
 }
 
-/// The tabs of a window. There is always at least one.
+/// The tabs of a window. There is always at least one, and pinned tabs come first.
 pub struct Tabs {
     list: Vec<Tab>,
     active: usize,
-    closed: Vec<Url>,
+    /// Closed tabs and where they were, the latest last.
+    closed: Vec<(usize, Tab)>,
+    /// The latest value of [`Tab::used`].
+    used: u64,
+    /// Tabs by last use while Ctrl+Tab is held, and which one is shown.
+    cycle: Option<(Vec<usize>, usize)>,
 }
 
 impl Tabs {
     pub fn new(url: Option<Url>) -> Self {
+        Self::restored(vec![Tab::new(url)], 0)
+    }
+
+    /// Starts with these tabs, or with an empty one.
+    pub fn restored(mut list: Vec<Tab>, active: usize) -> Self {
+        if list.is_empty() {
+            list.push(Tab::default());
+        }
+        let active = active.min(list.len() - 1);
+        list[active].used = 1;
+        list.sort_by_key(|tab| !tab.pinned);
         Self {
-            list: vec![Tab::new(url)],
-            active: 0,
+            active: list.iter().position(|tab| tab.used == 1).unwrap_or(0),
+            list,
             closed: Vec::new(),
+            used: 1,
+            cycle: None,
+        }
+    }
+
+    /// Adds tabs at the end, without showing them.
+    pub fn add(&mut self, tabs: Vec<Tab>) {
+        for tab in tabs {
+            let at = if tab.pinned {
+                self.pinned()
+            } else {
+                self.list.len()
+            };
+            self.insert(at, tab);
         }
     }
 
@@ -151,52 +267,143 @@ impl Tabs {
         &mut self.list[self.active]
     }
 
-    pub fn by_request(&mut self, request: u64) -> Option<&mut Tab> {
+    pub fn by_request(&self, request: u64) -> Option<usize> {
         self.list
-            .iter_mut()
-            .find(|tab| tab.request == Some(request))
+            .iter()
+            .position(|tab| tab.request == Some(request))
     }
 
     /// The tab that shows the answer to this request.
-    pub fn by_page(&mut self, request: u64) -> Option<&mut Tab> {
-        self.list.iter_mut().find(|tab| tab.shown == Some(request))
+    pub fn by_page(&self, request: u64) -> Option<usize> {
+        self.list.iter().position(|tab| tab.shown == Some(request))
+    }
+
+    fn pinned(&self) -> usize {
+        self.list.iter().take_while(|tab| tab.pinned).count()
+    }
+
+    /// Notes that the active tab was used just now.
+    fn touch(&mut self) {
+        self.used += 1;
+        self.list[self.active].used = self.used;
+    }
+
+    fn insert(&mut self, at: usize, tab: Tab) {
+        self.end_cycle();
+        self.list.insert(at, tab);
+        if at <= self.active && self.list.len() > 1 {
+            self.active += 1;
+        }
     }
 
     /// Opens a tab and returns its position. Links open next to the current tab.
     pub fn open(&mut self, url: Option<Url>, background: bool) -> usize {
         let at = if background {
-            self.active + 1
+            (self.active + 1).max(self.pinned())
         } else {
             self.list.len()
         };
-        self.list.insert(at, Tab::new(url));
+        self.insert(at, Tab::new(url));
         if !background {
             self.select(at);
         }
         at
     }
 
+    /// Opens a copy next to the tab.
+    pub fn duplicate(&mut self, index: usize) {
+        if let Some(tab) = self.list.get_mut(index) {
+            let copy = tab.copy();
+            self.insert(index + 1, copy);
+            self.select(index + 1);
+        }
+    }
+
     pub fn get_mut(&mut self, index: usize) -> Option<&mut Tab> {
         self.list.get_mut(index)
     }
 
-    pub fn select(&mut self, index: usize) {
+    fn show(&mut self, index: usize) {
         if index < self.list.len() && index != self.active {
             // The layout can be made again quickly, so hidden tabs do not keep it.
-            if let Some(old) = self.list.get_mut(self.active) {
-                old.page = None;
-                if let Some(loaded) = &mut old.loaded {
-                    loaded.rest();
-                }
+            let old = &mut self.list[self.active];
+            old.page = None;
+            if let Some(loaded) = &mut old.loaded {
+                loaded.rest();
             }
             self.active = index;
         }
     }
 
+    pub fn select(&mut self, index: usize) {
+        self.end_cycle();
+        self.show(index);
+        self.touch();
+    }
+
+    /// Shows the next tab in the strip.
     pub fn step(&mut self, forward: bool) {
         let count = self.list.len();
         let step = if forward { 1 } else { count - 1 };
         self.select((self.active + step) % count);
+    }
+
+    /// Shows the tab that was used before this one. Further calls go further back, until
+    /// [`Self::end_cycle`].
+    pub fn step_recent(&mut self, forward: bool) {
+        let (order, at) = self.cycle.take().unwrap_or_else(|| {
+            let mut order: Vec<_> = (0..self.list.len()).collect();
+            order.sort_by_key(|index| std::cmp::Reverse(self.list[*index].used));
+            (order, 0)
+        });
+        let step = if forward { 1 } else { order.len() - 1 };
+        let at = (at + step) % order.len();
+        self.show(order[at]);
+        self.cycle = Some((order, at));
+    }
+
+    /// The keys for [`Self::step_recent`] were released: the shown tab is now the latest.
+    pub fn end_cycle(&mut self) {
+        if self.cycle.take().is_some() {
+            self.touch();
+        }
+    }
+
+    /// Moves a tab. It cannot leave the pinned tabs or get between them.
+    pub fn move_to(&mut self, from: usize, to: usize) {
+        if from >= self.list.len() {
+            return;
+        }
+        self.end_cycle();
+        let pinned = self.pinned();
+        let to = if self.list[from].pinned {
+            to.min(pinned - 1)
+        } else {
+            to.clamp(pinned, self.list.len() - 1)
+        };
+        self.shift(from, to);
+    }
+
+    fn shift(&mut self, from: usize, to: usize) {
+        let tab = self.list.remove(from);
+        self.list.insert(to, tab);
+        self.active = match self.active {
+            active if active == from => to,
+            active if from < active && active <= to => active - 1,
+            active if to <= active && active < from => active + 1,
+            active => active,
+        };
+    }
+
+    pub fn toggle_pin(&mut self, index: usize) {
+        self.end_cycle();
+        let pinned = self.pinned();
+        if let Some(tab) = self.list.get_mut(index) {
+            tab.pinned = !tab.pinned;
+            // It becomes the last pinned tab, or the first one after them.
+            let to = if tab.pinned { pinned } else { pinned - 1 };
+            self.shift(index, to);
+        }
     }
 
     /// Closes a tab. Returns `false` if it was the last one, which then stays.
@@ -207,22 +414,64 @@ impl Tabs {
         if index >= self.list.len() {
             return true;
         }
-        let tab = self.list.remove(index);
-        if let Some(url) = tab.url() {
+        self.end_cycle();
+        let mut tab = self.list.remove(index);
+        if tab.url().is_some() {
             if self.closed.len() == MAX_CLOSED {
                 self.closed.remove(0);
             }
-            self.closed.push(url.clone());
+            self.closed.push((index, tab.copy()));
         }
         if index < self.active || self.active == self.list.len() {
             self.active -= 1;
         }
+        self.touch();
         true
     }
 
-    pub fn reopen(&mut self) -> Option<usize> {
-        let url = self.closed.pop()?;
-        Some(self.open(Some(url), false))
+    /// The tabs that "close others" or "close to the right" would close. Pinned tabs stay.
+    pub fn others(&self, index: usize, only_right: bool) -> Vec<usize> {
+        let mut found: Vec<_> = (0..self.list.len()).collect();
+        found.retain(|other| {
+            !self.list[*other].pinned && *other != index && (*other > index || !only_right)
+        });
+        found
+    }
+
+    /// Closes several tabs and shows `keep`.
+    pub fn close_all(&mut self, tabs: &[usize], keep: usize) {
+        self.select(keep);
+        for index in tabs.iter().rev() {
+            self.close(*index);
+        }
+    }
+
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
+    /// Brings back the tab that was closed last. It still has to load.
+    pub fn reopen(&mut self) -> bool {
+        let Some((index, tab)) = self.closed.pop() else {
+            return false;
+        };
+        let pinned = self.pinned();
+        let at = if tab.pinned {
+            index.min(pinned)
+        } else {
+            index.clamp(pinned, self.list.len())
+        };
+        self.insert(at, tab);
+        self.select(at);
+        true
+    }
+
+    /// Forgets closed tabs and what the open ones showed before.
+    pub fn forget_history(&mut self) {
+        self.closed.clear();
+        for tab in &mut self.list {
+            tab.forget_history();
+        }
     }
 }
 
@@ -231,6 +480,9 @@ pub fn typed_address(text: &str) -> Option<Url> {
     let text = text.trim();
     if text.is_empty() {
         return None;
+    }
+    if let Some(place) = Place::typed(text) {
+        return Some(place.url());
     }
     let lower = text.to_ascii_lowercase();
     let full = lower.starts_with("http://") || lower.starts_with("https://");
@@ -281,6 +533,11 @@ fn looks_like_host(text: &str) -> bool {
         && (ending || (numeric && parts.len() == 4))
 }
 
+/// Whether an address may be loaded from the network, bookmarked and remembered.
+pub fn is_web(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+}
+
 /// The address as shown when it is not being edited.
 pub fn shown_address(url: &Url) -> &str {
     let text = url.as_str();
@@ -308,6 +565,7 @@ mod tests {
         check("example.com", "https://example.com/");
         check(" http://a.b/c?d ", "http://a.b/c?d");
         check("localhost:8080/x", "http://localhost:8080/x");
+        check(" Fang://History/ ", "fang://history");
         check("127.0.0.1", "http://127.0.0.1/");
         check("1.2.3.4", "https://1.2.3.4/");
         check("işık.com", "https://xn--ik-hpa7p.com/");
@@ -320,6 +578,7 @@ mod tests {
             "a@b.com",
             "hi.",
             "file:///C:/x",
+            "fang://nothing",
         ] {
             assert_eq!(
                 typed_address(search).unwrap().host_str(),
@@ -361,35 +620,140 @@ mod tests {
         assert!(!tab.can_travel(true) && tab.can_travel(false));
     }
 
+    fn tabs(names: &str) -> Tabs {
+        let open = |name: char| Tab::new(Some(url(&format!("https://{name}.test"))));
+        Tabs::restored(names.chars().map(open).collect(), 0)
+    }
+
+    /// The first letter of every host. The active tab is a capital, `|` ends the pinned ones.
+    fn names(tabs: &Tabs) -> String {
+        let mut text = String::new();
+        for (index, tab) in tabs.list().iter().enumerate() {
+            let name = tab.url().map_or("-", |url| &url.host_str().unwrap()[..1]);
+            text += &if index == tabs.active() {
+                name.to_uppercase()
+            } else {
+                name.to_owned()
+            };
+            if index + 1 == tabs.pinned() {
+                text.push('|');
+            }
+        }
+        text
+    }
+
     #[test]
     fn keeps_the_right_tab_active() {
-        let mut tabs = Tabs::new(Some(url("https://a.test")));
-        tabs.open(Some(url("https://b.test")), false);
-        tabs.open(Some(url("https://c.test")), false);
+        let mut tabs = tabs("abc");
         tabs.select(1);
         tabs.close(0);
-        assert_eq!(tabs.current().url(), Some(&url("https://b.test")));
+        assert_eq!(names(&tabs), "Bc");
         tabs.step(true);
         tabs.close(1);
-        assert_eq!(tabs.active(), 0);
+        assert_eq!(names(&tabs), "B");
         assert!(!tabs.close(0));
-        tabs.reopen();
-        assert_eq!(tabs.current().url(), Some(&url("https://c.test")));
-        assert_eq!(tabs.open(None, true), 2);
-        assert_eq!(tabs.active(), 1);
+        assert!(tabs.reopen());
+        assert_eq!(names(&tabs), "bC");
+        tabs.select(0);
+        assert_eq!(tabs.open(None, true), 1);
+        assert_eq!(names(&tabs), "B-c");
         tabs.step(false);
-        tabs.step(false);
-        assert_eq!(tabs.active(), 2);
+        assert_eq!(names(&tabs), "b-C");
+        assert!(tabs.reopen() && !tabs.reopen());
+        assert_eq!(names(&tabs), "Ab-c");
+    }
+
+    #[test]
+    fn moves_and_pins_tabs() {
+        let mut tabs = tabs("abcd");
+        tabs.move_to(0, 2);
+        assert_eq!(names(&tabs), "bcAd");
+        tabs.move_to(3, 0);
+        assert_eq!(names(&tabs), "dbcA");
+        tabs.toggle_pin(3);
+        tabs.toggle_pin(3);
+        assert_eq!(names(&tabs), "Ac|db");
+        tabs.move_to(0, 9);
+        assert_eq!(names(&tabs), "cA|db");
+        tabs.move_to(3, 0);
+        assert_eq!(names(&tabs), "cA|bd");
+        // Links from a pinned tab open after the pinned ones.
+        tabs.select(0);
+        tabs.open(None, true);
+        assert_eq!(names(&tabs), "Ca|-bd");
+        tabs.toggle_pin(0);
+        assert_eq!(names(&tabs), "a|C-bd");
+    }
+
+    #[test]
+    fn closes_groups_but_not_pinned_tabs() {
+        let mut tabs = tabs("abcde");
+        tabs.toggle_pin(0);
+        assert_eq!(tabs.others(2, true), [3, 4]);
+        assert_eq!(tabs.others(2, false), [1, 3, 4]);
+        tabs.close_all(&[1, 3, 4], 2);
+        assert_eq!(names(&tabs), "a|C");
+        while tabs.reopen() {}
+        assert_eq!(names(&tabs).to_lowercase(), "a|bcde");
+    }
+
+    #[test]
+    fn goes_through_tabs_by_last_use() {
+        let mut tabs = tabs("abcd");
+        for index in [3, 1, 2] {
+            tabs.select(index);
+        }
+        tabs.step_recent(true);
+        assert_eq!(names(&tabs), "aBcd");
+        tabs.step_recent(true);
+        assert_eq!(names(&tabs), "abcD");
+        tabs.end_cycle();
+        tabs.step_recent(true);
+        assert_eq!(names(&tabs), "abCd");
+        tabs.step_recent(false);
+        assert_eq!(names(&tabs), "abcD");
+        tabs.step_recent(false);
+        assert_eq!(names(&tabs), "Abcd");
+        tabs.close(0);
+        tabs.step_recent(true);
+        assert_eq!(names(&tabs), "bcD");
+    }
+
+    #[test]
+    fn duplicates_with_the_way_back() {
+        let mut tabs = tabs("a");
+        tabs.current_mut().go(url("https://b.test"));
+        tabs.duplicate(0);
+        assert_eq!(names(&tabs), "bB");
+        assert!(tabs.current().is_waiting() && tabs.current_mut().travel(false));
+        assert_eq!(names(&tabs), "bA");
+        tabs.forget_history();
+        assert!(!tabs.current().can_travel(true));
+        assert_eq!(names(&tabs), "bA");
+    }
+
+    #[test]
+    fn restored_tabs_wait() {
+        let tab = Tab::restored(Some(url("https://a.test")), "Işık", 70.0, false);
+        let pinned = Tab::restored(Some(url("https://b.test")), "", 0.0, true);
+        let mut tabs = Tabs::restored(vec![tab, pinned], 0);
+        assert_eq!(names(&tabs), "b|A");
+        let tab = tabs.current_mut();
+        assert!(tab.is_waiting());
+        assert_eq!((tab.title(), tab.place()), (Some("Işık"), 70.0));
+        // The position is not lost by leaving before the page was loaded.
+        tab.go(url("https://c.test"));
+        assert_eq!(tab.place(), 0.0);
+        tab.travel(false);
+        assert_eq!(tab.place(), 70.0);
+        assert_eq!(names(&Tabs::restored(Vec::new(), 5)), "-");
     }
 
     #[test]
     fn zooms_in_steps() {
-        let mut tab = Tab::new(None);
-        tab.step_zoom(true);
-        assert_eq!(tab.zoom, 1.1);
-        for _ in 0..20 {
-            tab.step_zoom(false);
-        }
-        assert_eq!(tab.zoom, 0.25);
+        assert_eq!(zoom_step(100, true), 110);
+        assert_eq!(zoom_step(100, false), 90);
+        assert_eq!(zoom_step(107, true), 110);
+        assert_eq!((zoom_step(25, false), zoom_step(500, true)), (25, 500));
     }
 }

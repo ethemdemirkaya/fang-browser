@@ -1,4 +1,5 @@
-//! The browser's own interface: tab strip, toolbar and menu.
+//! The browser's own interface: tab strip, toolbar, bookmark bar, and the parts that menus,
+//! dialogs and the browser's own pages are made of.
 //!
 //! All positions are in logical pixels. The caller owns the state; this crate only
 //! draws it and says what is under the mouse.
@@ -6,14 +7,19 @@
 mod draw;
 mod field;
 pub mod icons;
+mod panel;
 
 pub use draw::{address_offset, draw};
 use fang_layout::Rect;
+use fang_text::Fonts;
 pub use field::{Move, TextField};
+pub use panel::{Button, Element, Look, Type, draw_panel, field_offset, hit_panel, text_width};
 
 pub const STRIP_HEIGHT: f32 = 40.0;
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
-/// Height of everything above the page.
+/// Height of the bookmark bar with its bottom line.
+pub const BAR_HEIGHT: f32 = 33.0;
+/// Height of tabs and toolbar.
 pub const HEIGHT: f32 = STRIP_HEIGHT + TOOLBAR_HEIGHT + 1.0;
 
 const TAB_LEFT: f32 = 6.0;
@@ -22,13 +28,14 @@ const TAB_HEIGHT: f32 = 32.0;
 const TAB_GAP: f32 = 4.0;
 const TAB_MAX: f32 = 242.0;
 const TAB_MIN: f32 = 36.0;
+const TAB_PINNED: f32 = 36.0;
 /// Narrower tabs only show their close button when they are active.
 const TAB_CLOSE_MIN: f32 = 72.0;
 const CONTROL_WIDTH: f32 = 46.0;
 const BUTTON: f32 = 28.0;
-const MENU_WIDTH: f32 = 280.0;
-const MENU_ROW: f32 = 32.0;
-const MENU_PADDING: f32 = 8.0;
+const BAR_LEFT: f32 = 8.0;
+const BAR_ITEM: f32 = 26.0;
+const BAR_TEXT_MAX: f32 = 130.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
@@ -39,14 +46,20 @@ pub enum Hit {
     Forward,
     Reload,
     Address,
+    Bookmark,
     Menu,
-    MenuItem(usize),
+    /// Bookmark on the bar.
+    BarItem(usize),
+    /// Bookmarks that do not fit on the bar, from this one on.
+    BarMore(usize),
+    /// The folder at the right end of the bar.
+    BarOther,
     Minimize,
     Maximize,
     Close,
     /// Empty part of the tab strip, used to move the window.
     Strip,
-    /// Empty part of the toolbar or menu.
+    /// Empty part of the toolbar or bookmark bar.
     Nothing,
 }
 
@@ -61,11 +74,22 @@ pub enum Security {
 pub struct TabView<'a> {
     pub title: &'a str,
     pub loading: bool,
+    /// Pinned tabs come first and only show their icon.
+    pub pinned: bool,
 }
 
-pub struct MenuItem<'a> {
-    pub label: &'a str,
-    pub shortcut: &'a str,
+pub struct BarItem<'a> {
+    pub title: &'a str,
+    pub folder: bool,
+}
+
+/// The bookmark bar.
+pub struct Bar<'a> {
+    pub items: &'a [BarItem<'a>],
+    /// Name of the folder at the right end, if it has something in it.
+    pub other: Option<&'a str>,
+    /// Shown while there are no bookmarks.
+    pub hint: &'a str,
 }
 
 pub struct State<'a> {
@@ -82,9 +106,14 @@ pub struct State<'a> {
     pub security: Security,
     pub can_back: bool,
     pub can_forward: bool,
+    /// Whether the page is a bookmark. `None` if it cannot be one.
+    pub bookmarked: Option<bool>,
     pub maximized: bool,
     pub hover: Option<Hit>,
-    pub menu: Option<&'a [MenuItem<'a>]>,
+    pub menu_open: bool,
+    pub bar: Option<Bar<'a>>,
+    /// Tab that is being moved, and its left edge.
+    pub dragged: Option<(usize, f32)>,
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
@@ -97,26 +126,67 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
 }
 
 impl State<'_> {
+    /// Height of everything above the page.
+    pub fn height(&self) -> f32 {
+        HEIGHT + if self.bar.is_some() { BAR_HEIGHT } else { 0.0 }
+    }
+
+    fn pinned(&self) -> usize {
+        self.tabs.iter().take_while(|tab| tab.pinned).count()
+    }
+
     fn tab_width(&self) -> f32 {
         // Room for the new tab button, some space to drag, and the window buttons.
         let free = self.width - TAB_LEFT - 34.0 - 40.0 - 3.0 * CONTROL_WIDTH;
-        (free / self.tabs.len().max(1) as f32 - TAB_GAP).clamp(TAB_MIN, TAB_MAX)
+        let pinned = self.pinned();
+        let free = free - pinned as f32 * (TAB_PINNED + TAB_GAP);
+        let count = (self.tabs.len() - pinned).max(1);
+        (free / count as f32 - TAB_GAP).clamp(TAB_MIN, TAB_MAX)
+    }
+
+    /// Place of a tab, ignoring that it may be moving.
+    pub fn slot(&self, index: usize) -> Rect {
+        let pinned = self.pinned();
+        let start = TAB_LEFT + index.min(pinned) as f32 * (TAB_PINNED + TAB_GAP);
+        if index < pinned {
+            return rect(start, TAB_TOP, TAB_PINNED, TAB_HEIGHT);
+        }
+        let width = self.tab_width();
+        let x = start + (index - pinned) as f32 * (width + TAB_GAP);
+        rect(x, TAB_TOP, width, TAB_HEIGHT)
     }
 
     fn tab(&self, index: usize) -> Rect {
-        let width = self.tab_width();
-        let x = TAB_LEFT + index as f32 * (width + TAB_GAP);
-        rect(x, TAB_TOP, width, TAB_HEIGHT)
+        let slot = self.slot(index);
+        match self.dragged {
+            Some((dragged, x)) if dragged == index => rect(x, slot.y, slot.width, slot.height),
+            _ => slot,
+        }
+    }
+
+    /// Where a dragged tab belongs when its left edge is at `x`. It stays in its group.
+    pub fn drop_place(&self, index: usize, x: f32) -> usize {
+        let pinned = self.pinned();
+        let group = if index < pinned {
+            0..pinned
+        } else {
+            pinned..self.tabs.len()
+        };
+        let distance = |other: &usize| (self.slot(*other).x - x).abs();
+        group
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .unwrap_or(index)
     }
 
     fn tab_close(&self, index: usize) -> Option<Rect> {
         let tab = self.tab(index);
-        (tab.width >= TAB_CLOSE_MIN || index == self.active)
+        let pinned = self.tabs.get(index).is_some_and(|tab| tab.pinned);
+        (!pinned && (tab.width >= TAB_CLOSE_MIN || index == self.active))
             .then(|| rect(tab.x + tab.width - 26.0, tab.y + 6.0, 20.0, 20.0))
     }
 
     fn new_tab(&self) -> Rect {
-        let x = self.tab(self.tabs.len()).x;
+        let x = self.slot(self.tabs.len()).x;
         rect(x + 3.0, TAB_TOP + 2.0, BUTTON, BUTTON)
     }
 
@@ -126,6 +196,10 @@ impl State<'_> {
         rect(x, 0.0, CONTROL_WIDTH, STRIP_HEIGHT)
     }
 
+    fn bookmark_button(&self) -> Rect {
+        self.button(self.address().x - 23.0)
+    }
+
     fn button(&self, center: f32) -> Rect {
         let y = STRIP_HEIGHT + (TOOLBAR_HEIGHT - BUTTON) / 2.0;
         rect(center - BUTTON / 2.0, y, BUTTON, BUTTON)
@@ -133,9 +207,9 @@ impl State<'_> {
 
     fn address(&self) -> Rect {
         // Centred, like in the reference design, until the window gets narrow.
-        let margin = (self.width * 0.205).clamp(110.0, 225.0);
+        let margin = (self.width * 0.205).clamp(132.0, 225.0);
         let width = (self.width - 2.0 * margin).clamp(120.0, 1100.0);
-        let x = ((self.width - width) / 2.0).max(110.0);
+        let x = ((self.width - width) / 2.0).max(132.0);
         rect(x, STRIP_HEIGHT + 4.0, width, 32.0)
     }
 
@@ -143,34 +217,62 @@ impl State<'_> {
         self.button(self.width - 20.0)
     }
 
-    fn menu_box(&self) -> Option<Rect> {
-        let height = self.menu?.len() as f32 * MENU_ROW + 2.0 * MENU_PADDING;
-        let x = self.width - MENU_WIDTH - 6.0;
-        Some(rect(
-            x,
-            STRIP_HEIGHT + TOOLBAR_HEIGHT - 2.0,
-            MENU_WIDTH,
-            height,
-        ))
+    /// The places on the bookmark bar.
+    fn bar_places(&self, fonts: &Fonts) -> Vec<(Rect, Hit)> {
+        let Some(bar) = &self.bar else {
+            return Vec::new();
+        };
+        let y = HEIGHT + 2.0;
+        let width = |title: &str, folder: bool| {
+            let icon = if folder { 0.0 } else { 20.0 };
+            let arrow = if folder { 14.0 } else { 0.0 };
+            16.0 + icon + arrow + text_width(fonts, Type::Small, title).min(BAR_TEXT_MAX)
+        };
+        let mut places = Vec::new();
+        let mut end = self.width - BAR_LEFT;
+        if let Some(other) = bar.other {
+            end -= width(other, true);
+            places.push((rect(end, y, width(other, true), BAR_ITEM), Hit::BarOther));
+            end -= 8.0;
+        }
+        let mut x = BAR_LEFT;
+        for (index, item) in bar.items.iter().enumerate() {
+            let width = width(item.title, item.folder);
+            // Keep room for the button that shows the rest.
+            let last = index + 1 == bar.items.len();
+            if x + width > end - if last { 0.0 } else { BUTTON } {
+                places.push((rect(x, y, BUTTON, BAR_ITEM), Hit::BarMore(index)));
+                break;
+            }
+            places.push((rect(x, y, width, BAR_ITEM), Hit::BarItem(index)));
+            x += width + 2.0;
+        }
+        places
     }
 
-    fn menu_row(&self, index: usize) -> Option<Rect> {
-        let menu = self.menu_box()?;
-        let y = menu.y + MENU_PADDING + index as f32 * MENU_ROW;
-        Some(rect(menu.x, y, menu.width, MENU_ROW))
+    /// The area of a button, tab or bookmark, to open a menu next to it.
+    pub fn area(&self, hit: Hit, fonts: &Fonts) -> Option<Rect> {
+        match hit {
+            Hit::Bookmark => Some(self.bookmark_button()),
+            Hit::Menu => Some(self.menu_button()),
+            _ => {
+                let mut places = self.bar_places(fonts).into_iter();
+                places
+                    .find(|(_, other)| *other == hit)
+                    .map(|(area, _)| area)
+            }
+        }
     }
 
     /// Finds what is at a position. `None` means the page.
-    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if let (Some(items), Some(menu)) = (self.menu, self.menu_box())
-            && menu.contains(x, y)
-        {
-            let row = (0..items.len())
-                .find(|row| self.menu_row(*row).is_some_and(|rect| rect.contains(x, y)));
-            return Some(row.map_or(Hit::Nothing, Hit::MenuItem));
+    pub fn hit(&self, fonts: &Fonts, x: f32, y: f32) -> Option<Hit> {
+        if y >= self.height() {
+            return None;
         }
         if y >= HEIGHT {
-            return None;
+            let mut places = self.bar_places(fonts).into_iter();
+            let found = places.find(|(area, _)| area.contains(x, y));
+            return Some(found.map_or(Hit::Nothing, |(_, hit)| hit));
         }
         if y < STRIP_HEIGHT {
             for (slot, hit) in [Hit::Close, Hit::Maximize, Hit::Minimize]
@@ -201,6 +303,7 @@ impl State<'_> {
             (self.button(20.0), Hit::Back),
             (self.button(50.0), Hit::Forward),
             (self.button(80.0), Hit::Reload),
+            (self.bookmark_button(), Hit::Bookmark),
             (self.address(), Hit::Address),
             (self.menu_button(), Hit::Menu),
         ];
@@ -213,37 +316,42 @@ impl State<'_> {
 mod tests {
     use super::*;
 
-    fn with_state<T>(tabs: usize, width: f32, run: impl Fn(State) -> T) -> T {
-        let tabs: Vec<_> = (0..tabs)
-            .map(|_| TabView {
-                title: "Işık",
-                loading: false,
-            })
-            .collect();
-        let items = [MenuItem {
-            label: "a",
-            shortcut: "",
-        }];
-        run(State {
+    const TAB: TabView = TabView {
+        title: "Işık",
+        loading: false,
+        pinned: false,
+    };
+
+    fn state<'a>(tabs: &'a [TabView<'a>], width: f32, address: &'a TextField) -> State<'a> {
+        State {
             width,
-            tabs: &tabs,
+            tabs,
             active: 0,
             spin: 0.0,
-            address: &TextField::default(),
+            address,
             editing: false,
             placeholder: "",
             not_secure: "",
             security: Security::Secure,
             can_back: false,
             can_forward: false,
+            bookmarked: Some(false),
             maximized: false,
             hover: None,
-            menu: Some(&items),
-        })
+            menu_open: false,
+            bar: None,
+            dragged: None,
+        }
+    }
+
+    fn with_state<T>(tabs: usize, width: f32, run: impl Fn(State) -> T) -> T {
+        let tabs: Vec<_> = (0..tabs).map(|_| TAB).collect();
+        run(state(&tabs, width, &TextField::default()))
     }
 
     #[test]
     fn matches_the_reference_layout() {
+        let fonts = Fonts::new();
         with_state(2, 1100.0, |state| {
             assert_eq!(state.tab(1), rect(252.0, 4.0, 242.0, 32.0));
             assert_eq!(state.address(), rect(225.0, 44.0, 650.0, 32.0));
@@ -259,14 +367,15 @@ mod tests {
                 (20.0, 60.0, Hit::Back),
                 (50.0, 60.0, Hit::Forward),
                 (80.0, 60.0, Hit::Reload),
+                (202.0, 60.0, Hit::Bookmark),
                 (600.0, 60.0, Hit::Address),
                 (1080.0, 60.0, Hit::Menu),
                 (150.0, 60.0, Hit::Nothing),
-                (1000.0, 100.0, Hit::MenuItem(0)),
             ] {
-                assert_eq!(state.hit(x, y), Some(hit), "{x} {y}");
+                assert_eq!(state.hit(&fonts, x, y), Some(hit), "{x} {y}");
             }
-            assert_eq!(state.hit(500.0, 300.0), None);
+            assert_eq!(state.hit(&fonts, 500.0, 300.0), None);
+            assert_eq!(state.hit(&fonts, 500.0, HEIGHT), None);
         });
     }
 
@@ -278,5 +387,61 @@ mod tests {
                 assert!(end <= width - 3.0 * CONTROL_WIDTH, "{tabs} tabs: {end}");
             });
         }
+    }
+
+    #[test]
+    fn buttons_never_overlap() {
+        for width in [400.0, 500.0, 700.0, 1100.0, 3000.0] {
+            with_state(1, width, |state| {
+                let bookmark = state.bookmark_button();
+                assert!(bookmark.x >= state.button(80.0).x + BUTTON, "{width}");
+                assert!(bookmark.x + BUTTON <= state.address().x, "{width}");
+            });
+        }
+    }
+
+    #[test]
+    fn pinned_tabs_are_narrow_and_keep_apart() {
+        let pinned = TabView {
+            pinned: true,
+            ..TAB
+        };
+        let tabs = [pinned, TabView { ..TAB }, TabView { ..TAB }];
+        let address = TextField::default();
+        let state = state(&tabs, 1100.0, &address);
+        assert_eq!(state.tab(0).width, TAB_PINNED);
+        assert_eq!(state.tab(1).x, 46.0);
+        assert_eq!(state.tab_close(0), None);
+        assert_eq!(state.drop_place(0, 900.0), 0);
+        assert_eq!(state.drop_place(2, 0.0), 1);
+        assert_eq!(state.drop_place(1, 300.0), 2);
+    }
+
+    #[test]
+    fn bookmarks_that_do_not_fit_go_behind_a_button() {
+        let fonts = Fonts::new();
+        let items: Vec<_> = (0..30)
+            .map(|_| BarItem {
+                title: "Bookmark",
+                folder: false,
+            })
+            .collect();
+        let address = TextField::default();
+        let mut state = state(&[TAB], 600.0, &address);
+        state.bar = Some(Bar {
+            items: &items,
+            other: Some("Other bookmarks"),
+            hint: "",
+        });
+        let y = HEIGHT + 10.0;
+        assert_eq!(state.hit(&fonts, 20.0, y), Some(Hit::BarItem(0)));
+        assert_eq!(state.hit(&fonts, 580.0, y), Some(Hit::BarOther));
+        assert_eq!(state.hit(&fonts, 500.0, state.height()), None);
+        let places = state.bar_places(&fonts);
+        let Some((more, Hit::BarMore(first))) = places.last() else {
+            panic!("no button for the rest");
+        };
+        assert_eq!(*first, places.len() - 2);
+        assert!(more.x + more.width <= places[0].0.x);
     }
 }

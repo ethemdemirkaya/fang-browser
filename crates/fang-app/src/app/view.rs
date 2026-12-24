@@ -1,0 +1,418 @@
+//! What the window looks like right now.
+
+use super::input::{Drag, Over, SCROLLBAR, thumb};
+use super::{Action, App, Focus, Inner, Notice, Overlay, count_tabs};
+use crate::profile::BarMode;
+use crate::strings::strings;
+use crate::tabs::is_web;
+use fang_css::Color;
+use fang_layout::Rect;
+use fang_net::Url;
+use fang_paint::{Canvas, paint};
+use fang_ui::{
+    Bar, BarItem, Button, Element, Hit, Look, Security, State, TabView, Type, draw_panel, icons,
+    text_width,
+};
+use std::borrow::Cow;
+
+/// Background of an empty tab and of the browser's own pages.
+const GROUND: Color = Color::rgb(0x121212);
+const NOTICE_HEIGHT: f32 = 40.0;
+/// Width of the content of the browser's own pages.
+const COLUMN: f32 = 760.0;
+
+pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Puts together a panel from top to bottom.
+#[derive(Default)]
+pub struct Panel<'a> {
+    pub elements: Vec<Element<'a, Action>>,
+}
+
+impl<'a> Panel<'a> {
+    pub fn add(&mut self, area: Rect, look: Look<'a>, action: Option<Action>) {
+        self.elements.push(Element { area, look, action });
+    }
+
+    pub fn text(&mut self, area: Rect, text: impl Into<Cow<'a, str>>, kind: Type) {
+        let text = text.into();
+        let dim = false;
+        self.add(area, Look::Text { text, kind, dim }, None);
+    }
+
+    pub fn dim(&mut self, area: Rect, text: impl Into<Cow<'a, str>>) {
+        let (text, kind, dim) = (text.into(), Type::Small, true);
+        self.add(area, Look::Text { text, kind, dim }, None);
+    }
+
+    pub fn button(
+        &mut self,
+        area: Rect,
+        label: impl Into<Cow<'a, str>>,
+        kind: Button,
+        action: Action,
+    ) {
+        let label = label.into();
+        self.add(area, Look::Button { label, kind }, Some(action));
+    }
+
+    pub fn icon(&mut self, area: Rect, icon: icons::Icon, turns: u8, action: Action) {
+        self.add(area, Look::Icon(icon, turns), Some(action));
+    }
+
+    pub fn check(&mut self, area: Rect, label: impl Into<Cow<'a, str>>, on: bool, action: Action) {
+        let label = label.into();
+        self.add(area, Look::Check { label, on }, Some(action));
+    }
+
+    pub fn field(
+        &mut self,
+        area: Rect,
+        field: &'a fang_ui::TextField,
+        placeholder: &'a str,
+        focus: Focus,
+        now: Focus,
+    ) {
+        let look = Look::Field {
+            field,
+            focused: focus == now,
+            placeholder,
+        };
+        self.add(area, look, Some(Action::Focus(focus)));
+    }
+}
+
+/// Seconds for one turn of the sign of loading tabs.
+const SPIN_TURN: f32 = 0.9;
+
+impl App {
+    pub fn button_width(&self, label: &str) -> f32 {
+        text_width(&self.fonts, Type::Small, label).ceil() + 28.0
+    }
+
+    /// Left edge and width of the content of the browser's own pages.
+    pub fn column(&self) -> (f32, f32) {
+        let view = self.viewport().width - SCROLLBAR;
+        let width = (view - 32.0).min(COLUMN);
+        (((view - width) / 2.0).max(16.0), width)
+    }
+
+    pub fn chrome_shown(&self) -> bool {
+        !self.full_screen || self.reveal || self.focus == Focus::Address
+    }
+
+    fn bar_shown(&self) -> bool {
+        match self.settings.bar {
+            BarMode::Always => true,
+            BarMode::NewTab => self.tabs.current().url().is_none(),
+            BarMode::Never => false,
+        }
+    }
+
+    /// Height of tabs, toolbar and bookmark bar.
+    pub fn chrome_height(&self) -> f32 {
+        fang_ui::HEIGHT
+            + if self.bar_shown() {
+                fang_ui::BAR_HEIGHT
+            } else {
+                0.0
+            }
+    }
+
+    /// Where the page starts.
+    pub fn top(&self) -> f32 {
+        if self.full_screen {
+            return 0.0;
+        }
+        self.chrome_height() + self.notices.len() as f32 * NOTICE_HEIGHT
+    }
+
+    pub fn with_state<T>(&self, run: impl FnOnce(&State) -> T) -> T {
+        let text = strings();
+        let tabs = self.tabs.list().iter();
+        let views: Vec<_> = tabs
+            .map(|tab| TabView {
+                title: self.title(tab),
+                loading: tab.request.is_some(),
+                pinned: tab.pinned,
+            })
+            .collect();
+        let bar = self.bar.iter();
+        let items: Vec<_> = bar
+            .map(|mark| BarItem {
+                title: mark_title(mark),
+                folder: mark.url.is_none(),
+            })
+            .collect();
+        let tab = self.tabs.current();
+        let url = tab.url();
+        let failed = tab.loaded.as_ref().is_some_and(|loaded| loaded.failed);
+        run(&State {
+            width: self.size.0,
+            tabs: &views,
+            active: self.tabs.active(),
+            spin: (self.started.elapsed().as_secs_f32() / SPIN_TURN).fract(),
+            address: &self.address,
+            editing: self.focus == Focus::Address,
+            placeholder: text.placeholder,
+            not_secure: text.not_secure,
+            security: match url.map(Url::scheme) {
+                _ if failed => Security::Internal,
+                Some("https") => Security::Secure,
+                Some("http") => Security::NotSecure,
+                _ => Security::Internal,
+            },
+            can_back: tab.can_travel(false),
+            can_forward: tab.can_travel(true),
+            bookmarked: url
+                .is_some_and(is_web)
+                .then(|| self.current_mark().is_some()),
+            maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
+            hover: match self.over {
+                Over::Chrome(hit) => Some(hit),
+                _ => None,
+            },
+            menu_open: matches!(&self.overlay, Overlay::Popup(popup) if popup.main),
+            bar: self.bar_shown().then_some(Bar {
+                items: &items,
+                other: self.has_other.then_some(text.other_folder),
+                hint: text.bar_hint,
+            }),
+            dragged: match self.drag {
+                Drag::Tab {
+                    index,
+                    grip,
+                    moving: true,
+                    ..
+                } => Some((index, self.mouse.0 - grip)),
+                _ => None,
+            },
+        })
+    }
+
+    /// Notices and the find bar.
+    fn base_panels(&self) -> Panel<'_> {
+        let mut panel = Panel::default();
+        let text = strings();
+        let mut y = self.chrome_height();
+        if !self.full_screen {
+            for (index, notice) in self.notices.iter().enumerate() {
+                let area = rect(0.0, y, self.size.0, NOTICE_HEIGHT);
+                panel.add(area, Look::Ground(Color::rgb(0x27272a)), None);
+                let line = rect(0.0, y + NOTICE_HEIGHT - 1.0, self.size.0, 1.0);
+                panel.add(line, Look::Line, None);
+                let close = rect(self.size.0 - 36.0, y + 7.0, 26.0, 26.0);
+                panel.icon(close, icons::STOP, 0, Action::Dismiss(index));
+                let mut end = close.x - 10.0;
+                let message = match notice {
+                    Notice::Text(message) => Cow::Borrowed(message.as_str()),
+                    Notice::Restore => {
+                        let width = self.button_width(text.restore);
+                        end -= width + 10.0;
+                        let area = rect(end + 10.0, y + 6.0, width, 28.0);
+                        let accept = Action::Accept(index);
+                        panel.button(area, text.restore, Button::Primary, accept);
+                        let count = count_tabs(&self.offer).to_string();
+                        text.restore_question.replace("{}", &count).into()
+                    }
+                };
+                panel.text(
+                    rect(16.0, y, end - 16.0, NOTICE_HEIGHT),
+                    message,
+                    Type::Small,
+                );
+                y += NOTICE_HEIGHT;
+            }
+        }
+        self.find_panel(self.top(), &mut panel);
+        panel
+    }
+
+    /// Everything that is drawn above page and toolbar.
+    pub fn panels(&self) -> Vec<Element<'_, Action>> {
+        let mut panel = self.base_panels();
+        match &self.overlay {
+            Overlay::None => {}
+            Overlay::Popup(popup) => self.popup_panel(popup, &mut panel),
+            Overlay::Editor(editor) => self.editor_panel(editor, &mut panel),
+            Overlay::Clear(dialog) => self.clear_panel(dialog, &mut panel),
+            Overlay::Close(dialog) => self.close_panel(dialog, &mut panel),
+            Overlay::DeleteFolder(_, count) => self.delete_folder_panel(*count, &mut panel),
+        }
+        panel.elements
+    }
+
+    /// Index of the first element of the menu, bubble or dialog in [`Self::panels`].
+    pub fn overlay_start(&self) -> usize {
+        self.base_panels().elements.len()
+    }
+
+    /// A dialog in the middle, over a darkened window. Returns the area for its content.
+    pub fn dialog_box(&self, width: f32, height: f32, panel: &mut Panel) -> Rect {
+        let (all_width, all_height) = self.size;
+        let shade = Color {
+            a: 140,
+            ..Color::BLACK
+        };
+        let all = rect(0.0, 0.0, all_width, all_height);
+        panel.add(all, Look::Ground(shade), Some(Action::Cancel));
+        let width = width.min(all_width - 16.0);
+        let x = (all_width - width) / 2.0;
+        let y = ((all_height - height) / 3.0).max(8.0);
+        panel.add(rect(x, y, width, height), Look::Box, None);
+        rect(x + 24.0, y + 20.0, width - 48.0, height - 40.0)
+    }
+
+    /// The two buttons at the bottom right of a dialog.
+    pub fn dialog_buttons(&self, inside: Rect, confirm: &'static str, panel: &mut Panel) {
+        let cancel = strings().cancel;
+        let y = inside.y + inside.height - 32.0;
+        let width = self.button_width(cancel);
+        let x = inside.x + inside.width - width;
+        panel.button(
+            rect(x, y, width, 32.0),
+            cancel,
+            Button::Plain,
+            Action::Cancel,
+        );
+        let width = self.button_width(confirm);
+        let x = x - width - 8.0;
+        let area = rect(x, y, width, 32.0);
+        panel.button(area, confirm, Button::Primary, Action::Confirm);
+    }
+
+    /// The content of the browser's own page, in the visible area and in CSS pixels.
+    pub fn inner_elements(&self) -> Vec<Element<'_, Action>> {
+        let mut panel = Panel::default();
+        match &self.inner {
+            Some(Inner::History(page)) => self.history_panel(page, &mut panel),
+            Some(Inner::Bookmarks(page)) => self.marks_panel(page, &mut panel),
+            Some(Inner::Settings) => self.settings_panel(&mut panel),
+            None => {}
+        }
+        panel.elements
+    }
+
+    pub fn inner_height(&self) -> f32 {
+        match &self.inner {
+            Some(Inner::History(page)) => page.height(),
+            Some(Inner::Bookmarks(page)) => page.height(),
+            Some(Inner::Settings) => super::options::SETTINGS_HEIGHT,
+            None => 0.0,
+        }
+    }
+
+    /// Title and search field that stay at the top of a page while its rows scroll.
+    pub fn inner_header<'a>(&self, title: &'a str, height: f32, panel: &mut Panel<'a>) {
+        let width = self.viewport().width;
+        panel.add(rect(0.0, 0.0, width, height), Look::Ground(GROUND), None);
+        let (x, _) = self.column();
+        panel.text(rect(x, 20.0, 220.0, 32.0), title, Type::Title);
+    }
+
+    /// Draws the whole window. `scale` is pixels per logical pixel.
+    pub fn draw(&self, canvas: &mut Canvas, scale: f32) {
+        let width = canvas.width;
+        let top = ((self.top() * scale).round() as usize).min(canvas.height);
+        let mut below = Canvas {
+            pixels: &mut canvas.pixels[top * width..],
+            width,
+            height: canvas.height - top,
+        };
+        self.draw_page(&mut below, scale);
+        if self.chrome_shown() {
+            self.with_state(|state| fang_ui::draw(state, &self.fonts, canvas, scale));
+        }
+        let hover = match self.over {
+            Over::Panel(index) => Some(index),
+            _ => None,
+        };
+        draw_panel(&self.panels(), hover, &self.fonts, canvas, scale);
+    }
+
+    /// Whether something may lie over the tabs and the toolbar, or over the page.
+    pub fn is_covered(&self) -> bool {
+        !self.panels().is_empty()
+    }
+
+    /// Draws the tabs and the toolbar only.
+    pub fn draw_top(&self, canvas: &mut Canvas, scale: f32) {
+        self.with_state(|state| fang_ui::draw(state, &self.fonts, canvas, scale));
+    }
+
+    /// Whether the sign of a loading tab can be seen.
+    pub fn shows_loading(&self) -> bool {
+        let window = self.window.as_ref();
+        self.tabs.list().iter().any(|tab| tab.request.is_some())
+            && self.chrome_shown()
+            && window.is_some_and(|window| window.is_minimized() != Some(true))
+    }
+
+    fn draw_page(&self, canvas: &mut Canvas, scale: f32) {
+        let tab = self.tabs.current();
+        let zoom = scale * self.zoom();
+        match (&tab.page, &self.inner) {
+            (_, Some(_)) => {
+                canvas.pixels.fill(pixel(GROUND));
+                let hover = match self.over {
+                    Over::Inner(index) => Some(index),
+                    _ => None,
+                };
+                draw_panel(&self.inner_elements(), hover, &self.fonts, canvas, zoom);
+            }
+            (Some(page), None) => {
+                let pictures: &dyn fang_paint::Pictures = match &tab.loaded {
+                    Some(loaded) => &loaded.pictures,
+                    None => &fang_paint::NoPictures,
+                };
+                paint(page, &self.fonts, pictures, tab.scroll, zoom, canvas);
+                if let Some(loaded) = &tab.loaded {
+                    loaded.pictures.release_hidden();
+                }
+                self.draw_matches(page, tab.scroll, zoom, canvas);
+            }
+            (None, None) => canvas.pixels.fill(pixel(GROUND)),
+        }
+        let view = self.viewport().height;
+        if let Some((thumb, length)) = thumb(view, self.page_height(), tab.scroll) {
+            let bar = Rect {
+                x: canvas.width as f32 - (SCROLLBAR - 3.0) * scale,
+                y: thumb * zoom + 2.0 * scale,
+                width: (SCROLLBAR - 6.0) * scale,
+                height: length * zoom - 4.0 * scale,
+            };
+            let color = Color {
+                a: 150,
+                ..Color::rgb(0x808080)
+            };
+            canvas.rounded(bar, SCROLLBAR * scale, color);
+        }
+    }
+
+    /// Where a menu for this button goes, or else the position of the mouse.
+    pub fn menu_place(&self, hit: Hit) -> (f32, f32) {
+        match self.chrome_area(hit) {
+            Some(area) => (area.x, area.y + area.height + 4.0),
+            None => self.mouse,
+        }
+    }
+}
+
+fn pixel(color: Color) -> u32 {
+    u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
+}
+
+/// What a bookmark is called in lists.
+pub fn mark_title(mark: &fang_store::Bookmark) -> &str {
+    match (&mark.url, mark.title.is_empty()) {
+        (Some(url), true) => url,
+        _ => &mark.title,
+    }
+}

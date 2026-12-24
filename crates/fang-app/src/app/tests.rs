@@ -1,0 +1,944 @@
+//! Uses the browser like a person would, but without a window. With `FANG_SHOTS` set to a folder,
+//! pictures of what it looks like are saved there.
+
+use super::*;
+use crate::test::{TempDir, serve};
+use fang_paint::Canvas;
+use fang_store::Store;
+use fang_ui::Look;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
+use winit::keyboard::{Key, NamedKey};
+
+const CTRL: ModifiersState = ModifiersState::CONTROL;
+const SHIFT: ModifiersState = ModifiersState::SHIFT;
+
+/// The files and cookies that all tests share must not be cleared while others count on them.
+static SHARED: Mutex<()> = Mutex::new(());
+
+struct Browser {
+    app: App,
+    events: Receiver<Event>,
+    /// How often pictures arrived.
+    pictures: usize,
+}
+
+impl Browser {
+    fn start(dir: &Path, address: Option<&str>) -> Self {
+        let (sender, events) = channel();
+        let sender = Mutex::new(sender);
+        let send: SendEvent = Arc::new(move |event| {
+            let _ = sender.lock().unwrap().send(event);
+        });
+        let url = address.map(|address| Url::parse(address).unwrap());
+        let app = App::new(Profile::open(dir).unwrap(), url, send);
+        let mut browser = Self {
+            app,
+            events,
+            pictures: 0,
+        };
+        browser.settle();
+        browser
+    }
+
+    fn next_event(&mut self) {
+        let event = self.events.recv_timeout(Duration::from_secs(20));
+        let event = event.expect("something never finished");
+        self.pictures += usize::from(matches!(event, Event::Pictures(..)));
+        self.app.event(event);
+    }
+
+    /// Waits until everything is loaded, saved and shown.
+    fn settle(&mut self) {
+        loop {
+            let (done, is_done) = channel();
+            self.app
+                .worker
+                .ask(|_| Ok(()), move |_, ()| done.send(()).unwrap());
+            let mut events = 0;
+            while is_done.try_recv().is_err() {
+                self.next_event();
+                events += 1;
+            }
+            let loading = self.app.tabs.list().iter().any(|tab| tab.request.is_some());
+            if events == 1 && !loading {
+                return;
+            }
+        }
+    }
+
+    /// Waits until everything is saved, even while a page is loading.
+    fn settle_store(&mut self) {
+        let (done, is_done) = channel();
+        self.app.worker.run(move |_| {
+            done.send(()).unwrap();
+            Ok(())
+        });
+        is_done.recv().unwrap();
+    }
+
+    fn press(&mut self, modifiers: ModifiersState, key: &str) {
+        self.app.modifiers_changed(modifiers);
+        let named = match key {
+            "Enter" => Some(NamedKey::Enter),
+            "Escape" => Some(NamedKey::Escape),
+            "Tab" => Some(NamedKey::Tab),
+            "Delete" => Some(NamedKey::Delete),
+            "Down" => Some(NamedKey::ArrowDown),
+            "End" => Some(NamedKey::End),
+            "PageDown" => Some(NamedKey::PageDown),
+            "F3" => Some(NamedKey::F3),
+            "F5" => Some(NamedKey::F5),
+            "F11" => Some(NamedKey::F11),
+            _ => None,
+        };
+        match named {
+            Some(named) => self.app.key(&Key::Named(named), None),
+            None => self.app.key(&Key::Character(key.into()), Some(key)),
+        }
+        if key != "Tab" {
+            self.app.modifiers_changed(ModifiersState::empty());
+        }
+        self.settle();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for char in text.chars() {
+            self.press(ModifiersState::empty(), &char.to_string());
+        }
+    }
+
+    fn go(&mut self, address: &str) {
+        self.press(CTRL, "l");
+        self.app.address.set(address);
+        self.press(ModifiersState::empty(), "Enter");
+    }
+
+    fn click(&mut self, (x, y): (f32, f32), button: Button) {
+        self.app.mouse_moved(x, y);
+        self.app.mouse_down(button);
+        if button == Button::Left {
+            self.app.mouse_up();
+        }
+        self.app.last_click = None;
+        self.settle();
+    }
+
+    /// Where a text or button is, in menus, dialogs and our own pages.
+    fn find(&self, wanted: &str) -> Option<(f32, f32)> {
+        let is_it = |look: &Look| match look {
+            Look::Text { text: label, .. }
+            | Look::Button { label, .. }
+            | Look::Check { label, .. }
+            | Look::Item { label, .. } => label == wanted,
+            _ => false,
+        };
+        let middle =
+            |area: fang_layout::Rect| (area.x + area.width / 2.0, area.y + area.height / 2.0);
+        let panels = self.app.panels();
+        if let Some(found) = panels.iter().rfind(|element| is_it(&element.look)) {
+            return Some(middle(found.area));
+        }
+        let inner = self.app.inner_elements();
+        let found = inner.iter().rfind(|element| is_it(&element.look))?;
+        let (x, y) = middle(found.area);
+        Some((x, y + self.app.top()))
+    }
+
+    fn click_on(&mut self, wanted: &str) {
+        let place = self.find(wanted);
+        let place = place.unwrap_or_else(|| panic!("{wanted:?} is not there"));
+        self.click(place, Button::Left);
+    }
+
+    fn click_button(&mut self, hit: Hit) {
+        let area = self.app.chrome_area(hit).unwrap();
+        self.click((area.x + 10.0, area.y + 10.0), Button::Left);
+    }
+
+    /// The middle of a tab.
+    fn tab(&self, index: usize) -> (f32, f32) {
+        let area = self.app.with_state(|state| state.slot(index));
+        (area.x + 18.0, area.y + 10.0)
+    }
+
+    fn addresses(&self) -> Vec<&str> {
+        let tabs = self.app.tabs.list().iter();
+        tabs.map(|tab| tab.url().map_or("", Url::as_str)).collect()
+    }
+
+    fn address(&self) -> &str {
+        self.app.tabs.current().url().map_or("", Url::as_str)
+    }
+
+    fn notices(&self) -> usize {
+        self.app.notices.len()
+    }
+
+    /// Closes the browser like a click on its cross.
+    fn close(mut self) {
+        self.app.finish();
+    }
+
+    /// Ends the browser as if it had crashed after its last regular save.
+    fn crash(mut self) {
+        self.app.save();
+        self.app.worker.finish();
+    }
+
+    fn picture(&mut self, name: &str) -> Vec<u32> {
+        let (width, height) = (self.app.size.0 as usize, self.app.size.1 as usize);
+        let mut pixels = vec![0; width * height];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width,
+            height,
+        };
+        self.app.draw(&mut canvas, 1.0);
+        if let Some(folder) = std::env::var_os("FANG_SHOTS") {
+            let file = std::fs::File::create(Path::new(&folder).join(name)).unwrap();
+            let bytes: Vec<u8> = pixels
+                .iter()
+                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
+                .collect();
+            let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&bytes).unwrap();
+        }
+        pixels
+    }
+}
+
+fn store(dir: &TempDir) -> Store {
+    Store::open(dir.path()).unwrap().store
+}
+
+/// A page with its own path as title, a heading, and many lines.
+fn site() -> String {
+    serve(|path| {
+        let lines: String = (1..200).map(|n| format!("<p>Satır {n}")).collect();
+        format!("<title>Sayfa {path}</title><h1>Işık {path}</h1><a href='/next'>next</a>{lines}")
+    })
+}
+
+#[test]
+fn remembers_typed_visits_and_titles() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), None);
+    browser.go(&format!("{site}/a"));
+    browser.press(ModifiersState::empty(), "F5");
+    browser.click_link("next");
+    browser.press(ModifiersState::ALT, "x");
+    browser.app.travel(false);
+    browser.settle();
+    browser.close();
+    let visits = store(&dir).history("", 0..i64::MAX, 0, 10).unwrap();
+    let seen: Vec<_> = visits.iter().map(|visit| visit.title.as_str()).collect();
+    // Neither a reload nor going back is a new visit.
+    assert_eq!(seen, ["Sayfa /next", "Sayfa /a"]);
+}
+
+impl Browser {
+    /// Clicks the first link of the page.
+    fn click_link(&mut self, href_part: &str) {
+        let links = &self.app.tabs.current().page.as_ref().unwrap().links;
+        let (area, _) = links
+            .iter()
+            .find(|(_, href)| href.contains(href_part))
+            .unwrap();
+        let zoom = self.app.zoom();
+        let scroll = self.app.tabs.current().scroll;
+        let (x, y) = (area.x + 2.0, area.y + area.height / 2.0 - scroll);
+        let place = (x * zoom, y * zoom + self.app.top());
+        self.click(place, Button::Left);
+    }
+}
+
+#[test]
+fn shows_searches_and_deletes_history() {
+    let (dir, site) = (TempDir::new(), site());
+    {
+        let mut store = store(&dir);
+        let now = now();
+        for (hours, title) in [(26, "Dünkü <b>sayfa</b>"), (50, "Eski sayfa"), (60, "")] {
+            let url = format!("https://ornek{hours}.test/yol?a=1&b=<i>");
+            store
+                .add_visit(&url, title, now - hours * 3_600_000, false)
+                .unwrap();
+        }
+    }
+    let mut browser = Browser::start(dir.path(), None);
+    for path in ["/bir", "/iki", "/uc"] {
+        browser.go(&format!("{site}{path}"));
+    }
+    browser.press(CTRL, "h");
+    assert_eq!(browser.address(), "fang://history");
+    // What looks like HTML in a title is only text.
+    assert!(browser.find("Dünkü <b>sayfa</b>").is_some());
+    browser.picture("history.png");
+    browser.type_text("DUNKU");
+    assert!(browser.find("Sayfa /bir").is_none());
+    browser.picture("history-search.png");
+    browser.press(CTRL, "a");
+    browser.press(ModifiersState::empty(), "Delete");
+    assert!(browser.find("Sayfa /bir").is_some());
+
+    // The bin at the end of the row.
+    let (_, y) = browser.find("Sayfa /iki").unwrap();
+    let (x, width) = browser.app.column();
+    browser.click((x + width - 20.0, y), Button::Left);
+    assert!(browser.find("Sayfa /iki").is_none());
+
+    let place = browser.find("Sayfa /bir").unwrap();
+    browser.click(place, Button::Right);
+    browser.picture("history-menu.png");
+    browser.click_on(strings().more_from_site);
+    assert!(browser.find("Eski sayfa").is_none());
+    browser.click_on("Sayfa /bir");
+    assert_eq!(browser.address(), format!("{site}/bir"));
+    browser.close();
+    assert!(
+        store(&dir)
+            .history("iki", 0..i64::MAX, 0, 9)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn reads_long_history_in_parts() {
+    let dir = TempDir::new();
+    {
+        let mut store = store(&dir);
+        let start = now();
+        for index in 0..400 {
+            let url = format!("https://a.test/{index}");
+            store.add_visit(&url, &url, start - index, false).unwrap();
+        }
+    }
+    let mut browser = Browser::start(dir.path(), None);
+    browser.go("fang://history");
+    let height = browser.app.page_height();
+    browser.app.focus = Focus::Page;
+    for _ in 0..5 {
+        browser.press(ModifiersState::empty(), "End");
+    }
+    assert!(browser.app.page_height() > 2.0 * height);
+    assert!(browser.find("https://a.test/399").is_some());
+    // Only what is visible is put together.
+    assert!(browser.app.inner_elements().len() < 200);
+}
+
+#[test]
+fn bookmarks_a_page_and_edits_it() {
+    let (dir, site) = (TempDir::new(), site());
+    let text = strings();
+    let mut browser = Browser::start(dir.path(), None);
+    browser.picture("new-tab.png");
+    browser.go(&format!("{site}/a"));
+    assert_eq!(browser.app.current_mark(), None);
+    browser.press(CTRL, "d");
+    assert!(browser.app.current_mark().is_some());
+    browser.type_text("Güzel <u>");
+    browser.click_on(text.bar_folder);
+    browser.picture("bookmark-bubble.png");
+    browser.click_on(text.other_folder);
+    browser.click_on(text.done);
+    browser.close();
+    let marks = store(&dir).bookmarks(fang_store::OTHER).unwrap();
+    assert_eq!(marks[0].title, "Güzel <u>");
+
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    assert!(browser.app.current_mark().is_some());
+    browser.press(CTRL | SHIFT, "b");
+    browser.picture("bookmarked.png");
+    browser.click_button(Hit::BarOther);
+    browser.picture("bar-folder.png");
+    browser.click_on("Güzel <u>");
+    assert_eq!(browser.address(), format!("{site}/a"));
+    browser.click_button(Hit::Bookmark);
+    browser.click_on(text.remove);
+    assert_eq!(browser.app.current_mark(), None);
+    browser.close();
+    assert!(store(&dir).search_bookmarks("", 9).unwrap().is_empty());
+}
+
+#[test]
+fn manages_bookmarks() {
+    let dir = TempDir::new();
+    let text = strings();
+    {
+        let mut store = store(&dir);
+        for name in ["Bir", "İki", "Üç"] {
+            let url = format!("https://{}.test/", fang_store::fold(name));
+            store
+                .add_bookmark(fang_store::TOOLBAR, name, Some(&url), 1)
+                .unwrap();
+        }
+    }
+    let mut browser = Browser::start(dir.path(), None);
+    browser.press(CTRL | SHIFT, "o");
+    browser.click_on(text.bar_folder);
+    browser.click_on(text.new_folder);
+    browser.type_text("Haberler");
+    browser.picture("bookmark-folder.png");
+    browser.press(ModifiersState::empty(), "Enter");
+    browser.picture("bookmarks.png");
+    let place = browser.find("Haberler").unwrap();
+    browser.click(place, Button::Right);
+    browser.click_on(text.move_up);
+    let place = browser.find("Bir").unwrap();
+    browser.click(place, Button::Right);
+    browser.click_on(text.edit);
+    browser.press(ModifiersState::empty(), "Tab");
+    browser
+        .app
+        .editor_field()
+        .unwrap()
+        .set("javascript:alert(1)");
+    browser.click_on(text.bar_folder);
+    browser.picture("bookmark-edit.png");
+    browser.click_on("Haberler");
+    browser.press(ModifiersState::empty(), "Enter");
+    let titles = |marks: &[Bookmark]| {
+        let titles = marks.iter().map(|mark| mark.title.clone());
+        titles.collect::<Vec<_>>().join(",")
+    };
+    assert_eq!(titles(&browser.app.bar), "İki,Haberler,Üç");
+    browser.click_on("Haberler");
+    assert!(browser.find("Bir").is_some());
+    let folder = browser.app.bar[1].id;
+    browser.app.act(Action::DeleteMark(folder));
+    browser.settle();
+    browser.picture("delete-folder.png");
+    browser.click_on(text.cancel);
+    assert_eq!(browser.app.bar.len(), 3);
+    // The search looks into all folders.
+    browser.press(CTRL, "f");
+    browser.type_text("test");
+    assert!(browser.find("Bir").is_some() && browser.find("İki").is_some());
+    assert_eq!(
+        store(&dir).find_bookmark("https://bir.test/").unwrap(),
+        Some(3),
+        "an address that is not a web page was taken"
+    );
+    browser.app.act(Action::DeleteMark(folder));
+    browser.settle();
+    browser.press(ModifiersState::empty(), "Enter");
+    assert_eq!(titles(&browser.app.bar), "İki,Üç");
+}
+
+#[test]
+fn imports_and_exports_bookmarks() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    let file = dir.path().join("in.html");
+    let html = "<DL><p><DT><H3>Dış</H3><DL><p><DT><A HREF=\"https://a.test/\">Işık &amp; ses</A>
+        <DT><A HREF=\"javascript:alert(1)\">kötü</A></DL><p></DL>";
+    std::fs::write(&file, html).unwrap();
+    browser.app.import_from(file);
+    browser.settle();
+    browser.app.import_from(dir.path().join("missing.html"));
+    browser.settle();
+    assert_eq!(browser.notices(), 2);
+    let out = dir.path().join("out.html");
+    browser.app.export_to(out.clone());
+    browser.settle();
+    let html = std::fs::read_to_string(out).unwrap();
+    assert!(html.contains("Işık &amp; ses") && html.contains("https://a.test/"));
+
+    // An imported script is a bookmark that opens nothing.
+    browser.press(CTRL | SHIFT, "o");
+    browser.type_text("kötü");
+    let before = browser.address().to_owned();
+    browser.click_on("kötü");
+    assert_eq!(browser.address(), before);
+}
+
+#[test]
+fn restores_tabs_without_loading_them() {
+    let dir = TempDir::new();
+    let loads = Arc::new(Mutex::new(Vec::new()));
+    let seen = loads.clone();
+    let site = serve(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        format!("<title>T {path}</title>{}", "<p>x".repeat(300))
+    });
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    browser.app.scroll_to(700.0);
+    for path in ["/b", "/c"] {
+        browser.press(CTRL, "t");
+        browser.go(&format!("{site}{path}"));
+    }
+    browser.app.act(Action::Pin(1));
+    browser.close();
+
+    loads.lock().unwrap().clear();
+    let mut browser = Browser::start(dir.path(), None);
+    let want = ["/b", "/a", "/c"].map(|path| format!("{site}{path}"));
+    assert_eq!(browser.addresses(), want);
+    assert!(browser.app.tabs.list()[0].pinned);
+    assert_eq!(*loads.lock().unwrap(), ["/c"], "only the visible tab loads");
+    assert_eq!(browser.app.tabs.list()[1].title(), Some("T /a"));
+    assert!(browser.app.tabs.list()[1].loaded.is_none());
+    browser.click(browser.tab(1), Button::Left);
+    assert_eq!(browser.app.tabs.current().scroll, 700.0);
+    assert_eq!(*loads.lock().unwrap(), ["/c", "/a"]);
+    let visits = |browser: Browser| {
+        browser.close();
+        store(&dir).history("", 0..i64::MAX, 0, 9).unwrap().len()
+    };
+    // Coming back is not a visit.
+    assert_eq!(visits(browser), 3);
+}
+
+#[test]
+fn restores_tabs_after_a_crash_but_not_twice() {
+    let (dir, site) = (TempDir::new(), site());
+    let address = format!("{site}/a");
+    let mut browser = Browser::start(dir.path(), Some(&address));
+    browser.crash();
+    browser = Browser::start(dir.path(), None);
+    assert_eq!((browser.address(), browser.notices()), (&*address, 0));
+    // It crashes again before anything was saved, so the page may be the reason.
+    browser.app.worker.finish();
+    browser = Browser::start(dir.path(), None);
+    assert_eq!((browser.address(), browser.notices()), ("", 1));
+    browser.picture("restore.png");
+    // Even a third crash does not lose the tabs.
+    browser.crash();
+    browser = Browser::start(dir.path(), None);
+    assert_eq!(browser.notices(), 1);
+    browser.click_on(strings().restore);
+    assert!(browser.addresses().contains(&&*address));
+    assert_eq!(browser.notices(), 0);
+    browser.close();
+}
+
+#[test]
+fn keeps_no_tabs_if_not_wanted() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    browser.app.act(Action::Set(Settings {
+        restore: false,
+        ..browser.app.settings
+    }));
+    browser.close();
+    let last = store(&dir).begin_session().unwrap();
+    assert!(last.windows[0].tabs.is_empty());
+}
+
+#[test]
+fn saves_only_after_changes() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    assert!(browser.app.next_tick().is_some());
+    browser.app.save();
+    assert_eq!(
+        browser.app.next_tick(),
+        None,
+        "an idle browser has no timer"
+    );
+    browser.app.mouse_moved(300.0, 300.0);
+    browser.app.scroll_by(0.0);
+    assert_eq!(browser.app.next_tick(), None);
+    browser.app.scroll_by(50.0);
+    let first = browser.app.next_tick();
+    browser.app.scroll_by(50.0);
+    // Constant scrolling must not put the save off for ever.
+    assert!(first.is_some() && browser.app.next_tick() == first);
+}
+
+#[test]
+fn finds_text_in_the_page() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    browser.press(CTRL, "f");
+    browser.type_text("SATIR 1");
+    let count = |browser: &Browser| {
+        let bar = browser.app.panels();
+        let mut texts = bar.iter().filter_map(|element| match &element.look {
+            Look::Text { text, .. } => Some(text.to_string()),
+            _ => None,
+        });
+        texts.next().unwrap()
+    };
+    // 1, 10 to 19 and 100 to 199.
+    assert_eq!(count(&browser), "1/111");
+    let pixels = browser.picture("find.png");
+    assert!(pixels.contains(&0xffeb3b) && pixels.contains(&0xff9632));
+    browser.press(ModifiersState::empty(), "Enter");
+    browser.press(ModifiersState::empty(), "F3");
+    assert_eq!(count(&browser), "3/111");
+    for _ in 0..3 {
+        browser.press(SHIFT, "Enter");
+    }
+    assert_eq!(count(&browser), "111/111");
+    assert!(browser.app.tabs.current().scroll > 3000.0);
+    browser.picture("find-last.png");
+    browser.click_on("Aa");
+    assert_eq!(count(&browser), "0/0");
+    // Another width changes the layout, but not what is found.
+    browser.click_on("Aa");
+    browser.app.resized((500.0, 400.0));
+    assert!(count(&browser).ends_with("/111"));
+    browser.press(ModifiersState::empty(), "Escape");
+    assert!(browser.app.find.is_none());
+}
+
+#[test]
+fn keeps_zoom_per_site() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    let width = browser.app.viewport().width;
+    browser.press(CTRL, "+");
+    browser.press(CTRL, "+");
+    assert_eq!(browser.app.zoom_percent(), 125);
+    assert!(browser.app.viewport().width < width);
+    browser.click_link("next");
+    assert_eq!(browser.app.zoom_percent(), 125);
+    let other = site.replace("127.0.0.1", "localhost");
+    browser.go(&other);
+    assert_eq!(browser.app.zoom_percent(), 100);
+    browser.close();
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    assert_eq!(browser.app.zoom_percent(), 125);
+    browser.press(CTRL, "0");
+    browser.close();
+    assert!(store(&dir).sites().unwrap().is_empty());
+}
+
+#[test]
+fn clears_browsing_data() {
+    let _guard = SHARED.lock();
+    let (dir, site) = (TempDir::new(), site());
+    {
+        let mut store = store(&dir);
+        let old = now() - 48 * 3_600_000;
+        store
+            .add_visit("https://eski.test/", "Eski", old, false)
+            .unwrap();
+    }
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/gizli-sayfa")));
+    browser.press(CTRL, "+");
+    browser.press(CTRL, "t");
+    browser.go(&format!("{site}/gizli-iki"));
+    browser.press(CTRL, "w");
+    let client = &Loader::shared();
+    client.add_cookie("gizli");
+    browser.app.save();
+    browser.settle();
+    assert_eq!(client.cookies().len(), 1);
+    browser.press(CTRL | SHIFT, "Delete");
+    browser.picture("clear.png");
+    browser.click_on(strings().clear_sites);
+    browser.click_on(strings().delete);
+    assert_eq!(browser.notices(), 0);
+    assert!(client.cookies().is_empty());
+    assert_eq!(browser.app.zoom_percent(), 100);
+    assert!(!browser.app.tabs.can_reopen());
+    browser.press(CTRL, "h");
+    assert!(browser.find("Eski").is_some());
+    assert!(browser.find("Sayfa /gizli-sayfa").is_none());
+    // The open tab is saved again, and is all that is left on the disk.
+    browser.app.act(Action::CloseTab(0));
+    browser.settle();
+    browser.app.tabs.forget_history();
+    browser.app.save();
+    browser.settle();
+    browser.press(CTRL | SHIFT, "Delete");
+    browser.press(ModifiersState::empty(), "Enter");
+    browser.close();
+    let bytes = std::fs::read(dir.path().join("fang.db")).unwrap();
+    let left = String::from_utf8_lossy(&bytes);
+    assert!(
+        !left.contains("gizli"),
+        "traces of the pages are still there"
+    );
+    assert!(left.contains("eski.test"));
+}
+
+#[test]
+fn clears_on_exit() {
+    let _guard = SHARED.lock();
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/gizli")));
+    browser.press(CTRL, "+");
+    browser.app.act(Action::Set(Settings {
+        clear_on_exit: true,
+        ..browser.app.settings
+    }));
+    browser.close();
+    let bytes = std::fs::read(dir.path().join("fang.db")).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("gizli"));
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/gizli")));
+    assert_eq!(browser.app.zoom_percent(), 100);
+    browser.settle();
+    browser.crash();
+    drop(Browser::start(dir.path(), None));
+    assert!(
+        store(&dir)
+            .history("", 0..i64::MAX, 0, 9)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn moves_tabs_with_the_mouse() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    let own = ["fang://history", "fang://bookmarks", "fang://settings"];
+    browser.go(own[0]);
+    for address in &own[1..] {
+        browser.press(CTRL, "t");
+        browser.go(address);
+    }
+    let from = browser.tab(0);
+    browser.app.mouse_moved(from.0, from.1);
+    browser.app.mouse_down(Button::Left);
+    browser.app.mouse_moved(from.0 + 3.0, from.1);
+    assert_eq!(browser.addresses(), own, "a shaky click moves nothing");
+    browser.app.mouse_moved(from.0 + 200.0, from.1);
+    browser.picture("drag-tab.png");
+    browser.app.mouse_moved(from.0 + 500.0, from.1);
+    browser.app.mouse_up();
+    assert_eq!(browser.addresses(), [own[1], own[2], own[0]]);
+    assert_eq!(browser.address(), own[0]);
+
+    browser.press(CTRL, "1");
+    assert_eq!(browser.address(), own[1]);
+    browser.press(CTRL, "9");
+    assert_eq!(browser.address(), own[0]);
+    browser.press(CTRL, "Tab");
+    assert_eq!(browser.address(), own[1]);
+    browser.app.modifiers_changed(ModifiersState::empty());
+    browser.press(CTRL, "Tab");
+    assert_eq!(browser.address(), own[0]);
+    browser.app.modifiers_changed(ModifiersState::empty());
+    browser.click(browser.tab(1), Button::Middle);
+    assert_eq!(browser.addresses(), [own[1], own[0]]);
+}
+
+#[test]
+fn asks_before_closing_several_tabs() {
+    let dir = TempDir::new();
+    let text = strings();
+    let mut browser = Browser::start(dir.path(), None);
+    for _ in 0..3 {
+        browser.press(CTRL, "t");
+    }
+    browser.click(browser.tab(1), Button::Right);
+    browser.picture("tab-menu.png");
+    browser.click_on(text.close_right);
+    assert_eq!(browser.addresses().len(), 4);
+    browser.picture("close-question.png");
+    browser.press(ModifiersState::empty(), "Escape");
+    assert_eq!(browser.addresses().len(), 4);
+    browser.click(browser.tab(1), Button::Right);
+    browser.click_on(text.close_right);
+    browser.click_on(text.always_ask);
+    browser.click_on(text.close);
+    assert_eq!(browser.addresses().len(), 2);
+    browser.app.ask_to_quit();
+    assert!(browser.app.wants_to_quit(), "the answer is remembered");
+    browser.close();
+    let browser = Browser::start(dir.path(), None);
+    assert!(!browser.app.settings.warn_close);
+}
+
+#[test]
+fn closing_the_last_tab_follows_the_setting() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    browser.go("fang://settings");
+    browser.picture("settings.png");
+    browser.click_on(strings().last_tab_new);
+    browser.press(CTRL, "w");
+    assert!(!browser.app.wants_to_quit());
+    assert_eq!(browser.addresses(), [""]);
+    browser.go("fang://settings");
+    browser.click_on(strings().last_tab_window);
+    browser.press(CTRL, "w");
+    assert!(browser.app.wants_to_quit());
+}
+
+#[test]
+fn full_screen_hides_everything_but_the_page() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    browser.press(ModifiersState::empty(), "F11");
+    assert_eq!(browser.app.viewport().height, browser.app.size.1);
+    browser.app.mouse_moved(500.0, 300.0);
+    assert!(!browser.app.chrome_shown());
+    browser.picture("full-screen.png");
+    browser.app.mouse_moved(500.0, 0.0);
+    assert!(browser.app.chrome_shown());
+    browser.app.mouse_moved(500.0, 60.0);
+    assert!(browser.app.chrome_shown());
+    browser.app.mouse_moved(500.0, 300.0);
+    assert!(!browser.app.chrome_shown());
+    browser.press(ModifiersState::empty(), "F11");
+    assert!(browser.app.chrome_shown());
+}
+
+#[test]
+fn a_web_page_cannot_reach_our_own_pages() {
+    let dir = TempDir::new();
+    let site = serve(|path| match path {
+        "/redirect" => ">fang://settings".into(),
+        "/base" => "<base href='fang://history/'><a href='fang://settings'>base x</a>".into(),
+        _ => "<title>fang://history</title><meta http-equiv=refresh content='0;fang://history'>
+              <a href='fang://settings'>settings</a><br>
+              <a href='FANG://History'>history</a><br><a href='/redirect'>redirect</a>"
+            .into(),
+    });
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    for link in ["fang://settings", "FANG://History"] {
+        browser.click_link(link);
+        assert_eq!(browser.address(), format!("{site}/"), "{link}");
+    }
+    browser.click_link("/redirect");
+    assert!(browser.app.inner.is_none());
+    assert_eq!(browser.address(), format!("{site}/redirect"));
+    assert!(browser.app.tabs.current().loaded.as_ref().unwrap().failed);
+    browser.go(&format!("{site}/base"));
+    browser.click_link("fang://settings");
+    assert_eq!(browser.address(), format!("{site}/base"));
+    assert!(browser.app.inner.is_none());
+    assert_eq!(browser.addresses().len(), 1);
+    // Another program gets no further than a page does.
+    assert_eq!(crate::instance::web_address("fang://settings"), None);
+    // The address alone only shows a page and changes nothing.
+    let settings = browser.app.settings;
+    browser.go("fang://settings");
+    assert_eq!(browser.app.settings, settings);
+}
+
+#[test]
+fn tells_about_a_profile_it_cannot_use() {
+    let dir = TempDir::new();
+    drop(store(&dir));
+    let file = dir.path().join("fang.db");
+    // The version of the format is at byte 60 of the file.
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[60..64].copy_from_slice(&99_u32.to_be_bytes());
+    std::fs::write(&file, &bytes).unwrap();
+    let mut browser = Browser::start(dir.path(), None);
+    assert!(browser.find(strings().newer_profile).is_some());
+    browser.press(CTRL | SHIFT, "b");
+    browser.picture("newer-profile.png");
+    browser.close();
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "the file was changed");
+
+    std::fs::write(
+        &file,
+        "not a database, but long enough to look at".repeat(99),
+    )
+    .unwrap();
+    let browser = Browser::start(dir.path(), None);
+    assert!(browser.find(strings().moved_aside).is_some());
+    browser.close();
+    assert_eq!(Browser::start(dir.path(), None).notices(), 0);
+}
+
+#[test]
+fn everything_in_the_menu_works() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    browser.click_button(Hit::Menu);
+    browser.picture("menu.png");
+    browser.press(ModifiersState::empty(), "Down");
+    browser.press(ModifiersState::empty(), "Down");
+    browser.press(ModifiersState::empty(), "Enter");
+    assert_eq!(browser.address(), "fang://history");
+    // A click next to the menu closes it and does nothing else.
+    browser.click_button(Hit::Menu);
+    browser.click((300.0, 500.0), Button::Left);
+    assert!(matches!(browser.app.overlay, Overlay::None));
+    // In a small window the last lines are reached with the wheel.
+    browser.app.resized((400.0, 200.0));
+    browser.click_button(Hit::Menu);
+    assert!(browser.find(strings().exit).is_none());
+    for _ in 0..5 {
+        browser.app.wheel(-1.0);
+    }
+    browser.click_on(strings().exit);
+}
+
+#[test]
+fn reloads_as_much_as_asked() {
+    let _guard = SHARED.lock();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let site = serve(move |path| {
+        seen.lock().unwrap().push(path.to_owned());
+        "!<img src=/picture>".into()
+    });
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/")));
+    let asked = |browser: &mut Browser| {
+        while browser.pictures == 0 {
+            browser.next_event();
+        }
+        browser.pictures = 0;
+        std::mem::take(&mut *asked.lock().unwrap())
+    };
+    assert_eq!(asked(&mut browser), ["/", "/picture"]);
+    browser.go(&format!("{site}/"));
+    assert!(asked(&mut browser).is_empty());
+    browser.press(ModifiersState::empty(), "F5");
+    assert_eq!(asked(&mut browser), ["/"]);
+    browser.press(SHIFT, "F5");
+    assert_eq!(asked(&mut browser), ["/", "/picture"]);
+    browser.press(CTRL | SHIFT, "r");
+    assert_eq!(asked(&mut browser), ["/", "/picture"]);
+}
+
+#[test]
+fn keeps_the_place_while_a_page_arrives() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    browser.app.scroll_to(1500.0);
+    browser.app.load(0, Some(false), Reload::Page);
+    let request = browser.app.tabs.current().request.unwrap();
+    let whole = loop {
+        match browser.events.recv().unwrap() {
+            Event::Loaded(number, loaded) if number == request && loaded.complete => break loaded,
+            Event::Loaded(..) => {}
+            other => browser.app.event(other),
+        }
+    };
+    let url = whole.url.clone();
+    let part = |html: &str| {
+        let mut part = crate::page::from_text(url.clone(), html);
+        part.complete = false;
+        Event::Loaded(request, Box::new(part))
+    };
+    let visits = |browser: &mut Browser| {
+        browser.settle_store();
+        store(&dir).history("", 0..i64::MAX, 0, 9).unwrap().len()
+    };
+    browser.app.event(part("<title>x</title>"));
+    assert_eq!(browser.app.tabs.current().scroll, 1500.0, "nothing to see");
+    assert_eq!(browser.app.tabs.current().title(), Some("Sayfa /a"));
+    browser.app.event(part("<p>Kısa"));
+    assert_eq!(browser.app.tabs.current().scroll, 0.0);
+    assert_eq!(browser.app.tabs.current().place(), 1500.0);
+    assert_eq!(visits(&mut browser), 1, "the page is not complete");
+    browser.app.event(Event::Loaded(request, whole));
+    assert_eq!(browser.app.tabs.current().scroll, 1500.0);
+    assert_eq!(visits(&mut browser), 2);
+
+    // Scrolling wins over the earlier place.
+    browser.app.load(0, None, Reload::Page);
+    let request = browser.app.tabs.current().request.unwrap();
+    let mut part = crate::page::from_text(url, "<p>Kısa");
+    part.complete = false;
+    browser.app.event(Event::Loaded(request, Box::new(part)));
+    browser.app.scroll_by(-10.0);
+    browser.settle();
+    assert_eq!(browser.app.tabs.current().scroll, 0.0);
+}

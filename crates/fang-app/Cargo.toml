@@ -22,8 +22,18 @@ fang-store.workspace = true
 fang-text.workspace = true
 fang-ui.workspace = true
 png = "0.18"
+# The file dialog of Windows, for importing and exporting bookmarks.
+rfd = { version = "0.18", default-features = false }
 softbuffer = { version = "0.4", default-features = false }
 sys-locale = "0.3"
+# A named pipe, through which a second start reaches the running window.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [[bin]]

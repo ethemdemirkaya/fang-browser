@@ -526,6 +526,13 @@ impl Loaded {
     }
 }
 
+/// A page without files of its own.
+#[cfg(test)]
+pub fn from_text(url: Url, html: &str) -> Loaded {
+    let doc = fang_html::parse(html);
+    with_css(url.clone(), url, doc, Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

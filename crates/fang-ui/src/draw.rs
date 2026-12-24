@@ -1,5 +1,8 @@
 use crate::icons::{self, Icon};
-use crate::{CONTROL_WIDTH, HEIGHT, Hit, STRIP_HEIGHT, Security, State, TOOLBAR_HEIGHT, rect};
+use crate::{
+    BAR_HEIGHT, BAR_LEFT, BAR_TEXT_MAX, CONTROL_WIDTH, HEIGHT, Hit, STRIP_HEIGHT, Security, State,
+    TOOLBAR_HEIGHT, TextField, rect,
+};
 use fang_css::{Color, Family};
 use fang_layout::Rect;
 use fang_paint::Canvas;
@@ -8,18 +11,18 @@ use fang_text::{Font, Fonts};
 const STRIP: Color = Color::rgb(0x1f1f23);
 const TOOLBAR: Color = Color::rgb(0x39393b);
 const LINE: Color = Color::rgb(0x303032);
-const FIELD: Color = Color::rgb(0x1c1c1d);
+pub const FIELD: Color = Color::rgb(0x1c1c1d);
 const SEPARATOR: Color = Color::rgb(0x3c3c3f);
-const TEXT: Color = Color::rgb(0xe9e9ea);
+pub const TEXT: Color = Color::rgb(0xe9e9ea);
 /// The cream of the logo.
-const ICON: Color = Color::rgb(0xfff6e8);
-const DIM: Color = Color::rgb(0xa5a5a9);
+pub const ICON: Color = Color::rgb(0xfff6e8);
+pub const DIM: Color = Color::rgb(0xa5a5a9);
 const DISABLED: Color = Color::rgb(0x6c6c70);
-const SELECTION: Color = Color::rgb(0x2f5fb3);
-const ACCENT: Color = Color::rgb(0xe5432d);
+pub const SELECTION: Color = Color::rgb(0x2f5fb3);
+pub const ACCENT: Color = Color::rgb(0xe5432d);
 const WARNING: Color = Color::rgb(0xf0b45a);
 const CLOSE_HOVER: Color = Color::rgb(0xc42b1c);
-const HOVER: Color = Color {
+pub const HOVER: Color = Color {
     a: 26,
     ..Color::WHITE
 };
@@ -36,10 +39,10 @@ const SMALL: Font = font(12.0);
 const NORMAL: Font = font(14.0);
 
 /// Draws in logical pixels.
-struct Pen<'a, 'b> {
-    canvas: &'a mut Canvas<'b>,
-    fonts: &'a Fonts,
-    scale: f32,
+pub struct Pen<'a, 'b> {
+    pub canvas: &'a mut Canvas<'b>,
+    pub fonts: &'a Fonts,
+    pub scale: f32,
 }
 
 impl Pen<'_, '_> {
@@ -48,16 +51,16 @@ impl Pen<'_, '_> {
         rect(r.x * s, r.y * s, r.width * s, r.height * s)
     }
 
-    fn fill(&mut self, area: Rect, color: Color) {
+    pub fn fill(&mut self, area: Rect, color: Color) {
         self.canvas.fill(self.scaled(area), color);
     }
 
-    fn rounded(&mut self, area: Rect, radius: f32, color: Color) {
+    pub fn rounded(&mut self, area: Rect, radius: f32, color: Color) {
         self.canvas
             .rounded(self.scaled(area), radius * self.scale, color);
     }
 
-    fn lines(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
+    pub fn lines(&mut self, points: &[(f32, f32)], width: f32, color: Color) {
         let s = self.scale;
         for pair in points.windows(2) {
             let (from, to) = (pair[0], pair[1]);
@@ -72,7 +75,7 @@ impl Pen<'_, '_> {
         self.canvas.ring(center, radius * s, 1.5 * s, gap, color);
     }
 
-    fn text(&mut self, x: f32, baseline: f32, text: &str, font: Font, color: Color) {
+    pub fn text(&mut self, x: f32, baseline: f32, text: &str, font: Font, color: Color) {
         let s = self.scale;
         let font = Font {
             size: font.size * s,
@@ -89,18 +92,38 @@ impl Pen<'_, '_> {
             .outlines(icon, (x * s, y * s), size * s / icons::SIZE, color);
     }
 
+    /// Like [`Self::icon`], turned clockwise by a number of quarters.
+    pub fn turned_icon(
+        &mut self,
+        icon: Icon,
+        turns: u8,
+        (x, y): (f32, f32),
+        size: f32,
+        color: Color,
+    ) {
+        let turn = |point: (i8, i8)| (0..turns).fold(point, |(x, y), _| (y.saturating_neg(), x));
+        let turned: Vec<Vec<_>> = icon
+            .iter()
+            .map(|outline| outline.iter().copied().map(turn).collect())
+            .collect();
+        let turned: Vec<_> = turned.iter().map(Vec::as_slice).collect();
+        let s = self.scale;
+        self.canvas
+            .outlines(&turned, (x * s, y * s), size * s / icons::SIZE, color);
+    }
+
     fn cross(&mut self, (x, y): (f32, f32), half: f32, color: Color) {
         self.lines(&[(x - half, y - half), (x + half, y + half)], 1.2, color);
         self.lines(&[(x - half, y + half), (x + half, y - half)], 1.2, color);
     }
 }
 
-fn center(area: Rect) -> (f32, f32) {
+pub fn center(area: Rect) -> (f32, f32) {
     (area.x + area.width / 2.0, area.y + area.height / 2.0)
 }
 
 /// Shortens text to fit, with "…" at the end.
-fn fit<'a>(fonts: &Fonts, font: Font, text: &'a str, width: f32) -> std::borrow::Cow<'a, str> {
+pub fn fit<'a>(fonts: &Fonts, font: Font, text: &'a str, width: f32) -> std::borrow::Cow<'a, str> {
     if fonts.width(font, text) <= width {
         return text.into();
     }
@@ -129,11 +152,17 @@ pub fn draw(state: &State, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
     controls(state, &mut pen);
     toolbar(state, &mut pen);
     address(state, &mut pen);
-    menu(state, &mut pen);
+    bar(state, &mut pen);
 }
 
 fn tabs(state: &State, pen: &mut Pen) {
-    for (index, tab) in state.tabs.iter().enumerate() {
+    // A tab that is being moved is drawn last, above the others.
+    let moving = state.dragged.map(|(index, _)| index);
+    let order = (0..state.tabs.len()).filter(|index| Some(*index) != moving);
+    for index in order.chain(moving) {
+        let Some(tab) = state.tabs.get(index) else {
+            continue;
+        };
         let area = state.tab(index);
         let active = index == state.active;
         let hover = matches!(state.hover, Some(Hit::Tab(i) | Hit::CloseTab(i)) if i == index);
@@ -143,7 +172,8 @@ fn tabs(state: &State, pen: &mut Pen) {
             pen.rounded(area, 8.0, HOVER);
         }
         let color = if active { TEXT } else { DIM };
-        let (x, y) = (area.x + 20.0, area.y + area.height / 2.0);
+        let left = if tab.pinned { 18.0 } else { 20.0 };
+        let (x, y) = (area.x + left, area.y + area.height / 2.0);
         let close = state.tab_close(index);
         // A very narrow active tab has room for the close button only.
         if close.is_none_or(|close| close.x > area.x + 30.0) {
@@ -160,7 +190,7 @@ fn tabs(state: &State, pen: &mut Pen) {
         }
         let end = close.map_or(area.x + area.width, |close| close.x);
         let room = end - area.x - 36.0 - 4.0;
-        if room > 12.0 {
+        if room > 12.0 && !tab.pinned {
             let title = fit(pen.fonts, SMALL, tab.title, room);
             pen.text(area.x + 36.0, y + 4.0, &title, SMALL, color);
         }
@@ -238,10 +268,15 @@ fn toolbar(state: &State, pen: &mut Pen) {
         (state.button(20.0), Hit::Back, state.can_back),
         (state.button(50.0), Hit::Forward, state.can_forward),
         (state.button(80.0), Hit::Reload, true),
+        (
+            state.bookmark_button(),
+            Hit::Bookmark,
+            state.bookmarked.is_some(),
+        ),
         (state.menu_button(), Hit::Menu, true),
     ];
     for (area, hit, enabled) in buttons {
-        if enabled && (state.hover == Some(hit) || (hit == Hit::Menu && state.menu.is_some())) {
+        if enabled && (state.hover == Some(hit) || (hit == Hit::Menu && state.menu_open)) {
             pen.rounded(area, 8.0, HOVER);
         }
         let icon = match hit {
@@ -249,33 +284,51 @@ fn toolbar(state: &State, pen: &mut Pen) {
             Hit::Forward => icons::FORWARD,
             Hit::Reload if loading => icons::STOP,
             Hit::Reload => icons::RELOAD,
+            // Without its inner outline the icon is filled.
+            Hit::Bookmark if state.bookmarked == Some(true) => &icons::BOOKMARK[..1],
+            Hit::Bookmark => icons::BOOKMARK,
             _ => icons::MENU,
         };
-        let color = if enabled { ICON } else { DISABLED };
+        let color = match hit {
+            _ if !enabled => DISABLED,
+            Hit::Bookmark if state.bookmarked == Some(true) => ACCENT,
+            _ => ICON,
+        };
         pen.icon(icon, center(area), 19.0, color);
     }
 }
 
-/// Start of the text and how far it is scrolled to keep the cursor visible.
-fn address_text(state: &State, fonts: &Fonts) -> (f32, f32) {
+/// Where the text of the address bar is.
+fn address_text(state: &State, fonts: &Fonts) -> Rect {
     let area = state.address();
     let mut start = area.x + 38.0;
     if !state.editing && state.security == Security::NotSecure {
         start += fonts.width(SMALL, state.not_secure) + 10.0;
     }
-    if !state.editing {
-        return (start, 0.0);
-    }
-    let cursor = fonts.width(NORMAL, &state.address.text()[..state.address.cursor()]);
-    let room = area.x + area.width - 12.0 - start;
-    (start, (cursor - room).max(0.0))
+    rect(start, area.y, area.x + area.width - 12.0 - start, 32.0)
 }
 
 /// Byte offset in the address text for a mouse position.
 pub fn address_offset(state: &State, fonts: &Fonts, x: f32) -> usize {
-    let (start, scroll) = address_text(state, fonts);
-    let mut left = x - start + scroll;
-    let text = state.address.text();
+    let area = address_text(state, fonts);
+    text_offset(fonts, area, state.address, state.editing, x)
+}
+
+/// How far the text is moved to keep the cursor visible.
+fn text_scroll(fonts: &Fonts, field: &TextField, width: f32) -> f32 {
+    let cursor = fonts.width(NORMAL, &field.text()[..field.cursor()]);
+    (cursor - width).max(0.0)
+}
+
+/// Byte offset in a text field, whose text starts at the left edge of `area`.
+pub fn text_offset(fonts: &Fonts, area: Rect, field: &TextField, focused: bool, x: f32) -> usize {
+    let scroll = if focused {
+        text_scroll(fonts, field, area.width)
+    } else {
+        0.0
+    };
+    let mut left = x - area.x + scroll;
+    let text = field.text();
     for (at, char) in text.char_indices() {
         let advance = fonts.advance(NORMAL, char);
         if left < advance / 2.0 {
@@ -284,6 +337,46 @@ pub fn address_offset(state: &State, fonts: &Fonts, x: f32) -> usize {
         left -= advance;
     }
     text.len()
+}
+
+/// Draws the text of a field with selection and cursor. `area` is 32 high.
+pub fn draw_field(pen: &mut Pen, area: Rect, field: &TextField, focused: bool) {
+    let text = field.text();
+    let baseline = area.y + 21.0;
+    if !focused {
+        let shown = fit(pen.fonts, NORMAL, text, area.width);
+        pen.text(area.x, baseline, &shown, NORMAL, TEXT);
+        return;
+    }
+    // Scrolled text must not run over the edge: skip characters left of the start.
+    let mut x = area.x - text_scroll(pen.fonts, field, area.width);
+    let mut from = 0;
+    for (at, char) in text.char_indices() {
+        if x >= area.x - 0.01 {
+            break;
+        }
+        x += pen.fonts.advance(NORMAL, char);
+        from = at + char.len_utf8();
+    }
+    let selection = field.selection();
+    let end = area.x + area.width + 4.0;
+    let place = |pen: &Pen, at: usize| x + pen.fonts.width(NORMAL, &text[from..at.max(from)]);
+    if !selection.is_empty() {
+        let (left, right) = (
+            place(pen, selection.start),
+            place(pen, selection.end).min(end),
+        );
+        pen.fill(rect(left, area.y + 6.0, right - left, 20.0), SELECTION);
+    }
+    let mut room = end - x;
+    let visible = text[from..].char_indices().find(|(_, char)| {
+        room -= pen.fonts.advance(NORMAL, *char);
+        room < 0.0
+    });
+    let to = visible.map_or(text.len(), |(at, _)| from + at);
+    pen.text(x, baseline, &text[from..to], NORMAL, TEXT);
+    let cursor = place(pen, field.cursor());
+    pen.fill(rect(cursor, area.y + 7.0, 1.0, 18.0), TEXT);
 }
 
 fn address(state: &State, pen: &mut Pen) {
@@ -320,82 +413,62 @@ fn address(state: &State, pen: &mut Pen) {
         pen.text(area.x + 32.0, y + 4.0, state.not_secure, SMALL, WARNING);
     }
 
-    let (start, scroll) = address_text(state, pen.fonts);
+    let inside = address_text(state, pen.fonts);
     let baseline = area.y + 21.0;
     let text = state.address.text();
     if text.is_empty() {
-        pen.text(start, baseline, state.placeholder, NORMAL, DIM);
+        pen.text(inside.x, baseline, state.placeholder, NORMAL, DIM);
     }
-    if !state.editing {
-        let room = area.x + area.width - 12.0 - start;
-        let shown = fit(pen.fonts, NORMAL, text, room);
-        // The host stands out, so a misleading path is easier to notice.
-        let host = shown.find('/').unwrap_or(shown.len());
-        let host = if state.security == Security::Internal {
-            shown.len()
-        } else {
-            host
-        };
-        pen.text(start, baseline, &shown[..host], NORMAL, TEXT);
-        let after = start + pen.fonts.width(NORMAL, &shown[..host]);
-        pen.text(after, baseline, &shown[host..], NORMAL, DIM);
-        return;
+    if state.editing {
+        return draw_field(pen, inside, state.address, true);
     }
-    // Scrolled text must not run over the icon: skip characters left of the start.
-    let mut x = start - scroll;
-    let mut from = 0;
-    for (at, char) in text.char_indices() {
-        if x >= start - 0.01 {
-            break;
-        }
-        x += pen.fonts.advance(NORMAL, char);
-        from = at + char.len_utf8();
-    }
-    let selection = state.address.selection();
-    let end = area.x + area.width - 8.0;
-    let place = |pen: &Pen, at: usize| x + pen.fonts.width(NORMAL, &text[from..at.max(from)]);
-    if !selection.is_empty() {
-        let (left, right) = (
-            place(pen, selection.start),
-            place(pen, selection.end).min(end),
-        );
-        pen.fill(rect(left, area.y + 6.0, right - left, 20.0), SELECTION);
-    }
-    let mut room = end - x;
-    let visible = text[from..].char_indices().find(|(_, char)| {
-        room -= pen.fonts.advance(NORMAL, *char);
-        room < 0.0
-    });
-    let to = visible.map_or(text.len(), |(at, _)| from + at);
-    pen.text(x, baseline, &text[from..to], NORMAL, TEXT);
-    let cursor = place(pen, state.address.cursor());
-    pen.fill(rect(cursor, area.y + 7.0, 1.0, 18.0), TEXT);
+    let shown = fit(pen.fonts, NORMAL, text, inside.width);
+    // The host stands out, so a misleading path is easier to notice.
+    let host = if state.security == Security::Internal {
+        shown.len()
+    } else {
+        shown.find('/').unwrap_or(shown.len())
+    };
+    pen.text(inside.x, baseline, &shown[..host], NORMAL, TEXT);
+    let after = inside.x + pen.fonts.width(NORMAL, &shown[..host]);
+    pen.text(after, baseline, &shown[host..], NORMAL, DIM);
 }
 
-fn menu(state: &State, pen: &mut Pen) {
-    let (Some(items), Some(area)) = (state.menu, state.menu_box()) else {
+fn bar(state: &State, pen: &mut Pen) {
+    let Some(bar) = &state.bar else {
         return;
     };
-    let edge = rect(
-        area.x - 1.0,
-        area.y - 1.0,
-        area.width + 2.0,
-        area.height + 2.0,
-    );
-    pen.rounded(edge, 9.0, Color::rgb(0x4a4a4d));
-    pen.rounded(area, 8.0, Color::rgb(0x27272a));
-    for (index, item) in items.iter().enumerate() {
-        let Some(row) = state.menu_row(index) else {
-            continue;
-        };
-        if state.hover == Some(Hit::MenuItem(index)) {
-            let inner = rect(row.x + 4.0, row.y, row.width - 8.0, row.height);
-            pen.rounded(inner, 6.0, HOVER);
+    pen.fill(rect(0.0, HEIGHT - 1.0, state.width, BAR_HEIGHT), TOOLBAR);
+    let bottom = HEIGHT + BAR_HEIGHT - 1.0;
+    pen.fill(rect(0.0, bottom, state.width, 1.0), LINE);
+    if bar.items.is_empty() {
+        let room = state.width - 200.0;
+        let hint = fit(pen.fonts, SMALL, bar.hint, room);
+        pen.text(BAR_LEFT + 8.0, HEIGHT + 19.0, &hint, SMALL, DIM);
+    }
+    for (area, hit) in state.bar_places(pen.fonts) {
+        if state.hover == Some(hit) {
+            pen.rounded(area, 6.0, HOVER);
         }
-        let baseline = row.y + 20.0;
-        pen.text(row.x + 18.0, baseline, item.label, SMALL, TEXT);
-        let width = pen.fonts.width(SMALL, item.shortcut);
-        let x = row.x + row.width - 18.0 - width;
-        pen.text(x, baseline, item.shortcut, SMALL, DIM);
+        let (title, folder) = match hit {
+            Hit::BarItem(index) => (bar.items[index].title, bar.items[index].folder),
+            Hit::BarOther => (bar.other.unwrap_or_default(), true),
+            _ => {
+                pen.turned_icon(icons::FORWARD, 1, center(area), 13.0, ICON);
+                continue;
+            }
+        };
+        let (mut x, y) = (area.x + 8.0, area.y + area.height / 2.0);
+        if !folder {
+            pen.icon(icons::GLOBE, (x + 7.0, y), 14.0, DIM);
+            x += 20.0;
+        }
+        let title = fit(pen.fonts, SMALL, title, BAR_TEXT_MAX + 0.1);
+        pen.text(x, y + 4.0, &title, SMALL, TEXT);
+        if folder {
+            let x = area.x + area.width - 12.0;
+            let arrow = [(x - 3.5, y - 1.5), (x, y + 2.0), (x + 3.5, y - 1.5)];
+            pen.lines(&arrow, 1.3, DIM);
+        }
     }
 }
