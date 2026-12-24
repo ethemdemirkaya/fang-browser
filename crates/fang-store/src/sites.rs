@@ -42,6 +42,7 @@ pub enum Decision {
 
 const ZOOM: &str = "zoom";
 const SHIELDS: &str = "shields";
+const AWAKE: &str = "awake";
 
 /// Permissions belong to scheme, host and port: `http://bank.example` must not get what was
 /// given to `https://bank.example`.
@@ -123,6 +124,11 @@ impl Store {
     /// What the shields do differently on a registrable domain. `None` removes it.
     pub fn set_shields(&mut self, site: &str, rules: Option<&str>, now: Time) -> Result<()> {
         self.set_site_value(site, SHIELDS, rules, now)
+    }
+
+    /// Whether tabs of the site stay awake, however long nobody looks at them (RAM-03).
+    pub fn set_awake(&mut self, url: &str, on: bool, now: Time) -> Result<()> {
+        self.set_site_value(&host(url)?, AWAKE, on.then_some("true"), now)
     }
 
     /// Sites with their own settings, as `(site, name, value)`, for the settings page.

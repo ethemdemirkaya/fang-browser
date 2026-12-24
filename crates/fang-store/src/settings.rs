@@ -112,6 +112,8 @@ pub mod keys {
         OWN_RULES: String = "shields.own_rules", String::new();
         STRIP_TRACKING: bool = "shields.strip_tracking", true;
         DEBOUNCE: bool = "shields.debounce", true;
+        /// Tabs that nobody has seen for this many minutes go to sleep; 0 is never (RAM-02).
+        SLEEP_MINUTES: i64 = "ram.sleep_minutes", 30;
         /// RAM limit for all tabs in MB; 0 is no limit (RAM-04).
         RAM_LIMIT_MB: i64 = "ram.limit_mb", 0;
         /// Zoom in percent for sites without their own.
