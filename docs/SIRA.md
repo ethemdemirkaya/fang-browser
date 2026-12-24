@@ -7,12 +7,12 @@ Kalan işlerin tamamı, ajanlara verilecek paketler halinde. 173 özelliğin her
 - **Sonra** (8 paket): isteğe bağlı büyük modüller.
 
 ## Dalga 1: motorun temeli
-Dört ajan şu an çalışıyor.
+Ajanlar şu an çalışıyor.
 
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
 | 1 | Tablo, flex, grid, konumlandırma, stil kuralları | ENG-03…04 | Şart | - | Sürüyor |
-| 2 | Standarda uygun HTML ayrıştırıcı | ENG-02 | Şart | - | Sürüyor |
+| 2 | Standarda uygun HTML ayrıştırıcı | ENG-02 | Şart | - | Bitti (eksik: akış halinde okuma) |
 | 3 | Ağ: açık bağlantı, çerez, önbellek, HTTP/2; engelleme motoru | ENG-01, SHD-01, SHD-16…17, SHD-22 | Şart | - | Sürüyor |
 | 4 | Resim çözme ve yerel veritabanı | ENG-07 | Şart | - | Sürüyor |
 
