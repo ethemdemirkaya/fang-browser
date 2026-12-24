@@ -131,6 +131,62 @@ impl Canvas<'_> {
         });
     }
 
+    /// Fills closed outlines around `center`, with `scale` pixels per unit.
+    /// Areas inside an even number of outlines stay empty.
+    pub fn outlines(
+        &mut self,
+        outlines: &[&[(i8, i8)]],
+        center: (f32, f32),
+        scale: f32,
+        color: Color,
+    ) {
+        const ROWS: usize = 5;
+        let place = |(x, y): (i8, i8)| {
+            let (x, y) = (f32::from(x), f32::from(y));
+            (center.0 + x * scale, center.1 + y * scale)
+        };
+        let reach = 128.0 * scale;
+        let left = ((center.0 - reach).floor() as usize).min(self.width);
+        let right = ((center.0 + reach).ceil() as usize).min(self.width);
+        let top = ((center.1 - reach).floor() as usize).min(self.height);
+        let bottom = ((center.1 + reach).ceil() as usize).min(self.height);
+        let mut coverage = vec![0.0f32; right - left];
+        let mut crossings = Vec::new();
+        for y in top..bottom {
+            coverage.fill(0.0);
+            for row in 0..ROWS {
+                let at = y as f32 + (row as f32 + 0.5) / ROWS as f32;
+                crossings.clear();
+                for outline in outlines {
+                    let next = outline.iter().cycle().skip(1);
+                    for (from, to) in outline.iter().zip(next) {
+                        let (from, to) = (place(*from), place(*to));
+                        if (from.1 <= at) != (to.1 <= at) {
+                            let part = (at - from.1) / (to.1 - from.1);
+                            crossings.push(from.0 + part * (to.0 - from.0) - left as f32);
+                        }
+                    }
+                }
+                crossings.sort_unstable_by(f32::total_cmp);
+                for span in crossings.as_chunks::<2>().0 {
+                    let end = (span[1].ceil() as usize).min(coverage.len());
+                    let start = (span[0] as usize).min(end);
+                    for (x, covered) in coverage[start..end].iter_mut().enumerate() {
+                        let x = (start + x) as f32;
+                        *covered += (span[1].min(x + 1.0) - span[0].max(x)).max(0.0);
+                    }
+                }
+            }
+            let pixels = &mut self.pixels[y * self.width + left..];
+            for (pixel, covered) in pixels.iter_mut().zip(&coverage) {
+                if *covered > 0.0 {
+                    let covered = (covered / ROWS as f32).min(1.0);
+                    blend(pixel, color, (covered * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
     pub fn fill(&mut self, rect: Rect, color: Color) {
         if color.a == 0 {
             return;
@@ -256,7 +312,44 @@ mod tests {
     }
 
     #[test]
+    fn fills_outlines_with_holes() {
+        let mut pixels = vec![0; 400];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 20,
+            height: 20,
+        };
+        let outside: &[_] = &[(-60, -60), (60, -60), (60, 60), (-60, 60)];
+        let hole: &[_] = &[(-20, -20), (-20, 20), (20, 20), (20, -20)];
+        canvas.outlines(&[outside, hole], (10.0, 10.0), 0.1, Color::WHITE);
+        let at = |x: usize, y: usize| pixels[y * 20 + x];
+        assert_eq!((at(3, 10), at(4, 10), at(7, 10)), (0, 0xffffff, 0xffffff));
+        assert_eq!((at(8, 10), at(11, 10), at(12, 10)), (0, 0, 0xffffff));
+        assert_eq!((at(10, 3), at(10, 4), at(15, 15)), (0, 0xffffff, 0xffffff));
+
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 20,
+            height: 20,
+        };
+        canvas.outlines(&[outside], (10.25, 10.0), 0.1, Color::WHITE);
+        assert_eq!(pixels[10 * 20 + 16], 0x404040);
+    }
+
+    #[test]
     fn clips_everything_outside() {
+        let mut pixels = vec![0; 400];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 20,
+            height: 20,
+        };
+        let square: &[_] = &[(-100, -100), (100, -100), (100, 100), (-100, 100)];
+        for center in [(-50.0, 5.0), (0.0, 0.0), (20.0, 20.0), (90.0, 90.0)] {
+            canvas.outlines(&[square], center, 0.2, Color::WHITE);
+        }
+        assert_eq!((pixels[0], pixels[399]), (0xffffff, 0xffffff));
+
         let text = |x, baseline| Item::Text {
             x,
             baseline,
