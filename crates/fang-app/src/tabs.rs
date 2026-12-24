@@ -6,6 +6,7 @@ use crate::place::Place;
 use crate::post::Post;
 use fang_net::{Url, parse_address};
 use std::sync::Arc;
+use std::time::Instant;
 
 const MAX_CLOSED: usize = 25;
 const ZOOM_STEPS: [u32; 15] = [
@@ -97,6 +98,10 @@ pub struct Tab {
     may_send: bool,
     /// Counts up each time a tab is shown.
     used: u64,
+    /// Since when nobody has seen the tab or loaded something in it. `None` while it is shown.
+    pub hidden_since: Option<Instant>,
+    /// RAM in bytes that the tab gave back when it went to sleep.
+    pub saved: Option<u64>,
 }
 
 impl Tab {
@@ -349,10 +354,28 @@ impl Tab {
         self.waiting && self.url().is_some()
     }
 
+    /// RAM in bytes of the page process.
+    pub fn memory(&self) -> Option<u64> {
+        self.loaded.as_ref()?.memory()
+    }
+
+    /// Ends the page process. Address, title, icon and the way back stay, and the page is
+    /// loaded at the same place when the tab is shown.
+    pub fn sleep(&mut self) {
+        self.keep_scroll();
+        self.saved = self.memory();
+        self.old_title = self.title().unwrap_or_default().into();
+        self.loaded = None;
+        self.shown = None;
+        self.waiting = true;
+    }
+
     /// Notes that the current address is being loaded.
     pub fn start(&mut self, request: Option<Loading>, visit: Option<bool>) {
         self.keep_scroll();
         self.waiting = false;
+        self.saved = None;
+        self.hidden_since = self.hidden_since.map(|_| Instant::now());
         self.request = request;
         self.visit = visit;
     }
@@ -404,6 +427,7 @@ impl Tabs {
         list.sort_by_key(|tab| !tab.pinned);
         for (id, tab) in (1..).zip(&mut list) {
             tab.id = id;
+            tab.hidden_since = (tab.used == 0).then(Instant::now);
         }
         Self {
             ids: list.len() as u64,
@@ -462,12 +486,14 @@ impl Tabs {
     fn touch(&mut self) {
         self.used += 1;
         self.list[self.active].used = self.used;
+        self.list[self.active].hidden_since = None;
     }
 
     fn insert(&mut self, at: usize, mut tab: Tab) {
         self.end_cycle();
         self.ids += 1;
         tab.id = self.ids;
+        tab.hidden_since = Some(Instant::now());
         self.list.insert(at, tab);
         if at <= self.active && self.list.len() > 1 {
             self.active += 1;
@@ -504,10 +530,13 @@ impl Tabs {
     fn show(&mut self, index: usize) {
         if index < self.list.len() && index != self.active {
             // Pixels and layout can be made again quickly, so hidden tabs do not keep them.
-            if let Some(loaded) = &mut self.list[self.active].loaded {
+            let old = &mut self.list[self.active];
+            old.hidden_since = Some(Instant::now());
+            if let Some(loaded) = &mut old.loaded {
                 loaded.rest();
             }
             self.active = index;
+            self.list[index].hidden_since = None;
         }
     }
 
@@ -912,6 +941,33 @@ mod tests {
         tab.travel(false);
         assert_eq!(tab.place(), 70.0);
         assert_eq!(names(&Tabs::restored(Vec::new(), 5)), "-");
+    }
+
+    #[test]
+    fn knows_which_tabs_are_hidden() {
+        let hidden = |tabs: &Tabs| -> Vec<bool> {
+            let tabs = tabs.list().iter();
+            tabs.map(|tab| tab.hidden_since.is_some()).collect()
+        };
+        let mut tabs = tabs("abc");
+        assert_eq!(hidden(&tabs), [false, true, true]);
+        let before = tabs.list()[1].hidden_since;
+        tabs.select(2);
+        assert_eq!(hidden(&tabs), [true, true, false]);
+        assert_eq!(tabs.list()[1].hidden_since, before);
+        tabs.step_recent(true);
+        assert_eq!(hidden(&tabs), [false, true, true]);
+        tabs.open(None, true);
+        assert_eq!(hidden(&tabs), [false, true, true, true]);
+        tabs.close(0);
+        assert_eq!(hidden(&tabs), [false, true, true]);
+        // Loading something counts as being used, but not as being seen.
+        let tab = tabs.get_mut(1).unwrap();
+        let before = tab.hidden_since;
+        tab.start(None, None);
+        assert!(tab.hidden_since >= before && tab.hidden_since.is_some());
+        tabs.current_mut().start(None, None);
+        assert_eq!(hidden(&tabs), [false, true, true]);
     }
 
     #[test]
