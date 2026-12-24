@@ -1,28 +1,20 @@
-//! The pictures of one page. Only those near the visible part are downloaded, and only
+//! The pictures of one page. Only those near the visible part are asked for, and only
 //! visible ones are kept as pixels.
 
-use crate::loader::Loader;
 use data_url::DataUrl;
 use fang_dom::{Document, NodeId};
 use fang_image::{Image, ImageCache, Limits};
 use fang_layout::{Images, Item, Page};
-use fang_net::{CacheMode, Cancel, Kind, Url};
+use fang_net::Url;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-const MAX_PICTURES: usize = 1000;
+pub const MAX_PICTURES: usize = 1000;
 /// Compressed files and visible pixels of one page together, in bytes.
 const BUDGET: usize = 32 << 20;
 /// Longer addresses with the picture inside are ignored.
 const MAX_DATA_URL: usize = 4 << 20;
-const DOWNLOADS: usize = 6;
-/// Pictures that arrive within this time are shown together, because each new size can
-/// move the whole page.
-const GATHER: Duration = Duration::from_millis(200);
-
-pub type Files = Vec<(Url, Vec<u8>)>;
 
 pub struct Pictures {
     urls: HashMap<NodeId, Url>,
@@ -146,47 +138,6 @@ impl fang_paint::Pictures for Pictures {
         self.drawn.borrow_mut().insert(url.clone());
         Some(image)
     }
-}
-
-/// Downloads pictures for the page `top` and gives them out in groups.
-pub fn download(
-    loader: &Loader,
-    urls: Vec<Url>,
-    top: &Url,
-    cancel: &Cancel,
-    cache: CacheMode,
-    mut ready: impl FnMut(Files),
-) {
-    let threads = urls.len().min(DOWNLOADS);
-    let queue = Mutex::new(urls.into_iter());
-    let next = || queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-    let (send, files) = mpsc::channel();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let send = send.clone();
-            scope.spawn(move || {
-                while !cancel.is_cancelled()
-                    && let Some(url) = next()
-                {
-                    let response = loader.resource(Kind::Image, url.clone(), top, cancel, cache);
-                    if let Ok(response) = response
-                        && response.status == 200
-                    {
-                        let _ = send.send((url, response.body));
-                    }
-                }
-            });
-        }
-        drop(send);
-        while let Ok(first) = files.recv() {
-            let end = Instant::now() + GATHER;
-            let mut group = vec![first];
-            while let Ok(file) = files.recv_timeout(end.saturating_duration_since(Instant::now())) {
-                group.push(file);
-            }
-            ready(group);
-        }
-    });
 }
 
 #[cfg(test)]

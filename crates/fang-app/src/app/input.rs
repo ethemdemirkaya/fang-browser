@@ -17,6 +17,8 @@ pub const SCROLLBAR: f32 = 14.0;
 const MIN_THUMB: f32 = 30.0;
 /// Distance from the window edge that resizes it.
 const EDGE: f32 = 5.0;
+/// How long a click waits for a busy page to tell which link it hits.
+const LINK_TIME: Duration = Duration::from_millis(50);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// A tab moves only after the mouse did, so that a shaky click does not move it.
 const DRAG_START: f32 = 5.0;
@@ -47,7 +49,7 @@ pub enum Over {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Drag {
     None,
-    Link(Box<str>),
+    Link(Url),
     /// Selecting text in the focused field. `fresh`: the click also focused it.
     Text {
         fresh: bool,
@@ -116,17 +118,28 @@ impl App {
         }
     }
 
-    pub fn link(&self) -> Option<&str> {
+    /// The link under the mouse, as far as the page has already told. It is always a web
+    /// address, so a page cannot lead to our own pages.
+    pub fn link(&self) -> Option<&Url> {
         if self.over != Over::Page {
             return None;
         }
-        let tab = self.tabs.current();
-        let (x, y) = self.page_mouse();
-        let links = &tab.page.as_ref()?.links;
-        let (_, href) = links
-            .iter()
-            .find(|(rect, _)| rect.contains(x, y + tab.scroll))?;
-        Some(href)
+        self.tabs.current().loaded.as_ref()?.link.as_ref()
+    }
+
+    /// Whether the mouse is over the button of the page about a problem.
+    pub fn over_notice_button(&self) -> bool {
+        let (width, height) = self.size;
+        let place = (self.mouse.0, self.mouse.1 - self.top());
+        self.over == Over::Page
+            && self.problem().is_some_and(|notice| {
+                notice.over_button(&self.fonts, (width, height - self.top()), place)
+            })
+    }
+
+    /// Where the mouse is on the page, if nothing lies over it there.
+    pub fn pointer(&self) -> Option<(f32, f32)> {
+        (self.over == Over::Page).then(|| self.page_mouse())
     }
 
     fn resize_edge(&self) -> Option<ResizeDirection> {
@@ -212,13 +225,18 @@ impl App {
             }
             Drag::Link(_) | Drag::None => {}
         }
+        self.show_page(Duration::ZERO);
+        self.update_cursor();
+    }
+
+    pub fn update_cursor(&self) {
         if let Some(window) = self.window() {
             let text = matches!(self.over, Over::Chrome(Hit::Address))
                 || matches!(self.action(), Some(Action::Focus(_)));
             window.set_cursor(match self.resize_edge() {
                 Some(edge) => edge.into(),
                 None if text => CursorIcon::Text,
-                None if self.link().is_some() => CursorIcon::Pointer,
+                None if self.link().is_some() || self.over_notice_button() => CursorIcon::Pointer,
                 None => CursorIcon::Default,
             });
         }
@@ -334,8 +352,12 @@ impl App {
                 }
             }
             Over::Page if !popup => {
-                if let Some(href) = self.link() {
-                    self.drag = Drag::Link(href.into());
+                if self.over_notice_button() {
+                    return self.press_notice_button();
+                }
+                self.look_under_mouse();
+                if let Some(url) = self.link() {
+                    self.drag = Drag::Link(url.clone());
                 }
             }
             _ => {}
@@ -437,8 +459,9 @@ impl App {
                 }
             }
             Over::Page => {
-                if let Some(href) = self.link().map(str::to_owned) {
-                    self.click_link(&href, true);
+                self.look_under_mouse();
+                if let Some(url) = self.link().cloned() {
+                    self.click_link(url, true);
                 }
             }
             _ => {}
@@ -474,23 +497,36 @@ impl App {
     }
 
     /// Opens the link under the mouse, if it is still the one that was pressed.
-    fn click_link(&mut self, pressed: &str, new_tab: bool) {
-        let href = self.link().filter(|href| *href == pressed);
-        let Some(loaded) = &self.tabs.current().loaded else {
-            return;
-        };
-        // Only web addresses come back from here, so a page cannot lead to our own pages.
-        let Some(url) = href.and_then(|href| loaded.resolve(href)) else {
-            return;
-        };
-        self.open(url, Some(loaded.url.clone()), new_tab);
+    fn click_link(&mut self, url: Url, new_tab: bool) {
+        if self.link() == Some(&url)
+            && let Some(loaded) = &self.tabs.current().loaded
+        {
+            self.open(url, Some(loaded.url.clone()), new_tab);
+        }
+    }
+
+    /// Lets the page find the link under the mouse, which may have moved just now.
+    fn look_under_mouse(&mut self) {
+        self.show_page(LINK_TIME);
+    }
+
+    /// Stops a page that hangs, or loads a page again after a problem.
+    fn press_notice_button(&mut self) {
+        match &mut self.tabs.current_mut().loaded {
+            Some(loaded) if loaded.problem.is_none() => {
+                loaded.stop();
+                self.sync();
+            }
+            _ => self.load(self.tabs.active(), None, Reload::Page),
+        }
     }
 
     pub fn mouse_up(&mut self) {
         match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::Link(href) => {
+            Drag::Link(url) => {
                 self.over = self.find_over();
-                self.click_link(&href, self.modifiers.control_key());
+                self.look_under_mouse();
+                self.click_link(url, self.modifiers.control_key());
             }
             Drag::Text { fresh: true } => {
                 if let Some(field) = self.field() {

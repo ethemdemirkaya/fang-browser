@@ -1,8 +1,13 @@
-//! Finds text in a laid out page.
+//! Finds and marks text in a laid out page.
 
+use fang_css::Color;
 use fang_layout::{Item, Page, Rect};
+use fang_paint::Canvas;
 use fang_store::fold;
 use fang_text::Fonts;
+
+const FOUND: Color = Color::rgb(0xffeb3b);
+const CURRENT: Color = Color::rgb(0xff9632);
 
 /// A place in the page: an item, and a byte offset in its text.
 type Place = (usize, usize);
@@ -116,7 +121,7 @@ fn offset(text: &str, length: usize, match_case: bool, after: bool) -> usize {
 }
 
 /// The pieces of a match: the area, the text, and the item it is from.
-pub fn pieces<'a>(
+fn pieces<'a>(
     page: &'a Page,
     fonts: &'a Fonts,
     found: Match,
@@ -156,6 +161,47 @@ pub fn pieces<'a>(
             };
             Some((area, piece, item))
         })
+}
+
+/// Where a match starts.
+pub fn place(page: &Page, fonts: &Fonts, found: Match) -> Option<Rect> {
+    pieces(page, fonts, found).next().map(|(area, ..)| area)
+}
+
+/// Paints the matches: a coloured area with the same text on it again. `current` is the
+/// position of the one that is painted differently.
+pub fn draw(
+    page: &Page,
+    fonts: &Fonts,
+    (matches, current): (&[Match], usize),
+    scroll: f32,
+    zoom: f32,
+    canvas: &mut Canvas,
+) {
+    let view = canvas.height as f32 / zoom;
+    for (index, found) in matches.iter().enumerate() {
+        for (area, piece, item) in pieces(page, fonts, *found) {
+            let y = area.y - scroll;
+            let Item::Text { baseline, font, .. } = item else {
+                continue;
+            };
+            if y > view || y + area.height < 0.0 {
+                continue;
+            }
+            let area = Rect {
+                x: area.x * zoom,
+                y: y * zoom,
+                width: area.width * zoom,
+                height: area.height * zoom,
+            };
+            let color = if index == current { CURRENT } else { FOUND };
+            canvas.fill(area, color);
+            let mut font = *font;
+            font.size *= zoom;
+            let baseline = (baseline - scroll) * zoom;
+            canvas.text(fonts, area.x, baseline, piece, font, Color::BLACK);
+        }
+    }
 }
 
 #[cfg(test)]

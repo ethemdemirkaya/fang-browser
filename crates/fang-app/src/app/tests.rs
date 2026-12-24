@@ -2,7 +2,7 @@
 //! pictures of what it looks like are saved there.
 
 use super::*;
-use crate::test::{TempDir, serve};
+use crate::test::{TempDir, answer, serve, serve_pieces};
 use fang_paint::Canvas;
 use fang_store::Store;
 use fang_ui::Look;
@@ -17,11 +17,11 @@ const SHIFT: ModifiersState = ModifiersState::SHIFT;
 /// The files and cookies that all tests share must not be cleared while others count on them.
 static SHARED: Mutex<()> = Mutex::new(());
 
+const LONG: Duration = Duration::from_secs(20);
+
 struct Browser {
     app: App,
     events: Receiver<Event>,
-    /// How often pictures arrived.
-    pictures: usize,
 }
 
 impl Browser {
@@ -33,25 +33,21 @@ impl Browser {
         });
         let url = address.map(|address| Url::parse(address).unwrap());
         let app = App::new(Profile::open(dir).unwrap(), url, send);
-        let mut browser = Self {
-            app,
-            events,
-            pictures: 0,
-        };
+        let mut browser = Self { app, events };
         browser.settle();
         browser
     }
 
     fn next_event(&mut self) {
-        let event = self.events.recv_timeout(Duration::from_secs(20));
-        let event = event.expect("something never finished");
-        self.pictures += usize::from(matches!(event, Event::Pictures(..)));
-        self.app.event(event);
+        let event = self.events.recv_timeout(LONG);
+        self.app.event(event.expect("something never finished"));
     }
 
     /// Waits until everything is loaded, saved and shown.
     fn settle(&mut self) {
         loop {
+            // The window would do this.
+            self.app.show_page(LONG);
             let (done, is_done) = channel();
             self.app
                 .worker
@@ -62,7 +58,9 @@ impl Browser {
                 events += 1;
             }
             let loading = self.app.tabs.list().iter().any(|tab| tab.request.is_some());
-            if events == 1 && !loading {
+            let page = self.app.tabs.current().loaded.as_ref();
+            let pictures = page.is_some_and(|page| page.waiting > 0);
+            if events == 1 && !loading && !pictures {
                 return;
             }
         }
@@ -117,6 +115,7 @@ impl Browser {
 
     fn click(&mut self, (x, y): (f32, f32), button: Button) {
         self.app.mouse_moved(x, y);
+        self.app.show_page(LONG);
         self.app.mouse_down(button);
         if button == Button::Left {
             self.app.mouse_up();
@@ -195,6 +194,7 @@ impl Browser {
             width,
             height,
         };
+        self.app.prepare(LONG);
         self.app.draw(&mut canvas, 1.0);
         if let Some(folder) = std::env::var_os("FANG_SHOTS") {
             let file = std::fs::File::create(Path::new(&folder).join(name)).unwrap();
@@ -241,18 +241,23 @@ fn remembers_typed_visits_and_titles() {
 }
 
 impl Browser {
-    /// Clicks the first link of the page.
-    fn click_link(&mut self, href_part: &str) {
-        let links = &self.app.tabs.current().page.as_ref().unwrap().links;
-        let (area, _) = links
-            .iter()
-            .find(|(_, href)| href.contains(href_part))
-            .unwrap();
-        let zoom = self.app.zoom();
-        let scroll = self.app.tabs.current().scroll;
-        let (x, y) = (area.x + 2.0, area.y + area.height / 2.0 - scroll);
-        let place = (x * zoom, y * zoom + self.app.top());
-        self.click(place, Button::Left);
+    /// Looks with the mouse for a link of the page, and clicks it.
+    fn click_link(&mut self, part: &str) {
+        for y in (self.app.top() as u16..self.app.size.1 as u16).step_by(4) {
+            self.app.mouse_moved(12.0, y.into());
+            self.app.show_page(LONG);
+            let link = self.app.link();
+            if link.is_some_and(|link| link.as_str().contains(part)) {
+                return self.click((12.0, y.into()), Button::Left);
+            }
+        }
+        panic!("no link to {part}");
+    }
+
+    /// Clicks a line at the top of a page of plain text.
+    fn click_line(&mut self, line: u8) {
+        let y = self.app.top() + 17.0 + 18.4 * f32::from(line);
+        self.click((12.0, y), Button::Left);
     }
 }
 
@@ -542,6 +547,8 @@ fn saves_only_after_changes() {
         "an idle browser has no timer"
     );
     browser.app.mouse_moved(300.0, 300.0);
+    // Until the page answers, there is one to find out if it hangs.
+    browser.app.show_page(LONG);
     browser.app.scroll_by(0.0);
     assert_eq!(browser.app.next_tick(), None);
     browser.app.scroll_by(50.0);
@@ -796,16 +803,16 @@ fn a_web_page_cannot_reach_our_own_pages() {
             .into(),
     });
     let mut browser = Browser::start(dir.path(), Some(&site));
-    for link in ["fang://settings", "FANG://History"] {
-        browser.click_link(link);
-        assert_eq!(browser.address(), format!("{site}/"), "{link}");
+    for line in 0..2 {
+        browser.click_line(line);
+        assert_eq!(browser.address(), format!("{site}/"), "{line}");
     }
-    browser.click_link("/redirect");
+    browser.click_line(2);
     assert!(browser.app.inner.is_none());
     assert_eq!(browser.address(), format!("{site}/redirect"));
-    assert!(browser.app.tabs.current().loaded.as_ref().unwrap().failed);
+    assert!(!browser.app.tabs.current().has_page());
     browser.go(&format!("{site}/base"));
-    browser.click_link("fang://settings");
+    browser.click_line(0);
     assert_eq!(browser.address(), format!("{site}/base"));
     assert!(browser.app.inner.is_none());
     assert_eq!(browser.addresses().len(), 1);
@@ -880,10 +887,7 @@ fn reloads_as_much_as_asked() {
     let dir = TempDir::new();
     let mut browser = Browser::start(dir.path(), Some(&format!("{site}/")));
     let asked = |browser: &mut Browser| {
-        while browser.pictures == 0 {
-            browser.next_event();
-        }
-        browser.pictures = 0;
+        browser.settle();
         std::mem::take(&mut *asked.lock().unwrap())
     };
     assert_eq!(asked(&mut browser), ["/", "/picture"]);
@@ -899,46 +903,51 @@ fn reloads_as_much_as_asked() {
 
 #[test]
 fn keeps_the_place_while_a_page_arrives() {
-    let (dir, site) = (TempDir::new(), site());
-    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
-    browser.app.scroll_to(1500.0);
-    browser.app.load(0, Some(false), Reload::Page);
-    let request = browser.app.tabs.current().request.unwrap();
-    let whole = loop {
-        match browser.events.recv().unwrap() {
-            Event::Loaded(number, loaded) if number == request && loaded.complete => break loaded,
-            Event::Loaded(..) => {}
-            other => browser.app.event(other),
-        }
-    };
-    let url = whole.url.clone();
-    let part = |html: &str| {
-        let mut part = crate::page::from_text(url.clone(), html);
-        part.complete = false;
-        Event::Loaded(request, Box::new(part))
-    };
+    let (go, next) = channel();
+    let long = format!("<title>Uzun</title>{}", "<p>x".repeat(300));
+    let short = "<p>Kısa</p>";
+    let length = short.len() + long.len();
+    let whole = || answer("text/html", long.len(), long.as_bytes());
+    let pieces = vec![
+        answer("text/html", 16 + length, b"<title>x</title>"),
+        short.into(),
+        long.clone().into(),
+    ];
+    let parts = vec![
+        answer("text/html", length, short.as_bytes()),
+        long.clone().into(),
+    ];
+    let url = serve_pieces(vec![vec![whole()], pieces, parts], next);
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), Some(url.as_str()));
     let visits = |browser: &mut Browser| {
         browser.settle_store();
         store(&dir).history("", 0..i64::MAX, 0, 9).unwrap().len()
     };
-    browser.app.event(part("<title>x</title>"));
+    let wait_for_part = |browser: &mut Browser| {
+        while browser.app.tabs.current().loaded.as_ref().unwrap().complete {
+            browser.next_event();
+        }
+    };
+    browser.app.scroll_to(1500.0);
+    browser.app.load(0, Some(false), Reload::Page);
     assert_eq!(browser.app.tabs.current().scroll, 1500.0, "nothing to see");
-    assert_eq!(browser.app.tabs.current().title(), Some("Sayfa /a"));
-    browser.app.event(part("<p>Kısa"));
+    assert_eq!(browser.app.tabs.current().title(), Some("Uzun"));
+    go.send(()).unwrap();
+    wait_for_part(&mut browser);
     assert_eq!(browser.app.tabs.current().scroll, 0.0);
     assert_eq!(browser.app.tabs.current().place(), 1500.0);
     assert_eq!(visits(&mut browser), 1, "the page is not complete");
-    browser.app.event(Event::Loaded(request, whole));
+    go.send(()).unwrap();
+    browser.settle();
     assert_eq!(browser.app.tabs.current().scroll, 1500.0);
     assert_eq!(visits(&mut browser), 2);
 
     // Scrolling wins over the earlier place.
     browser.app.load(0, None, Reload::Page);
-    let request = browser.app.tabs.current().request.unwrap();
-    let mut part = crate::page::from_text(url, "<p>Kısa");
-    part.complete = false;
-    browser.app.event(Event::Loaded(request, Box::new(part)));
+    wait_for_part(&mut browser);
     browser.app.scroll_by(-10.0);
+    go.send(()).unwrap();
     browser.settle();
     assert_eq!(browser.app.tabs.current().scroll, 0.0);
 }
@@ -1076,4 +1085,49 @@ fn settings_have_chapters_and_a_search() {
     browser.close();
     let browser = Browser::start(dir.path(), None);
     assert!(!browser.app.settings.clock, "the change is saved");
+}
+
+#[test]
+fn a_stopped_page_is_not_remembered() {
+    let (_go, next) = channel();
+    let part = answer("text/html", 100, b"<title>x</title><p>one</p>");
+    let url = serve_pieces(vec![vec![part, Vec::new()]], next);
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    browser.app.go(url, None, true);
+    while browser.app.tabs.current().loaded.is_none() {
+        browser.next_event();
+    }
+    browser.press(ModifiersState::empty(), "Escape");
+    while !browser.app.tabs.current().loaded.as_ref().unwrap().complete {
+        browser.next_event();
+    }
+    assert!(browser.app.tabs.current().has_page());
+    browser.close();
+    let visits = store(&dir).history("", 0..i64::MAX, 0, 9).unwrap();
+    assert!(visits.is_empty());
+}
+
+#[test]
+fn a_page_that_stopped_can_be_loaded_again() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
+    browser.app.scroll_to(1500.0);
+    let loaded = browser.app.tabs.current_mut().loaded.as_mut();
+    loaded.unwrap().stop();
+    browser.settle();
+    assert!(!browser.app.tabs.current().has_page());
+    browser.picture("crashed.png");
+    // The other parts of the window go on.
+    browser.press(CTRL, "t");
+    browser.press(CTRL, "w");
+    let top = browser.app.top();
+    let mut places = (0..500).map(|y| (230.0, top + y as f32));
+    let button = places.find(|(x, y)| {
+        browser.app.mouse_moved(*x, *y);
+        browser.app.over_notice_button()
+    });
+    browser.click(button.unwrap(), Button::Left);
+    assert!(browser.app.tabs.current().has_page());
+    assert_eq!(browser.app.tabs.current().scroll, 1500.0);
 }

@@ -22,6 +22,10 @@ const WHEEL_STEP: f32 = 100.0;
 /// Time between two pictures of the turning sign of loading tabs.
 const SPIN_STEP: Duration = Duration::from_millis(33);
 
+/// The window waits this long for new pixels, so that scrolling is smooth. After that it shows
+/// the old ones and goes on.
+const PAINT_TIME: Duration = Duration::from_millis(50);
+
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
 struct Shell {
@@ -269,6 +273,7 @@ impl ApplicationHandler<Event> for Shell {
                 }
             }
             WindowEvent::RedrawRequested => {
+                app.prepare(PAINT_TIME);
                 if let Err(error) = self.draw() {
                     self.error = Some(error.into());
                     events.exit();

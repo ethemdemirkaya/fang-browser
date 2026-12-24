@@ -194,8 +194,11 @@ fn takes_all_rights_away() {
     fs::write(&secret, "secret").unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
+    // The numbers of handles are small, and the page has handles of its own. The last of many
+    // has a number that a page does not reach.
     let open_file = File::open(&secret).unwrap();
-    let handle = open_file.as_raw_handle();
+    let copies: Vec<_> = (0..1000).map(|_| open_file.try_clone().unwrap()).collect();
+    let handle = copies[999].as_raw_handle();
     let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     assert_ne!(ok, 0);
     // Another page, to be attacked.

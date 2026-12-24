@@ -1,0 +1,418 @@
+//! The page process: waits for messages, keeps one page and paints it into shared memory.
+//!
+//! It has no rights, see `fang-sandbox`. A page that takes it over can send wrong messages,
+//! so nothing here protects the person; the checks are in `page.rs`.
+
+use crate::content::{Assembly, Content, Step};
+use crate::find::{self, Match};
+use fang_css::Viewport;
+use fang_layout::Page;
+use fang_net::Url;
+use fang_sandbox::message::{
+    Found, FromPage, Go, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
+};
+use fang_sandbox::{Canvas, lock_down, pipes};
+use fang_text::Fonts;
+use std::collections::HashMap;
+use std::io::{self, BufReader, Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// Pictures that arrive within this time are shown together, because each new size can
+/// move the whole page.
+const GATHER: Duration = Duration::from_millis(200);
+
+/// Runs as a page process. `read` and `write` are the arguments of `fang_sandbox::start`.
+pub fn main(read: &str, write: &str, locked: bool) -> io::Result<()> {
+    let (from, to) = pipes(read, write).ok_or(io::ErrorKind::InvalidInput)?;
+    let fonts = Fonts::new();
+    fonts.open_all();
+    if locked {
+        lock_down()?;
+    }
+    run(from, to, fonts)
+}
+
+/// Serves until the browser process closes the pipe.
+pub fn run(from: impl Read + Send + 'static, to: impl Write, fonts: Fonts) -> io::Result<()> {
+    let (send, messages) = mpsc::channel();
+    // Reads all the time, so the browser process never has to wait for a busy page.
+    std::thread::spawn(move || {
+        let mut from = BufReader::new(from);
+        while let Ok(message) = ToPage::receive(&mut from)
+            && send.send(message).is_ok()
+        {}
+    });
+    let mut page = Renderer {
+        to,
+        fonts,
+        assembly: None,
+        content: None,
+        layout: None,
+        viewport: Viewport {
+            width: 1.0,
+            height: 1.0,
+        },
+        reported: false,
+        canvas: None,
+        show: None,
+        painted: None,
+        find: None,
+        asked: HashMap::new(),
+        next_id: 0,
+        files: Vec::new(),
+        gather: None,
+    };
+    page.tell(&FromPage::Hello { version: VERSION })?;
+    let mut wake: Option<Instant> = None;
+    loop {
+        let first = match wake {
+            Some(time) => messages.recv_timeout(time.saturating_duration_since(Instant::now())),
+            None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match first {
+            Ok(message) => page.take(message)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        while let Ok(message) = messages.try_recv() {
+            page.take(message)?;
+        }
+        wake = page.work()?;
+    }
+}
+
+struct Renderer<W> {
+    to: W,
+    fonts: Fonts,
+    assembly: Option<Assembly>,
+    content: Option<Box<Content>>,
+    /// The layout. Only a visible page has one, to save memory.
+    layout: Option<Page>,
+    viewport: Viewport,
+    /// The browser process knows that there is something to show.
+    reported: bool,
+    canvas: Option<Canvas>,
+    /// The request to paint that has no answer yet.
+    show: Option<(u32, Look)>,
+    /// What the canvas shows. `None` if it is out of date.
+    painted: Option<Look>,
+    /// The text to mark, if any.
+    find: Option<Find>,
+    /// Files that were asked for, by number.
+    asked: HashMap<u32, (Wanted, Url)>,
+    next_id: u32,
+    /// Pictures that are not on the page yet, and when they will be.
+    files: Vec<(Url, Vec<u8>)>,
+    gather: Option<Instant>,
+}
+
+struct Find {
+    number: u32,
+    text: String,
+    match_case: bool,
+    go: Go,
+    matches: Vec<Match>,
+    /// The layout or the text is newer than the matches.
+    old: bool,
+}
+
+fn viewport(look: &Look) -> Viewport {
+    Viewport {
+        width: look.width.max(1.0),
+        height: look.height.max(1.0),
+    }
+}
+
+impl<W: Write> Renderer<W> {
+    fn tell(&mut self, message: &FromPage) -> io::Result<()> {
+        message.send(&mut self.to)
+    }
+
+    fn take(&mut self, message: ToPage) -> io::Result<()> {
+        match message {
+            ToPage::Open { url, kind, look } => {
+                let url = Url::parse(&url).map_err(io::Error::other)?;
+                self.viewport = viewport(&look);
+                match &mut self.assembly {
+                    Some(assembly) => assembly.restart(url, kind),
+                    None => self.assembly = Some(Assembly::new(url, kind)),
+                }
+            }
+            ToPage::Body(bytes) => {
+                if let Some(assembly) = &mut self.assembly {
+                    assembly.add(&bytes);
+                }
+            }
+            ToPage::End => {
+                if let Some(assembly) = &mut self.assembly {
+                    assembly.end();
+                }
+            }
+            ToPage::Hiding(css) => {
+                if let Some(assembly) = &mut self.assembly {
+                    assembly.hide(css);
+                }
+            }
+            ToPage::File { id, kind, body } => match self.asked.remove(&id) {
+                Some((Wanted::Style, url)) => {
+                    if let Some(assembly) = &mut self.assembly {
+                        assembly.sheet(url, body.map(|bytes| (bytes, kind)));
+                    }
+                }
+                Some((Wanted::Image, url)) => {
+                    self.files.extend(body.map(|bytes| (url, bytes)));
+                    let now = Instant::now();
+                    if self.loading_pictures() == 0 {
+                        self.gather = Some(now);
+                    } else {
+                        self.gather.get_or_insert(now + GATHER);
+                    }
+                }
+                None => {}
+            },
+            ToPage::Show {
+                number,
+                look,
+                frame,
+            } => {
+                self.show = Some((number, look));
+                if let Some(frame) = frame {
+                    self.canvas = Some(Canvas::open(frame)?);
+                    self.painted = None;
+                }
+            }
+            ToPage::Find {
+                number,
+                text,
+                match_case,
+                go,
+            } => {
+                self.painted = None;
+                self.find = Some(Find {
+                    number,
+                    text,
+                    match_case,
+                    go,
+                    matches: Vec::new(),
+                    old: true,
+                });
+            }
+            ToPage::Rest => {
+                self.find = None;
+                self.canvas = None;
+                self.layout = None;
+                self.painted = None;
+                if let Some(content) = &mut self.content {
+                    content.rest();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn loading_pictures(&self) -> usize {
+        let images = |(kind, _): &&(Wanted, Url)| *kind == Wanted::Image;
+        self.asked.values().filter(images).count()
+    }
+
+    /// Does everything that is due, and returns when there is more to do.
+    fn work(&mut self) -> io::Result<Option<Instant>> {
+        let mut wake = self.assemble()?;
+        if let Some(time) = self.gather {
+            if time <= Instant::now() {
+                self.gather = None;
+                if let Some(content) = &mut self.content {
+                    content.pictures.add(self.files.drain(..));
+                }
+                self.layout = None;
+                self.painted = None;
+                if self.reported {
+                    self.tell(&FromPage::Changed)?;
+                }
+            } else {
+                wake = Some(wake.map_or(time, |wake| wake.min(time)));
+            }
+        }
+        if self.reported {
+            // The answer comes before the pixels, so the window can scroll to the match.
+            self.search()?;
+            if let Some((number, look)) = self.show.take() {
+                self.show(number, look)?;
+            }
+        }
+        Ok(wake)
+    }
+
+    fn assemble(&mut self) -> io::Result<Option<Instant>> {
+        loop {
+            let Some(assembly) = &mut self.assembly else {
+                return Ok(None);
+            };
+            match assembly.next() {
+                Step::Load(urls) => {
+                    for url in urls {
+                        self.ask(Wanted::Style, url)?;
+                    }
+                }
+                Step::Ask(message) => self.tell(&message)?,
+                Step::Show(new) => self.replace(new)?,
+                Step::Wait(time) => return Ok(time),
+            }
+        }
+    }
+
+    fn replace(&mut self, mut new: Box<Content>) -> io::Result<()> {
+        if let Some(old) = self.content.take() {
+            new.replace(*old);
+        }
+        let layout = new.layout(&self.fonts, self.viewport);
+        // The page before stays until there is something to see.
+        if self.reported || new.complete || !layout.items.is_empty() {
+            self.reported = true;
+            let end = new.title.floor_char_boundary(MAX_TITLE);
+            self.tell(&FromPage::Loaded {
+                title: new.title[..end].to_owned(),
+                complete: new.complete,
+                height: finite(layout.height),
+            })?;
+        }
+        if new.complete {
+            self.assembly = None;
+        } else if let Some(assembly) = &mut self.assembly {
+            assembly.shown();
+        }
+        self.content = Some(new);
+        self.layout = Some(layout);
+        self.painted = None;
+        self.find.iter_mut().for_each(|find| find.old = true);
+        Ok(())
+    }
+
+    fn ask(&mut self, kind: Wanted, url: Url) -> io::Result<()> {
+        if url.as_str().len() > MAX_URL {
+            // Answered here, because the browser process would take it for an attack.
+            if let (Wanted::Style, Some(assembly)) = (kind, &mut self.assembly) {
+                assembly.sheet(url, None);
+            }
+            return Ok(());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tell(&FromPage::Ask {
+            id,
+            kind,
+            url: url.as_str().to_owned(),
+        })?;
+        self.asked.insert(id, (kind, url));
+        Ok(())
+    }
+
+    fn lay_out(&mut self) {
+        if self.layout.is_none()
+            && let Some(content) = &mut self.content
+        {
+            self.layout = Some(content.layout(&self.fonts, self.viewport));
+            self.find.iter_mut().for_each(|find| find.old = true);
+        }
+    }
+
+    /// Looks for the text to mark, if the page or the text changed.
+    fn search(&mut self) -> io::Result<()> {
+        // A page in the background does not need its layout.
+        if self.find.is_none() {
+            return Ok(());
+        }
+        self.lay_out();
+        let (Some(find), Some(layout)) = (&mut self.find, &self.layout) else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut find.old) {
+            return Ok(());
+        }
+        find.matches = find::search(layout, &self.fonts, &find.text, find.match_case);
+        let place = |found: &Match| find::place(layout, &self.fonts, *found);
+        let at = match find.go {
+            Go::From(height) => {
+                let below = |found| place(found).is_some_and(|area| area.y >= height);
+                find.matches.iter().position(below).unwrap_or(0)
+            }
+            // After a change there may be fewer.
+            Go::To(at) => (at as usize).min(find.matches.len().saturating_sub(1)),
+        };
+        find.go = Go::To(at as u32);
+        let found = Found {
+            count: find.matches.len() as u32,
+            at: at as u32,
+            place: (find.matches.get(at).and_then(place))
+                .map(|area| (finite(area.y), finite(area.height))),
+        };
+        let number = find.number;
+        self.tell(&FromPage::Found { number, found })
+    }
+
+    fn show(&mut self, number: u32, look: Look) -> io::Result<()> {
+        if viewport(&look) != self.viewport {
+            self.viewport = viewport(&look);
+            self.layout = None;
+            self.painted = None;
+        }
+        self.lay_out();
+        self.search()?;
+        let (Some(content), Some(layout)) = (&mut self.content, &self.layout) else {
+            return Ok(());
+        };
+        let end = (layout.height - look.height).max(0.0);
+        let scroll = look.scroll.clamp(0.0, end);
+        let place = Look {
+            pointer: None,
+            ..look
+        };
+        let new = self.painted != Some(place);
+        if new && let Some(canvas) = &mut self.canvas {
+            let (width, height) = (canvas.width as usize, canvas.height as usize);
+            let mut canvas = fang_paint::Canvas {
+                pixels: canvas.pixels(),
+                width,
+                height,
+            };
+            let (fonts, scale) = (&self.fonts, look.scale);
+            fang_paint::paint(layout, fonts, &content.pictures, scroll, scale, &mut canvas);
+            if let Some(find) = &self.find
+                && let Go::To(at) = find.go
+            {
+                let matches = (&find.matches[..], at as usize);
+                find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
+            }
+            content.pictures.release_hidden();
+            self.painted = Some(place);
+        }
+        let link = look.pointer.and_then(|(x, y)| {
+            let mut links = layout.links.iter();
+            let (_, href) = links.find(|(area, _)| area.contains(x, y + scroll))?;
+            let url = String::from(content.resolve(href)?);
+            (url.len() <= MAX_URL).then_some(url)
+        });
+        let height = finite(layout.height);
+        for url in content.pictures.wanted(layout, scroll, look.height) {
+            self.ask(Wanted::Image, url)?;
+        }
+        let waiting = self.loading_pictures() + usize::from(self.gather.is_some());
+        self.tell(&FromPage::Shown {
+            number,
+            painted: new,
+            height,
+            waiting: waiting as u32,
+            link,
+        })
+    }
+}
+
+/// Strange styles can lead to heights that the protocol does not allow.
+fn finite(height: f32) -> f32 {
+    if height.is_nan() {
+        0.0
+    } else {
+        height.clamp(0.0, 1e9)
+    }
+}

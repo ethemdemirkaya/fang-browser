@@ -2,51 +2,71 @@
 //! Fang web browser.
 //!
 //! `fang [address]` opens a window, `fang --screenshot file.png address` saves an image.
-//! `--profile-dir folder` in front of them keeps bookmarks, history and settings there.
+//! `--profile-dir folder` in front of them keeps bookmarks, history and settings there, and
+//! `--no-sandbox` before that turns the protection off, for developers.
+//!
+//! The same program also runs as a page process, see `renderer`.
 
 mod app;
 mod backdrop;
+mod content;
 mod find;
 mod instance;
 mod loader;
 mod memory;
+mod notice;
 mod page;
 mod pictures;
 mod place;
 mod profile;
+mod renderer;
 mod strings;
 mod tabs;
 #[cfg(test)]
 mod test;
 mod window;
 
-use fang_css::Viewport;
 use fang_net::{Url, parse_address};
-use fang_paint::{Canvas, paint};
+use fang_paint::Canvas;
+use fang_sandbox::message::Look;
 use fang_text::Fonts;
 use instance::{Claim, claim};
 use loader::{Loader, Start};
-use page::Reload;
+use page::{Event, Order, Problem, Reload};
 use profile::{Profile, Trouble};
 use std::error::Error;
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: fang [--profile-dir <folder>] [address]
-       fang [--profile-dir <folder>] --screenshot <file.png> <address>";
+const USAGE: &str = "usage: fang [--no-sandbox] [--profile-dir <folder>] [address]
+       fang [--no-sandbox] [--profile-dir <folder>] --screenshot <file.png> <address>";
+
+/// A page that is not ready after this time is saved as it is.
+const SCREENSHOT_TIME: Duration = Duration::from_secs(90);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (dir, args) = match args[..] {
-        ["--profile-dir", dir, ref rest @ ..] => (Some(dir.into()), rest),
-        ref rest => (fang_store::profile_dir("Default"), rest),
+    let mut args: &[&str] = &args.iter().map(String::as_str).collect::<Vec<_>>();
+    // Before everything else: a page process must not even look for the profile.
+    if let Some(result) = page::page_process(args) {
+        // There is nobody to tell why. The browser process sees that the pipe is closed.
+        return result.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+    }
+    if let ["--no-sandbox", rest @ ..] = args {
+        page::turn_sandbox_off();
+        args = rest;
+    }
+    let (dir, args) = match args {
+        ["--profile-dir", dir, rest @ ..] => (Some(dir.into()), rest),
+        rest => (fang_store::profile_dir("Default"), rest),
     };
     let result = match args {
         ["--screenshot", file, address] => parse_address(address)
             .map_err(Into::into)
-            .and_then(|url| screenshot(dir, &url, file)),
+            .and_then(|url| screenshot(dir, url, file)),
         rest => open(dir, rest),
     };
     match result {
@@ -104,44 +124,71 @@ fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn screenshot(dir: Option<PathBuf>, url: &Url, file: &str) -> Result<(), Box<dyn Error>> {
+fn screenshot(dir: Option<PathBuf>, url: Url, file: &str) -> Result<(), Box<dyn Error>> {
     // Only the filter rules are used, not the cookies.
     Start {
         folder: dir,
         ..Start::default()
     }
     .set();
-    let (width, height) = (1000, 700);
-    let fonts = Fonts::new();
-    let viewport = Viewport {
-        width: width as f32,
-        height: height as f32,
+    let size = (1000u32, 700u32);
+    let look = Look {
+        width: size.0 as f32,
+        height: size.1 as f32,
+        scroll: 0.0,
+        scale: 1.0,
+        pointer: None,
     };
-    let mut loaded = page::load(url, None, Reload::Nothing, &mut |_| {});
-    let mut page = loaded.layout(&fonts, viewport);
-    // New pictures can move others into view, so look twice.
-    for _ in 0..2 {
-        let wanted = loaded.pictures.wanted(&page, 0.0, viewport.height);
-        let mut files = Vec::new();
-        let (loader, cancel) = (Loader::shared(), loaded.cancel());
-        pictures::download(loader, wanted, &loaded.url, cancel, loaded.files, |group| {
-            files.extend(group);
-        });
-        loaded.pictures.add(files);
-        page = loaded.layout(&fonts, viewport);
+    let (send, events) = mpsc::channel();
+    let notify = Arc::new(move |event| {
+        let _ = send.send(event);
+    });
+    let order = Order {
+        url,
+        from: None,
+        reload: Reload::Nothing,
+        look,
+    };
+    let _loading = page::load(1, order, notify);
+    let end = Instant::now() + SCREENSHOT_TIME;
+    let mut page = None;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left) {
+            Ok(Event::Page(_, loaded)) => page = Some(loaded),
+            Ok(Event::News(_)) => {}
+            Err(_) => break,
+        }
+        let Some(page) = &mut page else { continue };
+        page.update();
+        if page.complete {
+            page.show(look, size, left);
+            if page.waiting == 0 {
+                break;
+            }
+        }
     }
+    let page = page.ok_or("the page did not answer in time")?;
+    if let Some(problem @ (Problem::Crashed | Problem::Sandbox(_))) = &page.problem {
+        return Err(format!("{problem:?}").into());
+    }
+    let (width, height) = (size.0 as usize, size.1 as usize);
     let mut pixels = vec![0; width * height];
-    let mut canvas = Canvas {
-        pixels: &mut pixels,
-        width,
-        height,
-    };
-    paint(&page, &fonts, &loaded.pictures, 0.0, 1.0, &mut canvas);
+    if let Some(notice) = notice::Notice::of(&page) {
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width,
+            height,
+        };
+        notice.draw(&Fonts::new(), &mut canvas, 1.0);
+    } else if !page.copy_to(&mut pixels, width) {
+        return Err("the page was not painted in time".into());
+    }
     let bytes: Vec<u8> = pixels
         .iter()
         .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
         .collect();
-    let mut encoder = png::Encoder::new(File::create(file)?, width as u32, height as u32);
+    let mut encoder = png::Encoder::new(File::create(file)?, size.0, size.1);
     encoder.set_color(png::ColorType::Rgb);
     encoder.write_header()?.write_image_data(&bytes)?;
     Ok(())

@@ -133,6 +133,7 @@ impl Loader {
         url: &Url,
         from: Option<&Url>,
         cache: CacheMode,
+        cancel: &Cancel,
         watch: &mut dyn FnMut(Partial),
     ) -> Result<Response, Error> {
         let mut request = match from {
@@ -140,6 +141,7 @@ impl Loader {
             None => Request::page(url.clone()),
         };
         request.cache = cache;
+        request.cancel = cancel.clone();
         self.shields.start_page(url);
         let result = self.client.send_watched(&request, watch);
         match result {

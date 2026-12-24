@@ -1,9 +1,11 @@
 //! Helpers for tests. They never touch the real profile and only talk to this computer.
 
+use fang_net::Url;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
 
 /// A temporary folder that is removed at the end of the test.
 pub struct TempDir(PathBuf);
@@ -67,4 +69,33 @@ pub fn serve(answer: impl Fn(&str) -> String + Send + 'static) -> String {
         }
     });
     address
+}
+
+/// Answers every request with the next answer, which are pieces. Waits for a signal before
+/// every piece but the first.
+pub fn serve_pieces(answers: Vec<Vec<Vec<u8>>>, next: Receiver<()>) -> Url {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for pieces in answers {
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            for (index, piece) in pieces.iter().enumerate() {
+                if index > 0 && next.recv().is_err() {
+                    return;
+                }
+                stream.write_all(piece).unwrap();
+            }
+        }
+    });
+    Url::parse(&format!("http://{address}/")).unwrap()
+}
+
+/// The head of an answer and the start of its body, which will have `length` bytes.
+pub fn answer(kind: &str, length: usize, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    [head.as_bytes(), body].concat()
 }

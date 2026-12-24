@@ -1,0 +1,200 @@
+//! Pages about a problem, like a server that does not answer. The browser process draws them
+//! itself, so they also work when no page process does.
+
+use crate::page::{Loaded, Problem};
+use crate::strings::strings;
+use fang_css::{Color, Family};
+use fang_layout::Rect;
+use fang_paint::Canvas;
+use fang_text::{Font, Fonts};
+
+const BACKGROUND: Color = Color::rgb(0xffffff);
+const TEXT: Color = Color::rgb(0x202020);
+const DIM: Color = Color::rgb(0x555555);
+const BUTTON: Color = Color::rgb(0x2b5bd7);
+const WARNING: Color = Color::rgb(0xb3261e);
+const BUTTON_HEIGHT: f32 = 36.0;
+
+pub struct Notice<'a> {
+    pub title: &'a str,
+    pub lines: Vec<String>,
+    pub button: &'a str,
+}
+
+fn font(size: f32, bold: bool) -> Font {
+    Font {
+        family: Family::Sans,
+        bold,
+        italic: false,
+        size,
+    }
+}
+
+/// Breaks a text into lines. Words that are too long, like addresses, are cut.
+fn wrap(fonts: &Fonts, font: Font, text: &str, width: f32) -> Vec<String> {
+    let (mut lines, mut line, mut used) = (Vec::new(), String::new(), 0.0);
+    for word in text.split_inclusive(' ') {
+        let word_width = fonts.width(font, word.trim_end());
+        if !line.is_empty() && used + word_width > width {
+            lines.push(std::mem::take(&mut line));
+            used = 0.0;
+        }
+        for char in word.chars() {
+            let advance = fonts.width(font, char.encode_utf8(&mut [0; 4]));
+            if !line.is_empty() && used + advance > width && char != ' ' {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            }
+            line.push(char);
+            used += advance;
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+impl Notice<'static> {
+    /// What to show instead of a page, or over a page that hangs.
+    pub fn of(page: &Loaded) -> Option<Self> {
+        let text = strings();
+        let detail = |text: &str| text.to_owned();
+        let (title, detail) = match &page.problem {
+            Some(Problem::Load(why)) => (text.load_failed, detail(why)),
+            Some(Problem::Unsupported(kind)) => {
+                (text.unsupported, format!("{} {kind}", text.file_type))
+            }
+            Some(Problem::Crashed) => (text.crashed, detail(text.crashed_detail)),
+            Some(Problem::Sandbox(why)) => {
+                (text.no_sandbox, format!("{} {why}", text.no_sandbox_detail))
+            }
+            None if page.is_hung() => (text.hung, detail(text.hung_detail)),
+            None => return None,
+        };
+        Some(Self {
+            title,
+            lines: vec![page.url.as_str().to_owned(), detail],
+            button: if page.problem.is_some() {
+                text.reload
+            } else {
+                text.stop_page
+            },
+        })
+    }
+}
+
+impl Notice<'_> {
+    /// The lines with their font and baseline, and the button. In logical pixels.
+    fn place(&self, fonts: &Fonts, (width, height): (f32, f32)) -> (Vec<Line>, Rect) {
+        let left = (width * 0.2).min(200.0);
+        let room = (width - 2.0 * left).max(50.0);
+        let mut y = height * 0.15;
+        let mut placed = Vec::new();
+        let mut add = |text: &str, font: Font, color: Color| {
+            for text in wrap(fonts, font, text, room).into_iter().take(6) {
+                y += font.size * 1.5;
+                placed.push((text, left, y, font, color));
+            }
+            y += 10.0;
+        };
+        add(self.title, font(26.0, true), TEXT);
+        for line in &self.lines {
+            add(line, font(15.0, false), DIM);
+        }
+        let button = Rect {
+            x: left,
+            y: y + 14.0,
+            width: fonts.width(font(15.0, false), self.button) + 36.0,
+            height: BUTTON_HEIGHT,
+        };
+        (placed, button)
+    }
+
+    pub fn over_button(&self, fonts: &Fonts, size: (f32, f32), (x, y): (f32, f32)) -> bool {
+        self.place(fonts, size).1.contains(x, y)
+    }
+
+    pub fn draw(&self, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
+        canvas.pixels.fill(0x00ff_ffff);
+        let size = (canvas.width as f32 / scale, canvas.height as f32 / scale);
+        let (lines, button) = self.place(fonts, size);
+        for (text, x, y, font, color) in lines {
+            draw_text(fonts, canvas, scale, (&text, x, y, font, color));
+        }
+        let area = Rect {
+            x: button.x * scale,
+            y: button.y * scale,
+            width: button.width * scale,
+            height: button.height * scale,
+        };
+        canvas.rounded(area, 6.0 * scale, BUTTON);
+        let place = (button.x + 18.0, button.y + 23.5);
+        let label = (self.button, place.0, place.1, font(15.0, false), BACKGROUND);
+        draw_text(fonts, canvas, scale, label);
+    }
+}
+
+type Line = (String, f32, f32, Font, Color);
+
+fn draw_text(
+    fonts: &Fonts,
+    canvas: &mut Canvas,
+    scale: f32,
+    (text, x, y, mut font, color): (&str, f32, f32, Font, Color),
+) {
+    font.size *= scale;
+    canvas.text(fonts, x * scale, y * scale, text, font, color);
+}
+
+/// A red line at the bottom of the page area.
+pub fn warn(text: &str, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
+    let (width, height) = (canvas.width as f32, canvas.height as f32);
+    let bar = Rect {
+        x: 0.0,
+        y: height - 26.0 * scale,
+        width,
+        height: 26.0 * scale,
+    };
+    canvas.fill(bar, WARNING);
+    let line = (
+        text,
+        12.0,
+        height / scale - 8.0,
+        font(13.0, true),
+        BACKGROUND,
+    );
+    draw_text(fonts, canvas, scale, line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breaks_long_texts() {
+        let fonts = Fonts::new();
+        let font = font(15.0, false);
+        let text = format!("one two three {}", "x".repeat(100));
+        let lines = wrap(&fonts, font, &text, 100.0);
+        assert!(lines.len() > 5);
+        assert_eq!(lines.concat(), text);
+        for line in &lines {
+            assert!(fonts.width(font, line.trim_end()) <= 100.0, "{line}");
+        }
+    }
+
+    #[test]
+    fn has_a_button_that_fits() {
+        let notice = Notice {
+            title: "Problem",
+            lines: vec!["https://a.test/".into()],
+            button: "Reload",
+        };
+        let fonts = Fonts::new();
+        for size in [(1100.0, 700.0), (100.0, 50.0)] {
+            let (_, button) = notice.place(&fonts, size);
+            let middle = (button.x + 5.0, button.y + 5.0);
+            assert!(notice.over_button(&fonts, size, middle));
+            assert!(!notice.over_button(&fonts, size, (0.0, 0.0)));
+        }
+    }
+}

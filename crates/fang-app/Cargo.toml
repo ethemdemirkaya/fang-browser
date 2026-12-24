@@ -17,6 +17,7 @@ fang-image = { workspace = true, features = ["svg"] }
 fang-layout.workspace = true
 fang-net.workspace = true
 fang-paint.workspace = true
+fang-sandbox.workspace = true
 fang-shields.workspace = true
 fang-store.workspace = true
 fang-text.workspace = true

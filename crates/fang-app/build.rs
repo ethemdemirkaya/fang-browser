@@ -1,4 +1,10 @@
-//! Puts the icon and version into the Windows program file.
+//! Puts the icon and version into the Windows program file and sets options of the linker.
+
+/// DLLs of the window system. They are loaded when they are first used, because a page process
+/// has no access to that system, and with them it would not even start.
+const LATER: [&str; 8] = [
+    "dwmapi", "gdi32", "imm32", "ole32", "shell32", "user32", "uxtheme", "ws2_32",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/brand/fang.ico");
@@ -9,5 +15,11 @@ fn main() {
             .set("FileDescription", "Fang")
             .compile()
             .expect("the Windows SDK resource compiler is needed");
+        for name in LATER {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");
+        }
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // Deeply nested pages need more than the usual 1 MB. Only what is used takes up RAM.
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
     }
 }

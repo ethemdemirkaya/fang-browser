@@ -17,6 +17,8 @@ pub const MAX_FROM_PAGE: usize = 1 << 20;
 pub const MAX_URL: usize = 64 << 10;
 pub const MAX_TITLE: usize = 4 << 10;
 const MAX_KIND: usize = 1 << 10;
+/// Text to find in the page.
+pub const MAX_FIND: usize = 4 << 10;
 /// Larger windows than any screen are refused. This also limits the shared memory.
 pub const MAX_SIDE: u32 = 16_384;
 
@@ -45,6 +47,24 @@ pub struct FrameHandle {
 pub enum Wanted {
     Style,
     Image,
+}
+
+/// Which match to go to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Go {
+    /// The first one from this height on, or else the first of all.
+    From(f32),
+    To(u32),
+}
+
+/// What was found in the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Found {
+    pub count: u32,
+    /// The current match. It is 0 if there are none.
+    pub at: u32,
+    /// Top and height of the current match in CSS pixels.
+    pub place: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,16 +96,30 @@ pub enum ToPage {
         /// Paint here from now on. The old memory is not used any more.
         frame: Option<FrameHandle>,
     },
-    /// The tab went to the background: free what can be made again.
+    /// The tab went to the background: free what can be made again, and find nothing any more.
     Rest,
+    /// Mark this text from now on. Answered with [`FromPage::Found`] and the same number, and
+    /// again whenever the page changes. Without text, nothing is marked.
+    Find {
+        number: u32,
+        text: String,
+        match_case: bool,
+        go: Go,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FromPage {
     /// The restrictions are active. Nothing is sent to a page process before this.
-    Hello { version: u32 },
+    Hello {
+        version: u32,
+    },
     /// Asks for a file. The browser process decides whether the page gets it.
-    Ask { id: u32, kind: Wanted, url: String },
+    Ask {
+        id: u32,
+        kind: Wanted,
+        url: String,
+    },
     /// Names in the document that ad blocking rules can refer to.
     Names {
         classes: Vec<String>,
@@ -109,6 +143,10 @@ pub enum FromPage {
         waiting: u32,
         /// The address of the link under the pointer.
         link: Option<String>,
+    },
+    Found {
+        number: u32,
+        found: Found,
     },
 }
 
@@ -208,6 +246,27 @@ impl ToPage {
                 }
             }
             Self::Rest => out.u8(4),
+            Self::Find {
+                number,
+                text,
+                match_case,
+                go,
+            } => {
+                out.u8(7);
+                out.u32(*number);
+                out.text(text);
+                out.u8((*match_case).into());
+                match go {
+                    Go::From(height) => {
+                        out.u8(0);
+                        out.f32(*height);
+                    }
+                    Go::To(at) => {
+                        out.u8(1);
+                        out.u32(*at);
+                    }
+                }
+            }
         }
         send(to, out, rest)
     }
@@ -249,6 +308,16 @@ impl ToPage {
             4 => Self::Rest,
             5 => Self::Body(std::mem::take(&mut from.0).to_vec()),
             6 => Self::End,
+            7 => Self::Find {
+                number: from.u32()?,
+                text: from.text(MAX_FIND)?,
+                match_case: from.bool()?,
+                go: match from.u8()? {
+                    0 => Go::From(from.f32()?),
+                    1 => Go::To(from.u32()?),
+                    _ => return Err(Broken::Value),
+                },
+            },
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -274,6 +343,23 @@ fn write_names(out: &mut Writer, names: &[String], end: usize) {
 fn read_names(from: &mut Reader) -> Result<Vec<String>> {
     // The count is not used to reserve memory, because it can be a lie.
     (0..from.u32()?).map(|_| from.text(MAX_FROM_PAGE)).collect()
+}
+
+fn read_found(from: &mut Reader) -> Result<Found> {
+    let found = Found {
+        count: from.u32()?,
+        at: from.u32()?,
+        place: if from.bool()? {
+            Some((read_height(from)?, read_height(from)?))
+        } else {
+            None
+        },
+    };
+    if found.at < found.count.max(1) {
+        Ok(found)
+    } else {
+        Err(Broken::Value)
+    }
 }
 
 fn read_height(from: &mut Reader) -> Result<f32> {
@@ -335,6 +421,17 @@ impl FromPage {
                     out.text(link);
                 }
             }
+            Self::Found { number, found } => {
+                out.u8(6);
+                out.u32(*number);
+                out.u32(found.count);
+                out.u32(found.at);
+                out.u8(found.place.is_some().into());
+                if let Some((y, height)) = found.place {
+                    out.f32(y);
+                    out.f32(height);
+                }
+            }
         }
         send(to, out, &[])
     }
@@ -378,6 +475,10 @@ impl FromPage {
                 } else {
                     None
                 },
+            },
+            6 => Self::Found {
+                number: from.u32()?,
+                found: read_found(&mut from)?,
             },
             _ => return Err(Broken::Value),
         };
@@ -431,6 +532,18 @@ mod tests {
                 }),
             },
             ToPage::Rest,
+            ToPage::Find {
+                number: 4,
+                text: "ışık".into(),
+                match_case: true,
+                go: Go::From(-1.5),
+            },
+            ToPage::Find {
+                number: 5,
+                text: String::new(),
+                match_case: false,
+                go: Go::To(7),
+            },
         ]
     }
 
@@ -458,6 +571,14 @@ mod tests {
                 height: 1234.5,
                 waiting: 2,
                 link: Some("https://b.test/".into()),
+            },
+            FromPage::Found {
+                number: 4,
+                found: Found {
+                    count: 3,
+                    at: 2,
+                    place: Some((99.5, 20.0)),
+                },
             },
         ]
     }
@@ -503,13 +624,22 @@ mod tests {
         for height in [-1.0, f32::NAN, f32::INFINITY, 1e30] {
             assert_eq!(shown(height), Err(Broken::Value), "{height}");
         }
+        for (count, at, fits) in [(0, 0, true), (2, 1, true), (0, 1, false), (2, 2, false)] {
+            let mut out = Writer::default();
+            out.u8(6);
+            for value in [1, count, at] {
+                out.u32(value);
+            }
+            out.u8(0);
+            assert_eq!(FromPage::parse(&out.0).is_ok(), fits, "{at} of {count}");
+        }
         // Four billion names in a few bytes.
         assert_eq!(
             FromPage::parse(&[2, 0xff, 0xff, 0xff, 0xff]),
             Err(Broken::Short)
         );
         assert_eq!(FromPage::parse(&[4, 0]), Err(Broken::Long));
-        assert_eq!(FromPage::parse(&[6]), Err(Broken::Value));
+        assert_eq!(FromPage::parse(&[7]), Err(Broken::Value));
         assert_eq!(FromPage::parse(&[]), Err(Broken::Short));
         assert_eq!(
             FromPage::parse(&[3, 1, 0, 0, 0, 0xff]),
@@ -581,8 +711,12 @@ mod tests {
             let _ = ToPage::parse(&bytes);
             if let Ok(message) = FromPage::parse(&bytes) {
                 accepted += 1;
-                if let FromPage::Shown { height, .. } = message {
-                    assert!(height.is_finite() && height >= 0.0);
+                match message {
+                    FromPage::Shown { height, .. } => {
+                        assert!(height.is_finite() && height >= 0.0);
+                    }
+                    FromPage::Found { found, .. } => assert!(found.at < found.count.max(1)),
+                    _ => {}
                 }
             }
             let _ = FromPage::receive(&mut &bytes[..]);

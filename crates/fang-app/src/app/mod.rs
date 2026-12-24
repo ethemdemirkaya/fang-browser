@@ -14,8 +14,8 @@ mod tests;
 mod view;
 
 use crate::loader::Loader;
-use crate::page::{self, Loaded, Reload};
-use crate::pictures::{Files, download};
+use crate::notice;
+use crate::page::{self, Order, Reload};
 use crate::place::Place;
 use crate::profile::{BarMode, Profile, Settings, Trouble, Worker, clear_on_exit, erased};
 use crate::strings::strings;
@@ -23,6 +23,7 @@ use crate::tabs::{Tab, Tabs, is_web, shown_address, zoom_step};
 use clear::{ClearDialog, CloseDialog, Closing};
 use fang_css::Viewport;
 use fang_net::Url;
+use fang_sandbox::message::Look;
 use fang_store::{Bookmark, keys, now};
 use fang_text::Fonts;
 use fang_ui::{Hit, TextField};
@@ -51,10 +52,7 @@ const EXPIRE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 pub type SendEvent = Arc<dyn Fn(Event) + Send + Sync>;
 
 pub enum Event {
-    /// A page, or what has arrived of it so far, and the number of its request.
-    Loaded(u64, Box<Loaded>),
-    /// Pictures for the page that came with this request.
-    Pictures(u64, Files),
+    Page(page::Event),
     /// Fang was started again, maybe with an address.
     Open(Option<Url>),
     /// Work on another thread is done; this puts the result to use.
@@ -234,6 +232,8 @@ pub struct App {
     full_screen: bool,
     /// Shows tabs and toolbar over a full screen page.
     reveal: bool,
+    /// The window already shows that the page hangs.
+    hung: bool,
     save_at: Option<Instant>,
     /// When the clock of the new tab page changes.
     minute: Option<Instant>,
@@ -334,6 +334,7 @@ impl App {
             modifiers: ModifiersState::empty(),
             full_screen: false,
             reveal: false,
+            hung: false,
             save_at: None,
             minute: None,
             expired: Instant::now(),
@@ -407,8 +408,7 @@ impl App {
 
     pub fn event(&mut self, event: Event) {
         match event {
-            Event::Loaded(request, loaded) => self.loaded(request, loaded),
-            Event::Pictures(request, files) => self.add_pictures(request, files),
+            Event::Page(event) => self.page_event(event),
             Event::Open(url) => {
                 self.overlay = Overlay::None;
                 let load = url.is_some();
@@ -461,10 +461,19 @@ impl App {
 
     /// When [`Self::tick`] has something to do. `None` while nothing changes.
     pub fn next_tick(&self) -> Option<Instant> {
-        self.save_at.into_iter().chain(self.next_minute()).min()
+        let page = self.tabs.current().loaded.as_ref();
+        let hung = page.filter(|_| !self.hung).and_then(|page| page.hung_at());
+        let times = self.save_at.into_iter().chain(hung);
+        times.chain(self.next_minute()).min()
     }
 
     pub fn tick(&mut self) {
+        let page = self.tabs.current().loaded.as_ref();
+        let hung = page.is_some_and(|page| page.is_hung());
+        if hung != self.hung {
+            self.hung = hung;
+            self.redraw();
+        }
         if self.save_at.is_some_and(|at| at <= Instant::now()) {
             self.save();
         }
@@ -547,8 +556,13 @@ impl App {
     // Loading and moving between pages.
 
     fn viewport(&self) -> Viewport {
+        self.viewport_for(self.tabs.current().url())
+    }
+
+    /// The page area for the zoom of this address.
+    fn viewport_for(&self, url: Option<&Url>) -> Viewport {
         let (width, height) = self.size;
-        let zoom = self.zoom();
+        let zoom = self.zoom_for(url) as f32 / 100.0;
         Viewport {
             width: (width / zoom).max(1.0),
             height: ((height - self.top()) / zoom).max(1.0),
@@ -565,12 +579,70 @@ impl App {
     }
 
     fn zoom_percent(&self) -> u32 {
-        let own = self
-            .tabs
-            .current()
-            .url()
-            .and_then(|url| self.zooms.get(Self::zoom_key(url)));
+        self.zoom_for(self.tabs.current().url())
+    }
+
+    fn zoom_for(&self, url: Option<&Url>) -> u32 {
+        let own = url.and_then(|url| self.zooms.get(Self::zoom_key(url)));
         own.copied().unwrap_or(self.settings.zoom)
+    }
+
+    /// How the page at this address is shown, from its top on.
+    fn look(&self, url: Option<&Url>) -> Look {
+        let view = self.viewport_for(url);
+        Look {
+            width: view.width,
+            height: view.height,
+            scroll: 0.0,
+            scale: self.scale() * self.zoom_for(url) as f32 / 100.0,
+            pointer: None,
+        }
+    }
+
+    /// The page area in screen pixels. `None` if it cannot be seen.
+    fn page_size(&self) -> Option<(u32, u32)> {
+        let scale = self.scale();
+        let (width, height) = match &self.window {
+            Some(window) => window.inner_size().into(),
+            None => (self.size.0 as u32, self.size.1 as u32),
+        };
+        let height = height.saturating_sub((self.top() * scale).round() as u32);
+        (width > 0 && height > 0).then_some((width, height))
+    }
+
+    /// Gets the page ready for [`Self::draw`]. Waits up to `wait` for its pixels.
+    pub fn prepare(&mut self, wait: Duration) {
+        self.ask_page(wait);
+        if let Some(loaded) = &mut self.tabs.current_mut().loaded {
+            // They are drawn right after this.
+            loaded.take_painted();
+        }
+        self.follow_page();
+    }
+
+    /// Tells the current page about the mouse, and waits up to `wait` for the answer.
+    fn show_page(&mut self, wait: Duration) {
+        self.ask_page(wait);
+        self.follow_page();
+    }
+
+    /// Asks the current page for the visible part.
+    fn ask_page(&mut self, wait: Duration) {
+        let tab = self.tabs.current();
+        let look = Look {
+            scroll: tab.scroll,
+            pointer: self.pointer(),
+            ..self.look(tab.url())
+        };
+        let Some(size) = self.page_size() else { return };
+        if let Some(loaded) = &mut self.tabs.current_mut().loaded {
+            loaded.show(look, size, wait);
+        }
+    }
+
+    /// The page about a problem, if there is one instead of the page.
+    fn problem(&self) -> Option<notice::Notice<'static>> {
+        notice::Notice::of(self.tabs.current().loaded.as_ref()?)
     }
 
     fn zoom(&self) -> f32 {
@@ -599,27 +671,25 @@ impl App {
     fn load(&mut self, index: usize, visit: Option<bool>, reload: Reload) {
         self.requests += 1;
         let request = self.requests;
-        let Some(tab) = self.tabs.get_mut(index) else {
-            return;
-        };
-        let Some(url) = tab.url().cloned() else {
+        let url = self.tabs.list().get(index).and_then(Tab::url).cloned();
+        let look = self.look(url.as_ref());
+        let (Some(url), Some(tab)) = (url, self.tabs.get_mut(index)) else {
             return;
         };
         if is_web(&url) {
-            tab.start(Some(request), visit);
-            let from = tab.from.clone();
             let send = self.send.clone();
-            std::thread::spawn(move || {
-                let loaded = page::load(&url, from.as_ref(), reload, &mut |part| {
-                    send(Event::Loaded(request, Box::new(part)));
-                });
-                send(Event::Loaded(request, Box::new(loaded)));
-            });
+            let order = Order {
+                url,
+                from: tab.from.clone(),
+                reload,
+                look,
+            };
+            let notify = Arc::new(move |event| send(Event::Page(event)));
+            tab.start(Some(page::load(request, order, notify)), visit);
         } else {
             // One of our own pages. It has nothing to load, only something to read again.
             tab.start(None, None);
             tab.loaded = None;
-            tab.page = None;
             if index == self.tabs.active() {
                 self.inner = None;
             }
@@ -627,83 +697,79 @@ impl App {
         self.sync();
     }
 
-    fn loaded(&mut self, request: u64, mut loaded: Box<Loaded>) {
+    fn page_event(&mut self, event: page::Event) {
         // The tab may be closed, or already loading something else.
-        let Some(index) = self.tabs.by_request(request) else {
-            return;
+        let index = match event {
+            page::Event::Page(id, loaded) => {
+                let index = self.tabs.by_request(id);
+                if let Some(tab) = index.and_then(|index| self.tabs.get_mut(index)) {
+                    tab.show(loaded);
+                }
+                if index == Some(self.tabs.active()) {
+                    self.find_again(false);
+                }
+                index
+            }
+            page::Event::News(id) => self.tabs.by_page(id),
         };
-        // The old page stays until there is something to see.
-        let first = !loaded.complete && self.tabs.by_page(request).is_none();
-        if first && loaded.layout(&self.fonts, self.viewport()).items.is_empty() {
-            return;
-        }
-        let complete = loaded.complete;
+        let Some(index) = index else { return };
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        // The title can still be missing before the end.
-        if complete
-            && let Some(typed) = tab.visit.take()
-            && !loaded.failed
-        {
-            let (url, title) = (String::from(loaded.url.clone()), loaded.title.clone());
-            let expire = self.expired.elapsed() > EXPIRE_EVERY;
-            if expire {
-                self.expired = Instant::now();
+        // The title can still be missing before this.
+        if tab.update() {
+            let visit = tab.visit.take();
+            if tab.has_page()
+                && let Some(typed) = visit
+                && let Some(loaded) = &tab.loaded
+            {
+                let (url, title) = (loaded.url.clone(), loaded.title.clone());
+                self.add_visit(url, title, typed);
             }
-            self.worker.run(move |store| {
-                store.add_visit(&url, &title, now(), typed)?;
-                if expire {
-                    store.expire_history(now())?;
-                }
-                Ok(())
-            });
-        }
-        tab.show(loaded);
-        if complete {
             self.changed();
+            // The sign of the tab stops turning.
+            self.redraw();
         }
         if index == self.tabs.active() {
-            self.sync();
-        } else {
+            self.follow_page();
+            self.update_cursor();
+        } else if let Some(loaded) = self.tabs.get_mut(index).and_then(|tab| tab.loaded.as_mut())
+            && loaded.take_changed()
+        {
+            // It does not need its layout yet.
+            loaded.rest();
             self.redraw();
         }
     }
 
-    /// Downloads the pictures near the visible part of the page.
-    fn load_pictures(&mut self) {
-        let view = self.viewport().height;
-        let tab = self.tabs.current_mut();
-        let id = tab.shown();
-        let (Some(id), Some(loaded), Some(page)) = (id, &mut tab.loaded, &tab.page) else {
-            return;
-        };
-        let urls = loaded.pictures.wanted(page, tab.scroll, view);
-        if urls.is_empty() {
-            return;
+    fn add_visit(&mut self, url: Url, title: String, typed: bool) {
+        let expire = self.expired.elapsed() > EXPIRE_EVERY;
+        if expire {
+            self.expired = Instant::now();
         }
-        let (top, cancel) = (loaded.url.clone(), loaded.cancel().clone());
-        let cache = loaded.files;
-        let send = self.send.clone();
-        std::thread::spawn(move || {
-            download(Loader::shared(), urls, &top, &cancel, cache, |files| {
-                send(Event::Pictures(id, files));
-            });
+        self.worker.run(move |store| {
+            store.add_visit(url.as_str(), &title, now(), typed)?;
+            if expire {
+                store.expire_history(now())?;
+            }
+            Ok(())
         });
     }
 
-    fn add_pictures(&mut self, request: u64, files: Files) {
-        let Some(index) = self.tabs.by_page(request) else {
+    /// Shows what the page process has told about the current page.
+    fn follow_page(&mut self) {
+        let Some(loaded) = &mut self.tabs.current_mut().loaded else {
             return;
         };
-        if let Some(tab) = self.tabs.get_mut(index) {
-            if let Some(loaded) = &mut tab.loaded {
-                loaded.pictures.add(files);
-            }
-            // The new pictures can move everything.
-            tab.page = None;
+        let (painted, jump) = (loaded.take_painted(), loaded.jump.take());
+        if loaded.take_changed() {
+            self.sync();
+        } else if painted {
+            self.redraw();
         }
-        self.sync();
+        if let Some(place) = jump {
+            self.show_match(place);
+        }
     }
 
     /// Opens an address in this tab. `from` is the page with the link, if there was one, and
@@ -713,7 +779,7 @@ impl App {
         tab.from = from;
         tab.go(url);
         self.focus = Focus::Page;
-        self.find = None;
+        self.end_find();
         self.load(self.tabs.active(), Some(typed), Reload::Nothing);
         self.changed();
     }
@@ -734,7 +800,7 @@ impl App {
 
     fn travel(&mut self, forward: bool) {
         if self.tabs.current_mut().travel(forward) {
-            self.find = None;
+            self.end_find();
             self.load(self.tabs.active(), None, Reload::Nothing);
             self.changed();
         }
@@ -767,19 +833,10 @@ impl App {
             } else {
                 self.drawing.take();
             }
-            self.tabs.current_mut().page = None;
             self.tabs.current_mut().scroll = 0.0;
             self.refresh_inner();
         }
         self.find_mark();
-        let viewport = self.viewport();
-        let tab = self.tabs.current_mut();
-        if tab.page.is_none()
-            && let Some(loaded) = &mut tab.loaded
-        {
-            tab.page = Some(loaded.layout(&self.fonts, viewport));
-            self.find_again(false);
-        }
         if self.focus != Focus::Address {
             let shown = self.tabs.current().url().map_or("", shown_address);
             self.address.set(shown);
@@ -789,7 +846,7 @@ impl App {
         let target = tab.target.unwrap_or(tab.scroll);
         self.scroll_to(target);
         let tab = self.tabs.current_mut();
-        if tab.request.is_some() && tab.page.is_some() && tab.scroll < target {
+        if tab.request.is_some() && tab.has_page() && tab.scroll < target {
             tab.target = Some(target);
         }
     }
@@ -811,14 +868,13 @@ impl App {
     }
 
     fn relayout(&mut self) {
-        self.tabs.current_mut().page = None;
         self.sync();
     }
 
     fn page_height(&self) -> f32 {
         match &self.inner {
             Some(_) => self.inner_height(),
-            None => self.tabs.current().page.as_ref().map_or(0.0, |p| p.height),
+            None => (self.tabs.current().loaded.as_ref()).map_or(0.0, |page| page.height),
         }
     }
 
@@ -827,14 +883,13 @@ impl App {
         let tab = self.tabs.current_mut();
         let y = y.min(end).max(0.0);
         // While a page is still loading there is nothing to scroll, and its place is kept.
-        if tab.page.is_some() || self.inner.is_some() {
+        if tab.has_page() || self.inner.is_some() {
             tab.target = None;
             if tab.scroll != y {
                 tab.scroll = y;
                 self.changed();
             }
             self.more_visits();
-            self.load_pictures();
         }
         self.redraw();
     }
@@ -851,7 +906,7 @@ impl App {
     }
 
     fn shown_tab_changed(&mut self) {
-        self.find = None;
+        self.end_find();
         self.inner = None;
         self.focus = Focus::Page;
         self.relayout();

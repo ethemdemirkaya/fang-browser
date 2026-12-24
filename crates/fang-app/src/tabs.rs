@@ -1,8 +1,7 @@
 //! Open tabs and where they have been. Knows nothing about windows or drawing.
 
-use crate::page::Loaded;
+use crate::page::{Loaded, Loading};
 use crate::place::Place;
-use fang_layout::Page;
 use fang_net::{Url, parse_address};
 
 const SEARCH: &str = "https://search.brave.com/search";
@@ -37,8 +36,8 @@ pub struct Tab {
     /// The page with the link that led here. Servers and shields treat such visits
     /// differently from typed addresses.
     pub from: Option<Url>,
-    /// The running download, if any. Answers with another number are too late.
-    pub request: Option<u64>,
+    /// The running download, if any. Without it, the download stops.
+    pub request: Option<Loading>,
     /// The page has to be loaded when the tab is shown, as in tabs from an earlier session.
     waiting: bool,
     /// Whether the download counts as a visit, and then whether the address was typed.
@@ -46,8 +45,6 @@ pub struct Tab {
     pub loaded: Option<Box<Loaded>>,
     /// The request that `loaded` came from.
     shown: Option<u64>,
-    /// The layout. Only the visible tab has one, to save memory.
-    pub page: Option<Page>,
     pub scroll: f32,
     /// Where to scroll as soon as enough of the page has arrived.
     pub target: Option<f32>,
@@ -151,25 +148,41 @@ impl Tab {
         self.old_title = "".into();
     }
 
-    /// Shows a page that has arrived, or the part of it that has arrived so far.
-    pub fn show(&mut self, mut loaded: Box<Loaded>) {
-        if self.shown != self.request {
-            self.keep_scroll();
-            self.target = self.history.get(self.at).map(|entry| entry.scroll);
-        } else if let Some(old) = self.loaded.take() {
-            loaded.replace(*old);
-        }
-        self.shown = self.request;
-        if loaded.complete {
-            self.request = None;
-            self.old_title = "".into();
+    /// Shows a page that has arrived, or the first part of it.
+    pub fn show(&mut self, loaded: Box<Loaded>) {
+        self.keep_scroll();
+        self.target = self.history.get(self.at).map(|entry| entry.scroll);
+        self.shown = self.request.as_ref().map(|request| request.id);
+        self.loaded = Some(loaded);
+    }
+
+    /// Takes over news from the page process. Returns whether the page has just become
+    /// complete.
+    pub fn update(&mut self) -> bool {
+        let Some(loaded) = &mut self.loaded else {
+            return false;
+        };
+        loaded.update();
+        let request = self.request.as_ref().map(|request| request.id);
+        if request.is_none() || request != self.shown {
+            return false;
         }
         // Going back must not land on an address that only redirects.
         if let Some(entry) = self.history.get_mut(self.at) {
             entry.url = loaded.url.clone();
         }
-        self.loaded = Some(loaded);
-        self.page = None;
+        if loaded.complete {
+            self.request = None;
+            self.old_title = "".into();
+        }
+        loaded.complete
+    }
+
+    /// Whether a page is shown, and not a problem or nothing.
+    pub fn has_page(&self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.problem.is_none())
     }
 
     /// Whether the page still has to be loaded.
@@ -177,12 +190,8 @@ impl Tab {
         self.waiting && self.url().is_some()
     }
 
-    pub fn shown(&self) -> Option<u64> {
-        self.shown
-    }
-
     /// Notes that the current address is being loaded.
-    pub fn start(&mut self, request: Option<u64>, visit: Option<bool>) {
+    pub fn start(&mut self, request: Option<Loading>, visit: Option<bool>) {
         self.keep_scroll();
         self.waiting = false;
         self.request = request;
@@ -272,7 +281,7 @@ impl Tabs {
     pub fn by_request(&self, request: u64) -> Option<usize> {
         self.list
             .iter()
-            .position(|tab| tab.request == Some(request))
+            .position(|tab| tab.request.as_ref().is_some_and(|own| own.id == request))
     }
 
     /// The tab that shows the answer to this request.
@@ -327,10 +336,8 @@ impl Tabs {
 
     fn show(&mut self, index: usize) {
         if index < self.list.len() && index != self.active {
-            // The layout can be made again quickly, so hidden tabs do not keep it.
-            let old = &mut self.list[self.active];
-            old.page = None;
-            if let Some(loaded) = &mut old.loaded {
+            // Pixels and layout can be made again quickly, so hidden tabs do not keep them.
+            if let Some(loaded) = &mut self.list[self.active].loaded {
                 loaded.rest();
             }
             self.active = index;

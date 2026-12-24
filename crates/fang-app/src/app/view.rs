@@ -2,13 +2,15 @@
 
 use super::input::{Drag, Over, SCROLLBAR, thumb};
 use super::{Action, App, Focus, Inner, Notice, Overlay, count_tabs};
+use crate::notice;
+use crate::page::is_sandboxed;
 use crate::profile::BarMode;
 use crate::strings::strings;
 use crate::tabs::is_web;
 use fang_css::Color;
 use fang_layout::Rect;
 use fang_net::Url;
-use fang_paint::{Canvas, paint};
+use fang_paint::Canvas;
 use fang_ui::{
     Bar, BarItem, Button, Element, Hit, Look, Security, State, TabView, Type, draw_panel, icons,
     text_width,
@@ -159,7 +161,10 @@ impl App {
             .collect();
         let tab = self.tabs.current();
         let url = tab.url();
-        let failed = tab.loaded.as_ref().is_some_and(|loaded| loaded.failed);
+        let failed = tab
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.problem.is_some());
         run(&State {
             width: self.size.0,
             tabs: &views,
@@ -366,7 +371,8 @@ impl App {
     fn draw_page(&self, canvas: &mut Canvas, scale: f32) {
         let tab = self.tabs.current();
         let zoom = scale * self.zoom();
-        match (&tab.page, &self.inner) {
+        let problem = self.problem();
+        match (&tab.loaded, &self.inner) {
             (_, Some(inner)) => {
                 if !matches!(inner, Inner::Start(_)) || !self.draw_backdrop(canvas) {
                     canvas.pixels.fill(pixel(GROUND));
@@ -377,18 +383,21 @@ impl App {
                 };
                 draw_panel(&self.inner_elements(), hover, &self.fonts, canvas, zoom);
             }
-            (Some(page), None) => {
-                let pictures: &dyn fang_paint::Pictures = match &tab.loaded {
-                    Some(loaded) => &loaded.pictures,
-                    None => &fang_paint::NoPictures,
-                };
-                paint(page, &self.fonts, pictures, tab.scroll, zoom, canvas);
-                if let Some(loaded) = &tab.loaded {
-                    loaded.pictures.release_hidden();
-                }
-                self.draw_matches(page, tab.scroll, zoom, canvas);
+            (Some(_), None) if let Some(problem) = &problem => {
+                problem.draw(&self.fonts, canvas, scale);
+            }
+            (Some(loaded), None) => {
+                // A page of another size does not fill everything until it is painted again.
+                canvas.pixels.fill(0x00ff_ffff);
+                loaded.copy_to(canvas.pixels, canvas.width);
             }
             (None, None) => canvas.pixels.fill(pixel(GROUND)),
+        }
+        if !is_sandboxed() {
+            notice::warn(strings().sandbox_off, &self.fonts, canvas, scale);
+        }
+        if problem.is_some() {
+            return;
         }
         let view = self.viewport().height;
         if let Some((thumb, length)) = thumb(view, self.page_height(), tab.scroll) {

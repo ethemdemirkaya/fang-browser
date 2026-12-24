@@ -1,0 +1,448 @@
+use super::*;
+use crate::test::{answer, serve_pieces};
+use fang_text::Fonts;
+use std::net::TcpListener;
+use std::sync::mpsc::Receiver;
+
+const LOOK: Look = Look {
+    width: 300.0,
+    height: 200.0,
+    scroll: 0.0,
+    scale: 1.0,
+    pointer: None,
+};
+const SIZE: (u32, u32) = (300, 200);
+const LONG: Duration = Duration::from_secs(20);
+
+fn pipes() -> (
+    io::PipeReader,
+    io::PipeWriter,
+    io::PipeReader,
+    io::PipeWriter,
+) {
+    let ((page_reads, to), (from, page_writes)) = (io::pipe().unwrap(), io::pipe().unwrap());
+    (page_reads, to, from, page_writes)
+}
+
+/// The real page code, but as a thread. The process itself is tested in `fang-sandbox`, and
+/// both together in `tests/sandboxed.rs`.
+pub fn thread() -> io::Result<Connection> {
+    let (page_reads, to, from, page_writes) = pipes();
+    std::thread::spawn(move || renderer::run(page_reads, page_writes, Fonts::new()));
+    Ok(Connection {
+        process: None,
+        to: Box::new(to),
+        from: Box::new(from),
+    })
+}
+
+fn serve_one(kind: &str, body: &[u8]) -> Url {
+    let (_, never) = mpsc::channel();
+    serve_pieces(vec![vec![answer(kind, body.len(), body)]], never)
+}
+
+struct Test {
+    loading: Option<Loading>,
+    events: Receiver<Event>,
+    page: Option<Box<Loaded>>,
+}
+
+impl Test {
+    fn new(connect: Connect, url: Url) -> Self {
+        Self::with_rules(connect, url, "||x.test^")
+    }
+
+    fn with_rules(connect: Connect, url: Url, rules: &str) -> Self {
+        let loader = Box::leak(Box::new(Loader::with_rules(rules)));
+        let (send, events) = mpsc::channel();
+        let notify: Notify = Arc::new(move |event| {
+            let _ = send.send(event);
+        });
+        let order = Order {
+            url,
+            from: None,
+            reload: Reload::Nothing,
+            look: LOOK,
+        };
+        Self {
+            loading: Some(load_with(loader, connect, 7, order, notify)),
+            events,
+            page: None,
+        }
+    }
+
+    /// Handles events until `done`.
+    fn until(&mut self, done: impl Fn(&Loaded) -> bool) -> &mut Loaded {
+        while !self.page.as_deref().is_some_and(&done) {
+            match self.events.recv_timeout(LONG).expect("no news") {
+                Event::Page(id, page) => {
+                    assert_eq!(id, 7);
+                    assert!(self.page.is_none(), "reported twice");
+                    self.page = Some(page);
+                }
+                Event::News(id) => {
+                    assert_eq!(id, 7);
+                    self.page.as_mut().expect("news before the page").update();
+                }
+            }
+        }
+        self.page.as_mut().unwrap()
+    }
+
+    fn complete(&mut self) -> &mut Loaded {
+        self.until(|page| page.complete)
+    }
+}
+
+fn pixels(page: &mut Loaded, look: Look) -> Vec<u32> {
+    page.show(look, SIZE, LONG);
+    let mut pixels = vec![0; (SIZE.0 * SIZE.1) as usize];
+    assert!(page.copy_to(&mut pixels, SIZE.0 as usize));
+    pixels
+}
+
+fn html(body: &str) -> Test {
+    Test::new(thread, serve_one("text/html", body.as_bytes()))
+}
+
+#[test]
+fn shows_a_page() {
+    let body = "<title>I\u{15f}\u{131}k\n1</title><style>body{margin:0;background:#00ff00}\
+                div{height:1000px}</style><a href='/x?y'>link</a><div></div>";
+    let mut test = html(body);
+    let page = test.complete();
+    assert_eq!((&*page.title, &page.problem), ("Işık 1", &None));
+    assert!(page.height > 1000.0 && page.height < 1100.0);
+    assert_eq!(pixels(page, LOOK)[60_000 - 1], 0x00ff00);
+    let look = Look {
+        pointer: Some((5.0, 5.0)),
+        ..LOOK
+    };
+    page.show(look, SIZE, LONG);
+    assert!(page.link.as_ref().unwrap().as_str().ends_with("/x?y"));
+    // The pointer stays, but the page moves under it.
+    let look = Look {
+        scroll: 500.0,
+        ..look
+    };
+    page.show(look, SIZE, LONG);
+    assert_eq!(page.link, None);
+    // In the background it gives its pixels back, and makes them again.
+    page.rest();
+    assert!(!page.copy_to(&mut [], 1));
+    assert_eq!(pixels(page, LOOK)[60_000 - 1], 0x00ff00);
+}
+
+#[test]
+fn finds_and_marks_text() {
+    let body = "<body style=margin:0>one<div style=height:3000px></div>One<p>one";
+    let mut test = html(body);
+    let page = test.complete();
+    let has = |page: &mut Loaded, scroll, color| {
+        let pixels = pixels(page, Look { scroll, ..LOOK });
+        pixels.contains(&color)
+    };
+    let (current, other) = (0xff9632, 0xffeb3b);
+    page.find("ONE", false, Go::From(500.0), true);
+    assert!(has(page, 0.0, other));
+    // The answer comes before the pixels.
+    assert_eq!((page.found.count, page.found.at), (3, 1));
+    let (y, height) = page.jump.take().unwrap();
+    assert!(y > 3000.0 && height > 10.0);
+    assert!(has(page, y, current));
+    // Another width keeps the match, but nobody is taken there again.
+    let look = Look {
+        width: 100.0,
+        ..LOOK
+    };
+    page.show(look, SIZE, LONG);
+    assert_eq!((page.found.at, page.jump), (1, None));
+    page.find("one", true, Go::To(9), false);
+    assert!(has(page, 0.0, other));
+    assert_eq!((page.found.count, page.found.at), (2, 1));
+    page.find("", false, Go::To(0), false);
+    assert!(!has(page, 0.0, other));
+    assert_eq!(page.found, Found::default());
+}
+
+#[test]
+fn opens_only_web_links() {
+    for (href, opens) in [
+        ("//b.test/", true),
+        ("javascript:alert(1)", false),
+        ("file:///C:/", false),
+        ("data:text/html,x", false),
+    ] {
+        let mut test = html(&format!("<body style=margin:0><a href='{href}'>link</a>"));
+        let page = test.complete();
+        let look = Look {
+            pointer: Some((5.0, 5.0)),
+            ..LOOK
+        };
+        page.show(look, SIZE, LONG);
+        assert_eq!(page.link.is_some(), opens, "{href}");
+    }
+}
+
+/// A green page of 5000 pixels, in two parts.
+const FIRST: &str = "<title>Part</title><body style='margin:0;background:#00ff00'><p>one</p>\
+                     <div style=height:4000px></div>";
+const SECOND: &str = "<div style=height:1000px></div><p>two";
+
+#[test]
+fn shows_a_page_before_all_of_it_is_there() {
+    let (go, next) = mpsc::channel();
+    let length = FIRST.len() + SECOND.len();
+    let first = answer("text/html", length, FIRST.as_bytes());
+    let url = serve_pieces(vec![vec![first, SECOND.as_bytes().to_vec()]], next);
+    let mut test = Test::new(thread, url);
+    let page = test.until(|_| true);
+    assert!(!page.complete);
+    assert_eq!(page.title, "Part");
+    let height = page.height;
+    // Scrolled down while more arrives.
+    let look = Look {
+        scroll: 3000.0,
+        ..LOOK
+    };
+    assert_eq!(pixels(page, look)[0], 0x00ff00);
+    go.send(()).unwrap();
+    let page = test.complete();
+    assert!(page.height >= height + 1000.0);
+    assert_eq!(page.problem, None);
+    assert_eq!(pixels(page, look)[0], 0x00ff00);
+}
+
+#[test]
+fn keeps_the_visible_part_when_the_connection_breaks() {
+    let (go, next) = mpsc::channel();
+    let first = answer("text/html", FIRST.len() + 100, FIRST.as_bytes());
+    let url = serve_pieces(vec![vec![first, Vec::new()]], next);
+    let mut test = Test::new(thread, url);
+    test.until(|_| true);
+    drop(go);
+    let page = test.complete();
+    assert_eq!((&*page.title, &page.problem), ("Part", &None));
+}
+
+#[test]
+fn keeps_the_visible_part_when_the_person_stops_loading() {
+    let (_go, next) = mpsc::channel();
+    let first = answer("text/html", FIRST.len() + 100, FIRST.as_bytes());
+    let mut test = Test::new(thread, serve_pieces(vec![vec![first, Vec::new()]], next));
+    test.until(|_| true);
+    test.loading = None;
+    assert_eq!(test.complete().problem, None);
+}
+
+#[test]
+fn loads_files_through_the_browser_process() {
+    const GIF: &[u8] =
+        b"GIF87a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    let page = b"<link rel=stylesheet href=style.css><img src=red.gif width=300 height=200>";
+    let css = b"body{margin:0}";
+    let (_, never) = mpsc::channel();
+    let answers = vec![
+        vec![answer("text/html", page.len(), page)],
+        vec![answer("text/css", css.len(), css)],
+        vec![answer("image/gif", GIF.len(), GIF)],
+    ];
+    let mut test = Test::new(thread, serve_pieces(answers, never));
+    let page = test.complete();
+    page.show(LOOK, SIZE, LONG);
+    assert_eq!(page.waiting, 1);
+    // The page tells when its pictures are there.
+    loop {
+        let page = test.page.as_mut().unwrap();
+        if pixels(page, LOOK)[0] == 0xff0000 {
+            assert_eq!(page.waiting, 0);
+            break;
+        }
+        test.events.recv_timeout(LONG).expect("no picture");
+    }
+}
+
+#[test]
+fn hides_empty_ad_places() {
+    let body = "<style>*{margin:0}p{height:100px}</style>\
+                <p>text<p class='ad-box x'>ad<p id=banner>ad<p class=other>more";
+    for (rules, height) in [
+        ("||x.test^", 400.0),
+        ("##.ad-box\n127.0.0.1###banner", 200.0),
+        ("##.ad-box\n127.0.0.1#@#.ad-box", 400.0),
+    ] {
+        let url = serve_one("text/html", body.as_bytes());
+        let mut test = Test::with_rules(thread, url, rules);
+        assert_eq!(test.complete().height, height, "{rules}");
+    }
+}
+
+#[test]
+fn shows_text_but_not_other_files() {
+    let mut test = Test::new(thread, serve_one("text/plain", b"<title>x</title>&amp;"));
+    let page = test.complete();
+    assert_eq!((&*page.title, &page.problem), ("", &None));
+    let mut test = Test::new(thread, serve_one("application/zip", b"x"));
+    let kind = "application/zip".to_owned();
+    assert_eq!(test.complete().problem, Some(Problem::Unsupported(kind)));
+}
+
+#[test]
+fn explains_what_went_wrong() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let url = Url::parse(&format!("http://{}/", closed.unwrap())).unwrap();
+    let mut test = Test::new(thread, url);
+    assert!(matches!(test.complete().problem, Some(Problem::Load(_))));
+
+    let connect: Connect = || Err(io::Error::other("no rights to take away"));
+    let mut test = Test::new(connect, serve_one("text/html", b"<p>x"));
+    let page = test.complete();
+    // It must not be shown in another way.
+    assert!(matches!(page.problem, Some(Problem::Sandbox(_))));
+    assert!(!page.copy_to(&mut [0], 1));
+}
+
+/// A page process that was taken over, and sends the given messages.
+fn hostile(messages: fn(&mut dyn Write)) -> io::Result<Connection> {
+    let (mut page_reads, to, from, mut page_writes) = pipes();
+    std::thread::spawn(move || {
+        let hello = FromPage::Hello { version: VERSION };
+        hello.send(&mut page_writes).unwrap();
+        messages(&mut page_writes);
+        // Stays, but never answers.
+        let _ = page_reads.read_to_end(&mut Vec::new());
+        drop(page_writes);
+    });
+    Ok(Connection {
+        process: None,
+        to: Box::new(to),
+        from: Box::new(from),
+    })
+}
+
+fn say(to: &mut dyn Write, message: &FromPage) {
+    let mut bytes = Vec::new();
+    message.send(&mut bytes).unwrap();
+    // The other side may already have hung up.
+    let _ = to.write_all(&bytes);
+}
+
+fn loaded() -> FromPage {
+    FromPage::Loaded {
+        title: "a\r\n\u{1b}b".into(),
+        complete: true,
+        height: 10.0,
+    }
+}
+
+#[test]
+fn ends_pages_that_break_the_rules() {
+    let too_much: [Connect; 4] = [
+        // Another greeting.
+        || hostile(|to| say(to, &FromPage::Hello { version: VERSION })),
+        // Not a message.
+        || hostile(|to| to.write_all(&[2, 0, 0, 0, 99, 99]).unwrap()),
+        // A message that would not fit into the RAM.
+        || hostile(|to| to.write_all(&[0xff; 8]).unwrap()),
+        || {
+            hostile(|to| {
+                for id in 0..=MAX_FILES as u32 {
+                    let url = "ftp://a.test/".into();
+                    let kind = Wanted::Image;
+                    say(to, &FromPage::Ask { id, kind, url });
+                }
+            })
+        },
+    ];
+    for connect in too_much {
+        let mut test = Test::new(connect, serve_one("text/html", b"<p>x"));
+        assert_eq!(test.complete().problem, Some(Problem::Crashed));
+    }
+}
+
+#[test]
+fn does_not_believe_a_page() {
+    let connect: Connect = || {
+        hostile(|to| {
+            say(to, &loaded());
+            for number in 0..50_000 {
+                say(
+                    to,
+                    &FromPage::Shown {
+                        number: number + 1000,
+                        painted: true,
+                        height: 5.0,
+                        waiting: 0,
+                        link: Some("file:///C:/Windows/win.ini".into()),
+                    },
+                );
+            }
+        })
+    };
+    let url = serve_one("text/html", b"<p>x");
+    let mut test = Test::new(connect, url.clone());
+    let page = test.until(|page| page.height == 5.0);
+    assert_eq!(page.title, "a   b");
+    assert_eq!(page.link, None);
+    assert_eq!(page.url, url);
+    // Thousands of messages must not become thousands of events for the window.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(test.events.try_iter().count() <= 1);
+}
+
+#[test]
+fn notices_pages_that_hang() {
+    let connect: Connect = || hostile(|to| say(to, &loaded()));
+    let mut test = Test::new(connect, serve_one("text/html", b"<p>x"));
+    let page = test.complete();
+    let start = Instant::now();
+    let wait = Duration::from_millis(100);
+    for _ in 0..50 {
+        page.show(LOOK, SIZE, wait);
+    }
+    // It waits once, and not again until there is an answer.
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(page.hung_at().is_some() && !page.is_hung());
+    page.side.as_mut().unwrap().since -= HUNG;
+    assert!(page.is_hung());
+    page.stop();
+    assert_eq!(page.problem, Some(Problem::Crashed));
+    assert!(!page.is_hung());
+}
+
+#[test]
+fn gives_a_page_only_files_that_it_can_use() {
+    let response = |kind: Option<&str>, status, body: &[u8]| Response {
+        url: Url::parse("https://mail.test/").unwrap(),
+        status,
+        headers: kind
+            .map(|kind| ("Content-Type".into(), kind.into()))
+            .into_iter()
+            .collect(),
+        body: body.into(),
+    };
+    let png = b"\x89PNG\r\n\x1a\n";
+    let svg = b"<!-- x --><svg></svg>";
+    let secret = b"<!-- mail --><html><svg></svg>secret";
+    for (wanted, kind, status, body, may) in [
+        (Wanted::Image, Some("text/plain"), 200, &png[..], true),
+        (
+            Wanted::Image,
+            Some("image/svg+xml; charset=utf-8"),
+            200,
+            svg,
+            true,
+        ),
+        (Wanted::Image, Some("text/html"), 200, secret, false),
+        (Wanted::Image, Some("application/json"), 200, b"{}", false),
+        (Wanted::Image, None, 200, svg, false),
+        (Wanted::Image, Some("image/png"), 404, png, false),
+        (Wanted::Style, Some("text/css"), 200, b"p{}", true),
+        (Wanted::Style, None, 200, b"p{}", true),
+        (Wanted::Style, Some("text/html"), 200, secret, false),
+        (Wanted::Style, Some("application/json"), 200, b"{}", false),
+    ] {
+        let found = may_have(wanted, &response(kind, status, body));
+        assert_eq!(found, may, "{wanted:?} {kind:?} {status}");
+    }
+}

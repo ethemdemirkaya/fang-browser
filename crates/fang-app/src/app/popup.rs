@@ -93,7 +93,7 @@ impl App {
     pub fn open_main_menu(&mut self) {
         let text = strings();
         let tab = self.tabs.current();
-        let has_page = tab.page.is_some();
+        let has_page = tab.has_page();
         let has_url = tab.url().is_some();
         let bar = match self.settings.bar {
             BarMode::Always => text.hide_bar,

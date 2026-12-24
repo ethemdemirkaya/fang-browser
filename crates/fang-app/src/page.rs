@@ -1,0 +1,832 @@
+//! The browser side of a page: starts its process, loads what it may have and shows what it
+//! paints.
+//!
+//! Nothing here parses the bytes of a page. Every message from a page process is treated as
+//! hostile. The address of the page and all rights come from this side, never from a message.
+
+use crate::content::{is_html, mime};
+use crate::loader::Loader;
+use crate::pictures::MAX_PICTURES;
+use crate::renderer;
+use crate::tabs::is_web;
+use fang_image::Format;
+use fang_net::{CacheMode, Cancel, Kind, Response, Url};
+use fang_sandbox::message::{
+    Found, FromPage, Go, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
+};
+use fang_sandbox::{Frame, Mode, Process};
+use std::collections::VecDeque;
+use std::io::{self, BufReader, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+/// A page process may not ask for more. Honest ones stop earlier.
+const MAX_FILES: usize = MAX_PICTURES + 100;
+const MAX_NAMES: usize = 64;
+const DOWNLOADS: usize = 6;
+/// A page that does not answer for so long probably never will.
+const HUNG: Duration = Duration::from_secs(5);
+
+static MODE: OnceLock<Mode> = OnceLock::new();
+
+/// Runs pages with all rights. For developers only, and the window says so.
+pub fn turn_sandbox_off() {
+    let _ = MODE.set(Mode::Open);
+}
+
+pub fn is_sandboxed() -> bool {
+    *MODE.get_or_init(|| Mode::Locked) == Mode::Locked
+}
+
+/// Why there is no page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Problem {
+    Load(String),
+    /// A type of file that cannot be shown.
+    Unsupported(String),
+    Crashed,
+    /// The process without rights could not be started. The page is not shown instead.
+    Sandbox(String),
+}
+
+pub enum Event {
+    /// The page with this number, or the first part of it, can be shown.
+    Page(u64, Box<Loaded>),
+    /// [`Loaded::update`] has something new.
+    News(u64),
+}
+
+pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// How much of a page has to be new from the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reload {
+    Nothing,
+    Page,
+    /// With style sheets and pictures.
+    Everything,
+}
+
+impl Reload {
+    fn page(self) -> CacheMode {
+        match self {
+            Self::Nothing => CacheMode::Default,
+            Self::Page | Self::Everything => CacheMode::Reload,
+        }
+    }
+
+    fn files(self) -> CacheMode {
+        match self {
+            Self::Nothing | Self::Page => CacheMode::Default,
+            Self::Everything => CacheMode::Reload,
+        }
+    }
+}
+
+/// What to load, and how.
+pub struct Order {
+    pub url: Url,
+    /// The page with the link that led here.
+    pub from: Option<Url>,
+    pub reload: Reload,
+    /// How the page will be shown.
+    pub look: Look,
+}
+
+/// How to reach a page process.
+struct Connection {
+    /// `None` in tests, where the page is a thread.
+    process: Option<Process>,
+    to: Box<dyn Write + Send>,
+    from: Box<dyn Read + Send>,
+}
+
+type Connect = fn() -> io::Result<Connection>;
+
+/// Tests of the window use a thread, because their own program is not a page process.
+#[cfg(test)]
+use tests::thread as start_process;
+
+#[cfg(not(test))]
+fn start_process() -> io::Result<Connection> {
+    let mode = if is_sandboxed() {
+        Mode::Locked
+    } else {
+        Mode::Open
+    };
+    let argument = match mode {
+        Mode::Locked => "--page-process",
+        Mode::Open => "--page-process-with-all-rights",
+    };
+    let page = fang_sandbox::start(&std::env::current_exe()?, argument, mode)?;
+    Ok(Connection {
+        process: Some(page.process),
+        to: Box::new(page.to),
+        from: Box::new(page.from),
+    })
+}
+
+/// The entry of a page process. Returns `None` for other arguments.
+pub fn page_process(arguments: &[&str]) -> Option<io::Result<()>> {
+    match arguments {
+        ["--page-process", read, write] => Some(renderer::main(read, write, true)),
+        ["--page-process-with-all-rights", read, write] => Some(renderer::main(read, write, false)),
+        _ => None,
+    }
+}
+
+/// What the page process has told so far. The threads write it, the window reads it.
+struct State {
+    url: Url,
+    title: String,
+    complete: bool,
+    height: f32,
+    link: Option<Url>,
+    /// Number of the last answered request to paint.
+    answered: u32,
+    waiting: u32,
+    /// There are new pixels.
+    painted: bool,
+    /// The page has to be painted again.
+    changed: bool,
+    /// The newest answer to a search, and its number.
+    found: (u32, Found),
+    problem: Option<Problem>,
+    /// [`Event::Page`] was sent. It is sent only once.
+    reported: bool,
+    /// An [`Event::News`] is on its way, so a flood of messages does not flood the window.
+    notified: bool,
+}
+
+/// What the threads of a page share with the window.
+struct Link {
+    id: u64,
+    process: OnceLock<Process>,
+    closed: AtomicBool,
+    /// Stops the downloads of files for the page.
+    files: Cancel,
+    state: Mutex<State>,
+    /// Signals a new `answered` or `problem`.
+    answer: Condvar,
+    notify: Notify,
+    owner: OnceLock<Weak<Owner>>,
+}
+
+/// Ends the page process when neither the loading nor the shown page needs it.
+struct Owner(Arc<Link>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl Link {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.files.cancel();
+        // If it is being started right now, `serve` sees `closed`.
+        if let Some(process) = self.process.get() {
+            process.stop();
+        }
+    }
+
+    /// Changes the state and tells the window, unless it already knows that there is news.
+    fn change(&self, change: impl FnOnce(&mut State)) {
+        let mut state = self.state();
+        change(&mut state);
+        let tell = state.reported && !std::mem::replace(&mut state.notified, true);
+        drop(state);
+        self.answer.notify_all();
+        if tell {
+            (self.notify)(Event::News(self.id));
+        }
+    }
+
+    /// Gives the page to the window. Only the first call has an effect.
+    fn report(&self, side: Option<Side>) {
+        let mut state = self.state();
+        if std::mem::replace(&mut state.reported, true) {
+            return;
+        }
+        let loaded = Loaded::new(&state, side);
+        drop(state);
+        (self.notify)(Event::Page(self.id, Box::new(loaded)));
+    }
+
+    fn fail(&self, problem: Problem) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.close();
+        self.change(|state| {
+            state.problem.get_or_insert(problem);
+            state.complete = true;
+        });
+        self.report(None);
+    }
+}
+
+/// A page that is being loaded. Dropping it stops the download. The part that is already
+/// shown stays.
+pub struct Loading {
+    pub id: u64,
+    document: Cancel,
+    _owner: Arc<Owner>,
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        self.document.cancel();
+    }
+}
+
+/// Starts to load a page. The events will have the number `id`.
+pub fn load(id: u64, order: Order, notify: Notify) -> Loading {
+    load_with(Loader::shared(), start_process, id, order, notify)
+}
+
+fn load_with(
+    loader: &'static Loader,
+    connect: Connect,
+    id: u64,
+    order: Order,
+    notify: Notify,
+) -> Loading {
+    let link = Arc::new(Link {
+        id,
+        process: OnceLock::new(),
+        closed: AtomicBool::new(false),
+        files: Cancel::new(),
+        state: Mutex::new(State {
+            url: order.url.clone(),
+            title: String::new(),
+            complete: false,
+            height: 0.0,
+            link: None,
+            answered: 0,
+            waiting: 0,
+            painted: false,
+            changed: false,
+            found: Default::default(),
+            problem: None,
+            reported: false,
+            notified: false,
+        }),
+        answer: Condvar::new(),
+        notify,
+        owner: OnceLock::new(),
+    });
+    let owner = Arc::new(Owner(link.clone()));
+    let _ = link.owner.set(Arc::downgrade(&owner));
+    let (send, messages) = mpsc::channel();
+    let document = Cancel::new();
+    let loading = Loading {
+        id,
+        document: document.clone(),
+        _owner: owner,
+    };
+    // The process starts while the server is still thinking, so it costs no time.
+    let (serving, sender, cache) = (link.clone(), send.clone(), order.reload.files());
+    std::thread::spawn(move || serve(&serving, loader, cache, connect, sender, messages));
+    std::thread::spawn(move || {
+        let mut feed = Feed {
+            link: &link,
+            send,
+            look: order.look,
+            sent: None,
+        };
+        feed.load(loader, &order, &document);
+    });
+    loading
+}
+
+/// Whether a page process can show this type.
+fn is_supported(kind: &str) -> bool {
+    is_html(kind) || mime(kind).starts_with("text/") || mime(kind) == "application/json"
+}
+
+/// The start of a `Content-Type`, because the protocol has a limit.
+fn short(kind: &str) -> String {
+    kind[..kind.floor_char_boundary(1000)].to_owned()
+}
+
+/// Passes the document on while it arrives.
+struct Feed<'a> {
+    link: &'a Link,
+    send: Sender<ToPage>,
+    look: Look,
+    /// The address, and how much of the body the page process has.
+    sent: Option<(Url, usize)>,
+}
+
+impl Feed<'_> {
+    fn load(&mut self, loader: &Loader, order: &Order, cancel: &Cancel) {
+        let kind_of = |headers: &[(String, String)]| {
+            let mut headers = headers.iter();
+            let found = headers.find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+            found.map_or("text/html".to_owned(), |(_, kind)| kind.clone())
+        };
+        let (from, cache) = (order.from.as_ref(), order.reload.page());
+        let result = loader.page(&order.url, from, cache, cancel, &mut |partial| {
+            let kind = kind_of(partial.headers);
+            if is_supported(&kind) {
+                self.add(partial.url, &kind, partial.body);
+            }
+        });
+        match result {
+            Ok(response) => {
+                let kind = kind_of(&response.headers);
+                if is_supported(&kind) {
+                    self.add(&response.url, &kind, &response.body);
+                    let _ = self.send.send(ToPage::End);
+                } else {
+                    self.link.change(|state| state.url = response.url);
+                    self.link.fail(Problem::Unsupported(mime(&kind)));
+                }
+            }
+            // What is already visible stays when the connection breaks.
+            Err(_) if self.link.state().reported => {
+                let _ = self.send.send(ToPage::End);
+            }
+            Err(error) => self.link.fail(Problem::Load(error.to_string())),
+        }
+    }
+
+    fn add(&mut self, url: &Url, kind: &str, body: &[u8]) {
+        let same = self
+            .sent
+            .take()
+            .filter(|(from, sent)| from == url && *sent <= body.len());
+        let sent = match same {
+            Some((_, sent)) => sent,
+            None if url.as_str().len() > MAX_URL => {
+                let detail = "The address is too long".to_owned();
+                return self.link.fail(Problem::Load(detail));
+            }
+            None => {
+                self.link.change(|state| state.url = url.clone());
+                let _ = self.send.send(ToPage::Open {
+                    url: url.as_str().to_owned(),
+                    kind: short(kind),
+                    look: self.look,
+                });
+                0
+            }
+        };
+        if sent < body.len() {
+            let _ = self.send.send(ToPage::Body(body[sent..].to_vec()));
+        }
+        self.sent = Some((url.clone(), body.len()));
+    }
+}
+
+/// Starts the page process and answers its messages until it ends.
+fn serve(
+    link: &Arc<Link>,
+    loader: &'static Loader,
+    cache: CacheMode,
+    connect: Connect,
+    send: Sender<ToPage>,
+    messages: mpsc::Receiver<ToPage>,
+) {
+    let Connection { process, to, from } = match connect() {
+        Ok(connection) => connection,
+        Err(error) => return link.fail(Problem::Sandbox(error.to_string())),
+    };
+    if let Some(process) = process {
+        let process = link.process.get_or_init(|| process);
+        if link.closed.load(Ordering::SeqCst) {
+            return process.stop();
+        }
+    }
+    let mut from = BufReader::new(from);
+    // It says this after it gave up its rights. Nothing from the web is sent to it before.
+    match FromPage::receive(&mut from) {
+        Ok(FromPage::Hello { version: VERSION }) => {}
+        _ => return link.fail(Problem::Sandbox("the page process did not start".into())),
+    }
+    let to: Pipe = Arc::new(Mutex::new(to));
+    let writer = to.clone();
+    // Writing can block for as long as the page is busy, so the window never does it.
+    std::thread::spawn(move || {
+        while let Ok(message) = messages.recv()
+            && write(&writer, &message).is_ok()
+        {}
+    });
+    let mut files = Files {
+        link: link.clone(),
+        loader,
+        cache,
+        to,
+        asked: 0,
+        names: 0,
+        queue: Arc::default(),
+    };
+    while let Ok(message) = FromPage::receive(&mut from)
+        && files.answer(message, &send).is_some()
+    {}
+    link.fail(Problem::Crashed);
+}
+
+type Pipe = Arc<Mutex<Box<dyn Write + Send>>>;
+
+fn write(to: &Pipe, message: &ToPage) -> io::Result<()> {
+    message.send(&mut *to.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+#[derive(Default)]
+struct Queue {
+    waiting: VecDeque<(u32, Wanted, Url)>,
+    threads: usize,
+}
+
+/// Answers the messages of a page process.
+struct Files {
+    link: Arc<Link>,
+    loader: &'static Loader,
+    cache: CacheMode,
+    to: Pipe,
+    asked: usize,
+    names: usize,
+    queue: Arc<Mutex<Queue>>,
+}
+
+impl Files {
+    /// `None` for a message that an honest page process never sends.
+    fn answer(&mut self, message: FromPage, send: &Sender<ToPage>) -> Option<()> {
+        match message {
+            FromPage::Hello { .. } => return None,
+            FromPage::Ask { id, kind, url } => {
+                self.asked += 1;
+                if self.asked > MAX_FILES {
+                    return None;
+                }
+                // The network client checks the scheme, the port and mixed content.
+                self.load(id, kind, Url::parse(&url).ok()?);
+            }
+            FromPage::Names { classes, ids } => {
+                self.names += 1;
+                if self.names > MAX_NAMES {
+                    return None;
+                }
+                let page = self.link.state().url.clone();
+                let classes = classes.iter().map(String::as_str);
+                let ids = ids.iter().map(String::as_str);
+                let css = self.loader.hiding_css(&page, classes, ids);
+                send.send(ToPage::Hiding(css)).ok()?;
+            }
+            FromPage::Loaded {
+                title,
+                complete,
+                height,
+            } => {
+                self.link.change(|state| {
+                    // Control characters could break the lines of the interface.
+                    state.title = title.replace(char::is_control, " ");
+                    state.complete = complete;
+                    state.height = height;
+                    state.changed = true;
+                });
+                let owner = self.link.owner.get().and_then(Weak::upgrade)?;
+                self.link.report(Some(Side::new(owner, send.clone())));
+            }
+            FromPage::Changed => self.link.change(|state| state.changed = true),
+            FromPage::Shown {
+                number,
+                painted,
+                height,
+                waiting,
+                link,
+            } => {
+                let link = link.and_then(|link| Url::parse(&link).ok());
+                self.link.change(|state| {
+                    state.answered = number;
+                    state.painted |= painted;
+                    state.height = height;
+                    state.waiting = waiting;
+                    // Only web addresses can be opened from a page.
+                    state.link = link.filter(is_web);
+                });
+            }
+            FromPage::Found { number, found } => {
+                self.link.change(|state| state.found = (number, found));
+            }
+        }
+        Some(())
+    }
+
+    fn load(&self, id: u32, kind: Wanted, url: Url) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.waiting.push_back((id, kind, url));
+        if queue.threads == DOWNLOADS {
+            return;
+        }
+        queue.threads += 1;
+        let (link, loader, to) = (self.link.clone(), self.loader, self.to.clone());
+        let (queue, cache) = (self.queue.clone(), self.cache);
+        std::thread::spawn(move || {
+            loop {
+                let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some((id, kind, url)) = waiting.waiting.pop_front() else {
+                    waiting.threads -= 1;
+                    return;
+                };
+                drop(waiting);
+                let top = link.state().url.clone();
+                // Writes to the pipe itself, so that a page that does not read its files
+                // gets no more of them, and they do not fill the RAM here.
+                let answer = fetch(loader, (kind, url), &top, &link.files, cache);
+                let (kind, body) = answer.map_or((String::new(), None), |(kind, body)| {
+                    (short(&kind), Some(body))
+                });
+                let _ = write(&to, &ToPage::File { id, kind, body });
+            }
+        });
+    }
+}
+
+/// Loads a file for a page, if the page may have it.
+fn fetch(
+    loader: &Loader,
+    (kind, url): (Wanted, Url),
+    top: &Url,
+    cancel: &Cancel,
+    cache: CacheMode,
+) -> Option<(String, Vec<u8>)> {
+    let request = match kind {
+        Wanted::Style => Kind::Style,
+        Wanted::Image => Kind::Image,
+    };
+    let response = loader.resource(request, url, top, cancel, cache).ok()?;
+    may_have(kind, &response).then(|| {
+        let kind = response.header("content-type").unwrap_or("").to_owned();
+        (kind, response.body)
+    })
+}
+
+/// A page can name any address, and cookies go along with the request. Without this check, a
+/// page process that was taken over could read the mail of the person as a "picture".
+fn may_have(kind: Wanted, response: &Response) -> bool {
+    let mime = response.header("content-type").map(mime);
+    response.status == 200
+        && match kind {
+            Wanted::Style => mime.is_none_or(|mime| mime == "text/css"),
+            Wanted::Image => match fang_image::sniff(&response.body) {
+                // Other pages can also contain "<svg".
+                Some(Format::Svg) => mime.is_some_and(|mime| mime == "image/svg+xml"),
+                format => format.is_some(),
+            },
+        }
+}
+
+/// A page of a tab, as the window sees it.
+pub struct Loaded {
+    pub url: Url,
+    pub title: String,
+    /// `false` while more of the page is arriving.
+    pub complete: bool,
+    pub problem: Option<Problem>,
+    /// Height in CSS pixels.
+    pub height: f32,
+    /// The link under the mouse.
+    pub link: Option<Url>,
+    /// Pictures that the page process is still waiting for.
+    pub waiting: u32,
+    pub found: Found,
+    /// The person searched for something, and this is where it is.
+    pub jump: Option<(f32, f32)>,
+    /// There are new pixels, or something else is new. Kept until the window asks.
+    painted: bool,
+    changed: bool,
+    side: Option<Side>,
+}
+
+/// The connection to the page process and the pixels.
+struct Side {
+    owner: Arc<Owner>,
+    send: Sender<ToPage>,
+    /// What is on the screen.
+    frame: Option<Frame>,
+    /// Memory of another size. It becomes `frame` when the page has painted in it.
+    next: Option<Frame>,
+    sent: Option<(Look, (u32, u32))>,
+    asked: u32,
+    answered: u32,
+    since: Instant,
+    /// The last answer took too long, so do not wait for it again.
+    late: bool,
+    /// Number of the last search.
+    searched: u32,
+    /// Its answer has not come yet.
+    searching: bool,
+}
+
+impl Side {
+    fn new(owner: Arc<Owner>, send: Sender<ToPage>) -> Self {
+        Self {
+            owner,
+            send,
+            frame: None,
+            next: None,
+            sent: None,
+            asked: 0,
+            answered: 0,
+            since: Instant::now(),
+            late: false,
+            searched: 0,
+            searching: false,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.asked != self.answered
+    }
+
+    /// Asks for new pixels. `None` if that is not possible.
+    fn ask(&mut self, look: Look, size: (u32, u32)) -> Option<()> {
+        let old = self.frame.as_ref().map(|frame| (frame.width, frame.height));
+        let mut handle = None;
+        if old != Some(size) {
+            let frame = Frame::new(size.0, size.1).ok()?;
+            handle = Some(frame.give(self.owner.0.process.get()).ok()?);
+            self.next = Some(frame);
+        }
+        self.asked = self.asked.wrapping_add(1);
+        self.since = Instant::now();
+        self.sent = Some((look, size));
+        let message = ToPage::Show {
+            number: self.asked,
+            look,
+            frame: handle,
+        };
+        self.send.send(message).ok()
+    }
+}
+
+impl Loaded {
+    fn new(state: &State, side: Option<Side>) -> Self {
+        Self {
+            url: state.url.clone(),
+            title: state.title.clone(),
+            complete: state.complete,
+            problem: state.problem.clone(),
+            height: state.height,
+            link: None,
+            waiting: 0,
+            found: Found::default(),
+            jump: None,
+            painted: true,
+            changed: true,
+            side,
+        }
+    }
+
+    /// Takes over what the page process has told.
+    pub fn update(&mut self) {
+        let Some(side) = &mut self.side else { return };
+        let mut state = side.owner.0.state();
+        state.notified = false;
+        self.changed |= (&self.url, &self.title, self.complete, self.height)
+            != (&state.url, &state.title, state.complete, state.height);
+        self.url.clone_from(&state.url);
+        self.title.clone_from(&state.title);
+        self.complete = state.complete;
+        self.height = state.height;
+        self.link.clone_from(&state.link);
+        self.waiting = state.waiting;
+        side.answered = state.answered;
+        self.painted |= std::mem::take(&mut state.painted);
+        if std::mem::take(&mut state.changed) {
+            side.sent = None;
+            self.painted = true;
+        }
+        // Answers to earlier searches are too late.
+        if state.found.0 == side.searched && self.found != state.found.1 {
+            self.found = state.found.1;
+            self.changed = true;
+        }
+        if state.found.0 == side.searched && std::mem::take(&mut side.searching) {
+            self.jump = self.found.place;
+        }
+        let problem = state.problem.clone();
+        drop(state);
+        if !side.is_busy() {
+            side.late = false;
+            if let Some(frame) = side.next.take() {
+                side.frame = Some(frame);
+            }
+        }
+        if problem.is_some() {
+            self.problem = problem;
+            self.link = None;
+            self.height = 0.0;
+            self.side = None;
+            self.changed = true;
+        }
+    }
+
+    /// Whether there are new pixels since the last call.
+    pub fn take_painted(&mut self) -> bool {
+        std::mem::take(&mut self.painted)
+    }
+
+    /// Whether the title, the size or something else is new since the last call.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Asks the page to paint, if something changed, and waits a short time for it. Only one
+    /// request is on its way, so a busy page does not get a pile of old ones.
+    pub fn show(&mut self, look: Look, size: (u32, u32), wait: Duration) {
+        let end = Instant::now() + wait;
+        loop {
+            self.update();
+            let Some(side) = &mut self.side else { return };
+            if !side.is_busy() {
+                if side.sent == Some((look, size)) {
+                    return;
+                }
+                if side.ask(look, size).is_none() {
+                    side.owner.0.fail(Problem::Crashed);
+                    continue;
+                }
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if side.late || left.is_zero() {
+                return;
+            }
+            let (link, asked) = (&side.owner.0, side.asked);
+            let result = link.answer.wait_timeout_while(link.state(), left, |state| {
+                state.answered != asked && state.problem.is_none()
+            });
+            let (state, result) = result.unwrap_or_else(PoisonError::into_inner);
+            drop(state);
+            side.late = result.timed_out();
+        }
+    }
+
+    /// Marks a text in the page. The result comes later, in `found`. `jump` says that the
+    /// window wants to go there.
+    pub fn find(&mut self, text: &str, match_case: bool, go: Go, jump: bool) {
+        let Some(side) = &mut self.side else { return };
+        side.searched = side.searched.wrapping_add(1);
+        side.searching = jump;
+        side.sent = None;
+        let _ = side.send.send(ToPage::Find {
+            number: side.searched,
+            text: text[..text.floor_char_boundary(MAX_FIND)].to_owned(),
+            match_case,
+            go,
+        });
+    }
+
+    /// Copies the last pixels. Returns `false` if there are none.
+    pub fn copy_to(&self, pixels: &mut [u32], width: usize) -> bool {
+        let Some(frame) = self.side.as_ref().and_then(|side| side.frame.as_ref()) else {
+            return false;
+        };
+        for (row, pixels) in (0..frame.height).zip(pixels.chunks_exact_mut(width.max(1))) {
+            frame.read_row(row, pixels);
+        }
+        true
+    }
+
+    /// Frees what a page in the background does not need.
+    pub fn rest(&mut self) {
+        if let Some(side) = &mut self.side {
+            let _ = side.send.send(ToPage::Rest);
+            side.frame = None;
+            side.next = None;
+            side.sent = None;
+            self.found = Found::default();
+        }
+    }
+
+    /// When the page counts as hung, if it does not answer until then.
+    pub fn hung_at(&self) -> Option<Instant> {
+        let side = self.side.as_ref().filter(|side| side.is_busy())?;
+        Some(side.since + HUNG)
+    }
+
+    pub fn is_hung(&self) -> bool {
+        self.hung_at().is_some_and(|time| time <= Instant::now())
+    }
+
+    /// Ends the page process.
+    pub fn stop(&mut self) {
+        if let Some(side) = &self.side {
+            side.owner.0.fail(Problem::Crashed);
+        }
+        self.update();
+    }
+}
+
+#[cfg(test)]
+mod tests;

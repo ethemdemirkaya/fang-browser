@@ -2,23 +2,15 @@
 
 use super::view::{Panel, rect};
 use super::{Action, App, Focus};
-use crate::find::{Match, pieces, search};
-use fang_css::Color;
-use fang_layout::{Item, Page, Rect};
-use fang_paint::Canvas;
+use fang_sandbox::message::Go;
 use fang_ui::{Button, Look, TextField, icons};
 
 const WIDTH: f32 = 396.0;
-const FOUND: Color = Color::rgb(0xffeb3b);
-const CURRENT: Color = Color::rgb(0xff9632);
 
 #[derive(Default)]
 pub struct FindBar {
     pub field: TextField,
     match_case: bool,
-    matches: Vec<Match>,
-    /// The match that is shown.
-    at: usize,
 }
 
 impl App {
@@ -30,7 +22,7 @@ impl App {
             }
             return;
         }
-        if self.tabs.current().page.is_none() {
+        if !self.tabs.current().has_page() {
             return;
         }
         let bar = self.find.get_or_insert_default();
@@ -39,8 +31,17 @@ impl App {
         self.over = super::input::Over::Nothing;
     }
 
+    /// Closes the bar and removes the marks from the page.
+    pub fn end_find(&mut self) {
+        if self.find.take().is_some()
+            && let Some(loaded) = &mut self.tabs.current_mut().loaded
+        {
+            loaded.find("", false, Go::To(0), false);
+        }
+    }
+
     pub fn close_find(&mut self) {
-        self.find = None;
+        self.end_find();
         if self.focus == Focus::Find {
             self.focus = Focus::Page;
         }
@@ -54,56 +55,43 @@ impl App {
         }
     }
 
-    /// Searches after the text or the layout changed. `jump` goes to the first match from the
-    /// visible part on.
+    /// Searches after the text or the page changed. `jump` goes to the first match from the
+    /// visible part on. The page process looks for it, and the answer comes later.
     pub fn find_again(&mut self, jump: bool) {
-        let tab = self.tabs.current();
-        let (Some(bar), Some(page)) = (&mut self.find, &tab.page) else {
+        let tab = self.tabs.current_mut();
+        let (Some(bar), Some(loaded)) = (&self.find, &mut tab.loaded) else {
             return;
         };
-        bar.matches = search(page, &self.fonts, bar.field.text(), bar.match_case);
-        if jump {
-            let below = bar.matches.iter().position(|found| {
-                let mut areas = pieces(page, &self.fonts, *found);
-                areas.next().is_some_and(|(area, ..)| area.y >= tab.scroll)
-            });
-            bar.at = below.unwrap_or(0);
-            self.show_match();
-        }
-        // After a new layout there may be fewer.
-        if let Some(bar) = &mut self.find {
-            bar.at = bar.at.min(bar.matches.len().saturating_sub(1));
-        }
+        let go = if jump {
+            Go::From(tab.scroll)
+        } else {
+            Go::To(loaded.found.at)
+        };
+        loaded.find(bar.field.text(), bar.match_case, go, jump);
     }
 
     pub fn find_next(&mut self, forward: bool) {
-        let Some(bar) = &mut self.find else {
+        let Some(bar) = &self.find else {
             return self.open_find();
         };
-        let count = bar.matches.len();
-        if count > 0 {
-            bar.at = (bar.at + if forward { 1 } else { count - 1 }) % count;
-            self.show_match();
+        if let Some(loaded) = &mut self.tabs.current_mut().loaded
+            && loaded.found.count > 0
+        {
+            let count = loaded.found.count;
+            let step = if forward { 1 } else { count - 1 };
+            let next = (u64::from(loaded.found.at) + u64::from(step)) % u64::from(count);
+            loaded.find(bar.field.text(), bar.match_case, Go::To(next as u32), true);
         }
         self.redraw();
     }
 
-    /// Scrolls to the match, unless it can already be seen.
-    fn show_match(&mut self) {
-        let tab = self.tabs.current();
-        let (Some(bar), Some(page)) = (&self.find, &tab.page) else {
-            return;
-        };
-        let found = bar.matches.get(bar.at);
-        let area = found.and_then(|found| pieces(page, &self.fonts, *found).next());
-        let Some((area, ..)) = area else {
-            return;
-        };
+    /// Scrolls to a match, unless it can already be seen.
+    pub fn show_match(&mut self, (y, height): (f32, f32)) {
         // The bar itself covers the top.
         let (view, covered) = (self.viewport().height, 60.0 / self.zoom());
-        let place = area.y - tab.scroll;
-        if place < covered || place + area.height > view {
-            self.scroll_to(area.y - view / 3.0);
+        let place = y - self.tabs.current().scroll;
+        if place < covered || place + height > view {
+            self.scroll_to(y - view / 3.0);
         }
     }
 
@@ -118,12 +106,10 @@ impl App {
         let right = x + width;
         let field = rect(x + 6.0, y + 6.0, width - 218.0, 32.0);
         panel.field(field, &bar.field, "", Focus::Find, self.focus);
-        let number = if bar.matches.is_empty() {
-            0
-        } else {
-            bar.at + 1
-        };
-        let count = format!("{number}/{}", bar.matches.len());
+        let loaded = self.tabs.current().loaded.as_ref();
+        let found = loaded.map_or_else(Default::default, |loaded| loaded.found);
+        let number = found.count.min(found.at + 1);
+        let count = format!("{number}/{}", found.count);
         panel.dim(rect(right - 204.0, y + 6.0, 62.0, 32.0), count);
         panel.add(rect(right - 138.0, y + 10.0, 1.0, 24.0), Look::Line, None);
         let slot = |index: f32| rect(right - 132.0 + index * 32.0, y + 8.0, 28.0, 28.0);
@@ -136,36 +122,5 @@ impl App {
         panel.icon(slot(1.0), icons::BACK, 1, Action::FindNext(false));
         panel.icon(slot(2.0), icons::FORWARD, 1, Action::FindNext(true));
         panel.icon(slot(3.0), icons::STOP, 0, Action::CloseFind);
-    }
-
-    /// Paints the matches: a coloured area with the same text on it again.
-    pub fn draw_matches(&self, page: &Page, scroll: f32, zoom: f32, canvas: &mut Canvas) {
-        let Some(bar) = &self.find else {
-            return;
-        };
-        let view = canvas.height as f32 / zoom;
-        for (index, found) in bar.matches.iter().enumerate() {
-            for (area, piece, item) in pieces(page, &self.fonts, *found) {
-                let y = area.y - scroll;
-                let Item::Text { baseline, font, .. } = item else {
-                    continue;
-                };
-                if y > view || y + area.height < 0.0 {
-                    continue;
-                }
-                let area = Rect {
-                    x: area.x * zoom,
-                    y: y * zoom,
-                    width: area.width * zoom,
-                    height: area.height * zoom,
-                };
-                let color = if index == bar.at { CURRENT } else { FOUND };
-                canvas.fill(area, color);
-                let mut font = *font;
-                font.size *= zoom;
-                let baseline = (baseline - scroll) * zoom;
-                canvas.text(&self.fonts, area.x, baseline, piece, font, Color::BLACK);
-            }
-        }
     }
 }
