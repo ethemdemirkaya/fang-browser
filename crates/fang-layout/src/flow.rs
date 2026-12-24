@@ -69,6 +69,7 @@ pub(crate) struct Mark {
     pub items: usize,
     pub links: usize,
     pub waiting: usize,
+    pub boxes: usize,
 }
 
 /// A finished box. It can still be moved and stretched.
@@ -158,6 +159,9 @@ pub(crate) struct Flow<'a> {
     pub page: Page,
     pub cx: Context<'a>,
     pub link: Option<NodeId>,
+    /// Whether to note the boxes of elements, and the inline element around the position.
+    pub notes: bool,
+    pub owner: Option<NodeId>,
     /// Number of independent boxes around the current position.
     pub nesting: usize,
     /// Next number for each open list.
@@ -200,9 +204,12 @@ pub(crate) fn run(
                 .map_or(Color::WHITE, |style| style.background),
             items: Vec::new(),
             links: Vec::new(),
+            boxes: Vec::new(),
         },
         cx: Context::new(0.0, 0.0, viewport.width, Some(viewport.height), &BLANK),
         link: None,
+        notes: images.wants_boxes(),
+        owner: None,
         nesting: 0,
         counters: Vec::new(),
         layers: Vec::new(),
@@ -238,6 +245,7 @@ pub(crate) fn run(
     page.links
         .retain(|(area, _)| area.width > 0.0 && area.height > 0.0);
     page.links.shrink_to_fit();
+    page.boxes.shrink_to_fit();
     fonts.release();
     page
 }
@@ -427,6 +435,7 @@ impl<'a> Flow<'a> {
             items: self.page.items.len(),
             links: self.page.links.len(),
             waiting: self.waiting.len(),
+            boxes: self.page.boxes.len(),
         }
     }
 
@@ -439,6 +448,9 @@ impl<'a> Flow<'a> {
             item.shift(dx, dy);
         }
         for (rect, _) in &mut self.page.links[from.links..to.links] {
+            rect.shift(dx, dy);
+        }
+        for (rect, _) in &mut self.page.boxes[from.boxes..to.boxes] {
             rect.shift(dx, dy);
         }
         for waiting in &mut self.waiting[from.waiting..to.waiting] {
@@ -467,6 +479,7 @@ impl<'a> Flow<'a> {
             y: rect.y + dy + new.1,
             ..rect
         };
+        self.set_box(placed.elem, placed.from, rect);
         self.fill_boxes(placed.fills, style, rect);
     }
 
@@ -620,6 +633,8 @@ impl<'a> Flow<'a> {
         let free = base - across(margins(style, base));
         let width = self.used_width(elem, free, false);
         let from = self.mark();
+        self.reserve_box(elem);
+        let owner = self.owner.take();
         let area = self.reserve_area(elem);
 
         self.cx.tops.push(None);
@@ -662,6 +677,8 @@ impl<'a> Flow<'a> {
         };
         self.fill_boxes(fills, style, rect);
         self.set_area(area, rect);
+        self.set_box(elem, from, rect);
+        self.owner = owner;
         self.finish_box(elem, from, fills, rect);
     }
 
@@ -717,12 +734,25 @@ impl<'a> Flow<'a> {
         let table = matches!(elem.style.display, Display::Table | Display::InlineTable);
         if table && !self.is_deep() {
             self.nesting += 1;
-            let placed = self.table(elem, x, y, width, height);
+            let (from, owner) = (self.mark(), self.owner.take());
+            self.reserve_box(elem);
+            let mut placed = self.table(elem, x, y, width, height);
+            self.owner = owner;
             self.nesting -= 1;
+            // The offset of the table does not apply to what was noted before it.
+            let (dx, dy) = self.offset(elem.style);
+            let rect = Rect {
+                x: placed.rect.x + dx,
+                y: placed.rect.y + dy,
+                ..placed.rect
+            };
+            self.set_box(elem, from, rect);
+            placed.from = from;
             return placed;
         }
         let style = elem.style;
         let from = self.mark();
+        self.reserve_box(elem);
         let fills = self.reserve(style);
         if let Some(picture) = self.picture(elem) {
             let size = self.picture_size(elem, picture, Some(self.cx.width), Some(width));
@@ -734,6 +764,7 @@ impl<'a> Flow<'a> {
             };
             self.put_picture(elem, rect);
             self.fill_boxes(fills, style, rect);
+            self.set_box(elem, from, rect);
             self.finish_box(elem, from, fills, rect);
             let sides = sides(style, self.cx.width);
             let baseline = self.control_baseline(elem, sides.top, rect.height - along(sides));
@@ -776,11 +807,13 @@ impl<'a> Flow<'a> {
         );
         inner.min_height = min.unwrap_or(0.0);
         let outer = std::mem::replace(&mut self.cx, inner);
+        let owner = self.owner.take();
         self.content(elem);
         self.end_line();
         self.draw_markers_from(0);
         self.commit();
         let inner = std::mem::replace(&mut self.cx, outer);
+        self.owner = owner;
 
         let mut natural = inner.y.max(inner.floats.bottom()) - top;
         if elem.overflow() == Overflow::Scroll {
@@ -809,6 +842,7 @@ impl<'a> Flow<'a> {
             self.lower(elem, from, self.mark(), fills, down);
         }
         self.set_area(area, rect);
+        self.set_box(elem, from, rect);
         self.fill_boxes(fills, style, rect);
         self.finish_box(elem, from, fills, rect);
         Placed {

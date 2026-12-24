@@ -8,6 +8,7 @@ fn page(items: Vec<Item>) -> Page {
         background: Color::WHITE,
         items,
         links: Vec::new(),
+        boxes: Vec::new(),
     }
 }
 

@@ -17,7 +17,7 @@ pub(crate) struct Vars {
 }
 
 impl Vars {
-    fn get(&self, name: &str) -> Option<&str> {
+    pub fn get(&self, name: &str) -> Option<&str> {
         let mut vars = self;
         loop {
             if let Some(value) = vars.own.get(name) {

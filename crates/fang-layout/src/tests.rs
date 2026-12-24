@@ -1335,3 +1335,52 @@ fn draws_special_lines() {
     assert!(matches!(found[1], Paint::TextShadow { color, .. } if *color == Color::rgb(0xff)));
     assert_eq!(found.len(), 3);
 }
+
+struct WithBoxes;
+
+impl Images for WithBoxes {
+    fn size(&self, _: NodeId) -> Option<(f32, f32)> {
+        None
+    }
+
+    fn wants_boxes(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn notes_where_elements_are() {
+    let html = "<div id=a><p id=b>x<i id=c>yy yy</i></div><div id=f><p id=g><u id=h>z</u></p></div>\
+                <table><tr><td id=t>1</table>";
+    let css = "body{margin:0;font-size:10px;line-height:20px} p{margin:0;width:20px}\
+               #a{padding:5px;position:relative;top:2px}\
+               #f{display:flex;height:50px;align-items:center} #g{padding:1px}\
+               table{border-spacing:3px} td{padding:0}";
+    let doc = fang_html::parse(html);
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(css, VIEW)], VIEW);
+    let page = layout_with_images(&doc, &styles, &Fonts::new(), VIEW, &WithBoxes);
+    let find = |id: &str| -> Vec<Rect> {
+        let own = page
+            .boxes
+            .iter()
+            .filter(|(_, node)| doc.element(*node).is_some_and(|e| e.attr("id") == Some(id)));
+        own.map(|(area, _)| *area).collect()
+    };
+    let area = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    // Two lines, because the text does not fit into 20 pixels.
+    assert_eq!(find("a"), [area(0.0, 2.0, 400.0, 50.0)]);
+    assert_eq!(find("b"), [area(5.0, 7.0, 20.0, 40.0)]);
+    let lines = find("c");
+    assert_eq!(lines.len(), 2);
+    assert_eq!((lines[0].y, lines[1].y), (7.0, 27.0));
+    assert!(lines[0].x > 5.0 && lines[1].x == 5.0);
+    assert_eq!(find("g"), [area(0.0, 64.0, 22.0, 22.0)]);
+    assert_eq!(find("h")[0].y, 65.0);
+    assert_eq!(find("t")[0].y, 103.0);
+    assert!(layout(&doc, &styles, &Fonts::new(), VIEW).boxes.is_empty());
+}

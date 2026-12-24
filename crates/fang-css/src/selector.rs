@@ -1,5 +1,5 @@
 use crate::state::{State, States};
-use fang_dom::{Document, Element, NodeData, NodeId};
+use fang_dom::{Document, Element, Namespace, NodeData, NodeId};
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 
@@ -24,6 +24,8 @@ enum Part {
     Attr(Box<str>, AttrTest),
     Link,
     Root,
+    /// The element that a search started from, or the root.
+    Scope,
     Empty,
     /// Depends on what the person does with the page.
     State(State),
@@ -31,8 +33,12 @@ enum Part {
     /// `:is()` and `:where()`.
     Is(Box<[Selector]>, bool),
     Not(Box<[Selector]>),
+    /// Selectors that start from this element, and whether they look behind it instead of
+    /// inside of it.
+    Has(Box<[(bool, Selector)]>),
     /// States that no element has here, such as `:visited`.
     Never,
+    Always,
 }
 
 /// `an + b`, counted from the start or the end, among all siblings or those of one type.
@@ -133,6 +139,7 @@ pub(crate) struct Matcher<'a> {
     states: &'a dyn States,
     places: [OnceCell<Vec<Place>>; 2],
     steps: Cell<u32>,
+    scope: Cell<Option<NodeId>>,
 }
 
 impl<'a> Matcher<'a> {
@@ -142,12 +149,18 @@ impl<'a> Matcher<'a> {
             states,
             places: Default::default(),
             steps: Cell::new(0),
+            scope: Cell::new(None),
         }
+    }
+
+    pub fn scoped(self, scope: Option<NodeId>) -> Self {
+        self.scope.set(scope);
+        self
     }
 
     /// Counts all siblings at once: doing it per element is quadratic for long lists.
     fn place(&self, id: NodeId, of_type: bool) -> Place {
-        self.places[usize::from(of_type)].get_or_init(|| {
+        let place = self.places[usize::from(of_type)].get_or_init(|| {
             let mut places = vec![(0, 0); self.doc.len()];
             let mut totals: HashMap<&str, u32> = HashMap::new();
             for parent in self.doc.ids() {
@@ -169,7 +182,20 @@ impl<'a> Matcher<'a> {
                 }
             }
             places
-        })[id.index()]
+        })[id.index()];
+        if place != (0, 0) {
+            return place;
+        }
+        // It is not in the document.
+        let alike = |other: &NodeId| {
+            let name = |id| self.doc.element(id).map(|e| &e.name);
+            !of_type || name(*other) == name(id)
+        };
+        let count = |step: fn(&Document, NodeId) -> Option<NodeId>| {
+            let others = std::iter::successors(step(self.doc, id), |id| step(self.doc, *id));
+            others.take(MAX_STEPS as usize).filter(alike).count() as u32 + 1
+        };
+        (count(Document::prev_element), count(Document::next_element))
     }
 }
 
@@ -273,6 +299,17 @@ impl Nth {
     }
 }
 
+/// Parses a selector inside of `:has()`, which can start with a combinator.
+fn relative(text: &str, nesting: usize) -> Option<(bool, Selector)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let behind = text.starts_with(['+', '~']);
+    let selector = Selector::parse_nested(&format!(":scope {text}"), nesting)?;
+    Some((behind, selector))
+}
+
 /// Parses the pseudo-class `name`. Its arguments are taken from `text`.
 fn pseudo_class(name: &str, text: &mut &str, nesting: usize) -> Option<Vec<Part>> {
     let last = Nth {
@@ -287,6 +324,13 @@ fn pseudo_class(name: &str, text: &mut &str, nesting: usize) -> Option<Vec<Part>
     match name {
         "link" | "any-link" => one(Part::Link),
         "root" => one(Part::Root),
+        "scope" => one(Part::Scope),
+        "defined" => one(Part::Always),
+        "has" => {
+            let list = crate::parser::split(brackets(text)?, b',');
+            let parsed = list.iter().map(|text| relative(text, nesting + 1));
+            one(Part::Has(parsed.collect::<Option<_>>()?))
+        }
         "empty" => one(Part::Empty),
         "hover" => one(Part::State(State::Hover)),
         "active" => one(Part::State(State::Active)),
@@ -383,24 +427,35 @@ impl Compound {
     fn matches(&self, with: &Matcher, id: NodeId, element: &Element) -> bool {
         let doc = with.doc;
         let any = |list: &[Selector]| list.iter().any(|s| s.matches_nested(with, id));
-        self.tag.as_ref().is_none_or(|tag| *tag == element.name)
-            && self.parts.iter().all(|part| match part {
-                Part::Id(value) => element.attr("id") == Some(value),
-                Part::Class(value) => element.has_class(value),
-                Part::Attr(key, test) => element.attr(key).is_some_and(|v| test.matches(v)),
-                Part::Link => &*element.name == "a" && element.attr("href").is_some(),
-                Part::Root => doc.parent(id) == Some(doc.root()),
-                Part::Empty => doc.children(id).all(|child| match doc.data(child) {
-                    NodeData::Text(text) => text.is_empty(),
-                    NodeData::Comment(_) => true,
-                    _ => false,
-                }),
-                Part::State(state) => with.states.is(doc, id, *state),
-                Part::Nth(nth) => nth.matches(with.place(id, nth.of_type)),
-                Part::Is(list, _) => any(list),
-                Part::Not(list) => !any(list),
-                Part::Never => false,
-            })
+        self.tag.as_ref().is_none_or(|tag| {
+            *tag == element.name
+                // Names such as "linearGradient" are compared like those of HTML.
+                || element.namespace != Namespace::Html && tag.eq_ignore_ascii_case(&element.name)
+        }) && self.parts.iter().all(|part| match part {
+            Part::Id(value) => element.attr("id") == Some(value),
+            Part::Class(value) => element.has_class(value),
+            Part::Attr(key, test) => element.attr(key).is_some_and(|v| test.matches(v)),
+            Part::Link => &*element.name == "a" && element.attr("href").is_some(),
+            Part::Root => doc.parent(id) == Some(doc.root()),
+            Part::Scope => match with.scope.get() {
+                Some(scope) => scope == id,
+                None => doc.parent(id) == Some(doc.root()),
+            },
+            Part::Has(list) => list
+                .iter()
+                .any(|(behind, s)| s.starts_at(with, id, *behind)),
+            Part::Empty => doc.children(id).all(|child| match doc.data(child) {
+                NodeData::Text(text) => text.is_empty(),
+                NodeData::Comment(_) => true,
+                _ => false,
+            }),
+            Part::State(state) => with.states.is(doc, id, *state),
+            Part::Nth(nth) => nth.matches(with.place(id, nth.of_type)),
+            Part::Is(list, _) => any(list),
+            Part::Not(list) => !any(list),
+            Part::Never => false,
+            Part::Always => true,
+        })
     }
 
     /// Whether anything in it asks for this state.
@@ -410,6 +465,10 @@ impl Compound {
             Part::Is(list, _) | Part::Not(list) => list
                 .iter()
                 .flat_map(Selector::compounds)
+                .any(|compound| compound.asks(state)),
+            Part::Has(list) => list
+                .iter()
+                .flat_map(|(_, selector)| selector.compounds())
                 .any(|compound| compound.asks(state)),
             _ => false,
         })
@@ -452,6 +511,11 @@ impl Compound {
         let parts = self.parts.iter().map(|part| match part {
             Part::Id(_) => 1 << 20,
             Part::Is(list, true) | Part::Not(list) => most(list),
+            // `:scope` was added to each of them.
+            Part::Has(list) => {
+                let list = list.iter().map(|(_, s)| s.specificity);
+                list.max().unwrap_or(0).saturating_sub(1 << 10)
+            }
             Part::Is(_, false) => 0,
             _ => 1 << 10,
         });
@@ -672,6 +736,28 @@ impl Selector {
             .element(id)
             .is_some_and(|element| self.last.matches(with, id, element))
             && Self::matches_rest(&self.rest, with, id) == Found::Yes
+    }
+
+    /// Whether something in or behind `top` matches, for `:has()`.
+    fn starts_at(&self, with: &Matcher, top: NodeId, behind: bool) -> bool {
+        let doc = with.doc;
+        let before = with.scope.replace(Some(top));
+        let found = |id: NodeId| {
+            let Some(steps) = with.steps.get().checked_sub(1) else {
+                return false;
+            };
+            with.steps.set(steps);
+            self.matches_nested(with, id)
+        };
+        let found = if behind {
+            let siblings = std::iter::successors(doc.next_element(top), |id| doc.next_element(*id));
+            let limit = MAX_STEPS as usize;
+            (siblings.take(limit)).any(|id| doc.subtree(id).take(limit).any(found))
+        } else {
+            doc.subtree(top).skip(1).take(MAX_STEPS as usize).any(found)
+        };
+        with.scope.set(before);
+        found
     }
 
     fn matches_rest(rest: &[(Combinator, Compound)], with: &Matcher, id: NodeId) -> Found {

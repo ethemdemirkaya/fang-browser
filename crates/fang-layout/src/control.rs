@@ -1,7 +1,7 @@
 //! Controls of forms: boxes whose content somebody else paints. Buttons with content of
 //! their own are normal boxes that stay as small as possible.
 
-use crate::flow::{Elem, Flow, Mark, Placed, fill_count, font};
+use crate::flow::{Elem, Flow, Kind, Mark, Placed, fill_count, font};
 use crate::{Item, Rect};
 use fang_css::{Display, LineHeight, Size, Style};
 use fang_dom::NodeId;
@@ -92,6 +92,24 @@ impl<'a> Flow<'a> {
         }
     }
 
+    pub fn has_box(&self, elem: Elem<'a>) -> bool {
+        self.notes && elem.kind == Kind::Element && !elem.style.hidden
+    }
+
+    /// Notes an element before its content, so that what comes later lies above it.
+    pub fn reserve_box(&mut self, elem: Elem<'a>) {
+        if self.has_box(elem) {
+            self.page.boxes.push((Rect::default(), elem.id));
+        }
+    }
+
+    /// `from` is where [`Flow::reserve_box`] was called.
+    pub fn set_box(&mut self, elem: Elem<'a>, from: Mark, rect: Rect) {
+        if self.has_box(elem) {
+            self.page.boxes[from.boxes].0 = rect;
+        }
+    }
+
     /// Makes an area do what `link` does.
     pub fn add_link(&mut self, area: Rect, link: Option<NodeId>) {
         self.page.links.extend(link.map(|link| (area, link)));
@@ -103,6 +121,7 @@ impl<'a> Flow<'a> {
             items: fills + fill_count(elem.style),
             links: from.links + usize::from(!elem.style.hidden),
             waiting: from.waiting,
+            boxes: (from.boxes + usize::from(self.has_box(elem))).min(to.boxes),
         };
         self.shift(content, to, 0.0, down);
     }

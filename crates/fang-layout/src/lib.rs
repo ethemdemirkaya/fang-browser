@@ -62,6 +62,9 @@ pub struct Page {
     pub items: Vec<Item>,
     /// Clickable areas with their link, label or control. Later ones are above earlier ones.
     pub links: Vec<(Rect, NodeId)>,
+    /// The boxes of all elements, if [`Images::wants_boxes`] says so. One that is broken into
+    /// lines has several. Rows of tables have none, because they are as large as their cells.
+    pub boxes: Vec<(Rect, NodeId)>,
 }
 
 impl Page {
@@ -97,6 +100,11 @@ pub trait Images {
     fn control(&self, node: NodeId, style: &Style, fonts: &Fonts) -> Option<Control> {
         let _ = (node, style, fonts);
         None
+    }
+
+    /// Whether somebody will ask where elements are, which costs memory.
+    fn wants_boxes(&self) -> bool {
+        false
     }
 }
 

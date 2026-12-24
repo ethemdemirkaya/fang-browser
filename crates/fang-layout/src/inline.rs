@@ -53,6 +53,8 @@ struct Piece<'a> {
     part: Part<'a>,
     style: &'a Style,
     link: Option<NodeId>,
+    /// The inline element around it, see [`Flow::notes`].
+    owner: Option<NodeId>,
     /// How far `vertical-align` lifts it above the baseline of the line.
     raise: f32,
     /// Direction, see [`bidi::levels`].
@@ -71,6 +73,7 @@ struct Chunk<'a> {
     gap: bool,
     style: &'a Style,
     link: Option<NodeId>,
+    owner: Option<NodeId>,
     raise: f32,
     level: u8,
 }
@@ -170,9 +173,14 @@ impl<'a> Flow<'a> {
                 fills,
             });
         }
+        let owner = self.owner;
+        if self.has_box(elem) {
+            self.owner = Some(elem.id);
+        }
         self.gap(sides.0, true, style);
         self.children(elem);
         self.gap(sides.1, false, style);
+        self.owner = owner;
         if decorated && let Some(mut span) = self.cx.line.open.pop() {
             span.to = self.cx.line.width;
             self.cx.line.spans.push(span);
@@ -440,6 +448,7 @@ impl<'a> Flow<'a> {
             part,
             style,
             link: self.link,
+            owner: self.owner,
             raise: line.raise,
             level,
         });
@@ -720,6 +729,7 @@ impl<'a> Flow<'a> {
             gap: false,
             style: block,
             link: None,
+            owner: None,
             raise: 0.0,
             level: u8::from(block.rtl),
         });
@@ -737,6 +747,9 @@ impl<'a> Flow<'a> {
             height,
         };
         self.add_link(area, chunk.link);
+        if let Some(owner) = chunk.owner {
+            self.page.boxes.push((area, owner));
+        }
         let baseline = baseline - chunk.raise;
         if !style.hidden && area.width > 0.0 && !chunk.text.is_empty() {
             let look = style.text();
@@ -882,6 +895,7 @@ fn chunks(pieces: Vec<Piece>) -> Vec<Chunk> {
             && !last.gap
             && std::ptr::eq(last.style, piece.style)
             && last.link == piece.link
+            && last.owner == piece.owner
             && last.raise == piece.raise
             && last.level == piece.level
         {
@@ -898,6 +912,7 @@ fn chunks(pieces: Vec<Piece>) -> Vec<Chunk> {
             gap: gap.is_some(),
             style: piece.style,
             link: piece.link,
+            owner: piece.owner,
             raise: piece.raise,
             // The start of an element belongs to what comes next.
             level: if gap == Some(true) { NEXT } else { piece.level },

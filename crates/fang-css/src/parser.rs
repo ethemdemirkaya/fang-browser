@@ -355,7 +355,7 @@ impl Stylesheet {
                         add_face(&mut self.faces, block);
                         false
                     }
-                    "media" => query.split(',').any(|query| media(query, viewport)),
+                    "media" => media_list(query, viewport),
                     "supports" => supports(query, 0),
                     // The order of layers is ignored: later rules win.
                     "layer" => true,
@@ -422,12 +422,7 @@ pub(crate) fn declarations(block: &str) -> Vec<Declaration> {
             let name = name.trim();
             let property = Property::parse(name)?;
             let value = value.trim();
-            let (value, important) = match value.rsplit_once('!') {
-                Some((value, word)) if word.trim().eq_ignore_ascii_case("important") => {
-                    (value.trim_end(), true)
-                }
-                _ => (value, false),
-            };
+            let (value, important) = important(value);
             Some(Declaration {
                 property,
                 value: value.into(),
@@ -437,7 +432,17 @@ pub(crate) fn declarations(block: &str) -> Vec<Declaration> {
         .collect()
 }
 
-fn strip_comments(css: &str) -> String {
+/// Splits `!important` from a value.
+pub(crate) fn important(value: &str) -> (&str, bool) {
+    match value.rsplit_once('!') {
+        Some((value, word)) if word.trim().eq_ignore_ascii_case("important") => {
+            (value.trim_end(), true)
+        }
+        _ => (value, false),
+    }
+}
+
+pub(crate) fn strip_comments(css: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(start) = rest.find("/*") {
@@ -489,6 +494,10 @@ pub(crate) fn split(text: &str, separator: u8) -> Vec<&str> {
             None => return out,
         }
     }
+}
+
+pub(crate) fn media_list(list: &str, viewport: Viewport) -> bool {
+    list.split(',').any(|query| media(query, viewport))
 }
 
 fn media(query: &str, viewport: Viewport) -> bool {

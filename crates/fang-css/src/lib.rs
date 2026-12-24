@@ -8,6 +8,7 @@ mod gradient;
 mod grid;
 mod hints;
 mod parser;
+mod query;
 mod selector;
 mod state;
 mod style;
@@ -22,6 +23,7 @@ pub use font::{Family, FontFace, FontSource, Lang};
 pub use gradient::{Extent, Gradient, Shape as GradientShape, Stop};
 pub use grid::{Area, Line, MAX_LINES, Track, TrackSize, Tracks};
 pub use parser::{Join, Stylesheet};
+pub use query::{Entry, Selectors, entries, knows, media_matches};
 pub use state::{State, States, Untouched};
 pub use style::{
     Align, Bidi, Case, Clear, Display, Edges, Float, ItemAlign, Justify, LineHeight, ListStyle,

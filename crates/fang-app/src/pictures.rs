@@ -291,6 +291,7 @@ mod tests {
             background: fang_css::Color::WHITE,
             items: items.collect(),
             links: Vec::new(),
+            boxes: Vec::new(),
         }
     }
 

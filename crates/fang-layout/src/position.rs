@@ -83,6 +83,9 @@ impl<'a> Flow<'a> {
             for (area, _) in &mut self.page.links[from.links..] {
                 *area = matrix.bounds(*area);
             }
+            for (area, _) in &mut self.page.boxes[from.boxes..] {
+                *area = matrix.bounds(*area);
+            }
         }
         let ((dx, dy), moved) = (self.offset(style), moved(style, rect));
         self.shift(from, self.mark(), dx + moved.0, dy + moved.1);

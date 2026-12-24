@@ -22,6 +22,8 @@ pub struct Styles {
     changing: Vec<Compound>,
     /// The element whose background covers the whole window, as it was before.
     canvas: Option<Style>,
+    /// Custom properties for each entry of `list`.
+    vars: Vec<Option<Rc<Vars>>>,
 }
 
 impl Styles {
@@ -32,7 +34,15 @@ impl Styles {
 
     /// Style of an element. Text nodes get the style of their parent.
     pub fn get(&self, id: NodeId) -> &Style {
-        &self.list[self.index[id.index()] as usize]
+        // Nodes that a script has added since then have none yet.
+        let index = self.index.get(id.index()).copied().unwrap_or(0);
+        &self.list[index as usize]
+    }
+
+    /// Value of a property such as `--color` for an element.
+    pub fn custom(&self, id: NodeId, name: &str) -> Option<&str> {
+        let index = *self.index.get(id.index())?;
+        self.vars[index as usize].as_ref()?.get(name)
     }
 
     /// The box before the content of an element, made by `::before`.
@@ -75,6 +85,9 @@ impl Styles {
         self.list.len()
     }
 }
+
+/// Elements deeper than this are not shown. The parser stops at 256.
+const MAX_DEPTH: usize = 280;
 
 /// Position of a rule: the sheet and the rule number in it.
 type RuleRef = (u32, u32);
@@ -154,6 +167,13 @@ impl<'a> Cascade<'a> {
             vars: vec![None],
             known: HashMap::new(),
         }
+    }
+
+    /// A style for elements that are not shown.
+    fn nothing(&mut self) -> u32 {
+        let mut style = Style::initial();
+        style.display = Display::None;
+        self.store(style, None, 0)
     }
 
     /// Matching rules, weakest first.
@@ -355,7 +375,7 @@ fn string_end(text: &str, quote: char) -> usize {
 }
 
 /// Resolves escapes such as `\2022` in a CSS string.
-fn unescape(text: &str, out: &mut String) {
+pub(crate) fn unescape(text: &str, out: &mut String) {
     let mut chars = text.chars().peekable();
     while let Some(char) = chars.next() {
         if char != '\\' {
@@ -446,6 +466,11 @@ pub fn compute_with(
         let mut names = above;
         names.add_element(element);
         path.push((id, names));
+        if path.len() > MAX_DEPTH {
+            // Only scripts can build this. Later stages use recursion.
+            index[id.index()] = cascade.nothing();
+            continue;
+        }
         let style = cascade.element(&matcher, id, element, parent_style, &above);
         index[id.index()] = style;
         if parent == doc.root() {
@@ -480,6 +505,7 @@ pub fn compute_with(
         list: cascade.list,
         generated,
         changing,
+        vars: cascade.vars,
     }
 }
 
