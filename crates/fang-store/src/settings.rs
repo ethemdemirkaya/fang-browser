@@ -1,0 +1,108 @@
+use crate::{Result, Store};
+use rusqlite::OptionalExtension;
+
+/// A setting with its type and default, for example [`keys::HISTORY_DAYS`].
+pub struct Key<T> {
+    name: &'static str,
+    default: fn() -> T,
+}
+
+/// A type that settings can have.
+pub trait Value: Sized {
+    fn parse(text: &str) -> Option<Self>;
+    fn text(&self) -> String;
+}
+
+impl Value for bool {
+    fn parse(text: &str) -> Option<Self> {
+        text.parse().ok()
+    }
+    fn text(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for i64 {
+    fn parse(text: &str) -> Option<Self> {
+        text.parse().ok()
+    }
+    fn text(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl Value for String {
+    fn parse(text: &str) -> Option<Self> {
+        Some(text.to_owned())
+    }
+    fn text(&self) -> String {
+        self.clone()
+    }
+}
+
+/// All settings. A name must never be used again for something else.
+pub mod keys {
+    use super::Key;
+
+    macro_rules! keys {
+        ($($(#[$doc:meta])* $name:ident: $type:ty = $text:literal, $default:expr;)*) => {
+            $($(#[$doc])* pub const $name: Key<$type> = Key { name: $text, default: || $default };)*
+        };
+    }
+
+    keys! {
+        /// `id` of the search engine for the address bar.
+        SEARCH_ENGINE: String = "search.engine", "brave".into();
+        /// Send what is typed to the search engine for suggestions. Off for privacy (OMN-03).
+        SEARCH_SUGGESTIONS: bool = "search.suggestions", false;
+        SUGGEST_HISTORY: bool = "suggest.history", true;
+        SUGGEST_BOOKMARKS: bool = "suggest.bookmarks", true;
+        /// Days to keep history; 0 keeps it forever.
+        HISTORY_DAYS: i64 = "history.days", 90;
+        CLEAR_ON_EXIT: bool = "history.clear_on_exit", false;
+        /// Open the tabs of the last time at the start.
+        RESTORE_SESSION: bool = "session.restore", true;
+        /// Empty for the new tab page.
+        HOME_PAGE: String = "home.page", String::new();
+        /// Empty for the Downloads folder of Windows.
+        DOWNLOAD_FOLDER: String = "download.folder", String::new();
+        DOWNLOAD_ASK: bool = "download.ask", false;
+        /// RAM limit for all tabs in MB; 0 is no limit (RAM-04).
+        RAM_LIMIT_MB: i64 = "ram.limit_mb", 0;
+        /// Zoom in percent for sites without their own.
+        ZOOM: i64 = "zoom", 100;
+    }
+}
+
+impl Store {
+    /// Reads a setting. A missing or unreadable value gives the default.
+    pub fn setting<T: Value>(&self, key: &Key<T>) -> Result<T> {
+        let text: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                [key.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(text
+            .and_then(|text| T::parse(&text))
+            .unwrap_or_else(key.default))
+    }
+
+    pub fn set_setting<T: Value>(&mut self, key: &Key<T>, value: &T) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key.name, value.text()),
+        )?;
+        Ok(())
+    }
+
+    /// Goes back to the default, also if a later version changes it.
+    pub fn reset_setting<T>(&mut self, key: &Key<T>) -> Result<()> {
+        self.db
+            .execute("DELETE FROM settings WHERE key = ?1", [key.name])?;
+        Ok(())
+    }
+}
