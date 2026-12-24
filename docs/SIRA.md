@@ -36,7 +36,7 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
-| 14 | JavaScript: Boa ile kendi yorumlayıcımızı ölçüp karar verme, sonra motor | ENG-09 | Şart | 12, 13 | Motor sürüyor (sayfaya bağlanması 12 ve 13'ü bekler) |
+| 14 | JavaScript: Boa ile kendi yorumlayıcımızı ölçüp karar verme, sonra motor | ENG-09 | Şart | 12, 13 | `script` dalında hazır, birleştirilmedi. Eksikler: [JS.md](JS.md) |
 | 15 | DOM bağları ve olaylar | ENG-10 | Şart | 14 | Bekliyor |
 | 16 | fetch, WebSocket, zamanlayıcı, History, site depolaması | ENG-11…12 | Şart | 15 | Bekliyor |
 | 17 | GPU ile çizim, animasyon, canvas | ENG-06, ENG-13…14 | Şart | 15 | Bekliyor |
