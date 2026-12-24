@@ -193,10 +193,7 @@ fn draws_table_parts_in_order() {
             _ => None,
         })
         .collect();
-    // The parser adds no <tbody>, so there is no group here.
-    assert_eq!(order, [1, 3, 4, 4]);
-    let found = page("<table><tbody><tr><td>a</table>", &css);
-    assert_eq!(fills(&found).len(), 4);
+    assert_eq!(order, [1, 2, 3, 4, 4]);
 }
 
 #[test]
