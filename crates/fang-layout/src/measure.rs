@@ -2,7 +2,7 @@
 
 use crate::flow::{Elem, Flow, Kind, across, font, margins, sides};
 use crate::inline::unbroken;
-use fang_css::{Display, Size, Style};
+use fang_css::{Display, Float, Size, Style};
 
 /// Width of a box in its narrowest useful form, and without any line breaks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -137,7 +137,16 @@ impl<'a> Flow<'a> {
         if elem.name == "br" {
             return meter.end_line();
         }
+        if style.is_absolute() {
+            return;
+        }
         let margin = across(margins(style, 0.0));
+        if style.float != Float::None {
+            let widths = self.outer_widths(elem).add(margin);
+            meter.all.min = meter.all.min.max(widths.min);
+            meter.line += widths.max;
+            return;
+        }
         if style.display == Display::Inline && self.picture(elem).is_none() {
             let extra = (margin + across(sides(style, 0.0))) / 2.0;
             meter.add(extra);

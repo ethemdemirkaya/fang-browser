@@ -1,11 +1,12 @@
 //! Block layout, and the state that all kinds of layout share.
 
+use crate::float::{Floats, LateFloats};
 use crate::inline::{Line, Marker};
 use crate::measure::Widths;
 use crate::order::{Layer, crop, sort_items};
 use crate::{Images, Item, Page, Rect};
 use fang_css::{
-    Align, Color, Display, Edges, ListStyle, Overflow, Position, Size, Style, Styles, Viewport,
+    Align, Color, Display, Edges, Float, ListStyle, Overflow, Size, Style, Styles, Viewport,
 };
 use fang_dom::{Document, NodeData, NodeId};
 use fang_text::{Font, Fonts};
@@ -76,7 +77,6 @@ pub(crate) struct Placed<'a> {
 }
 
 /// An absolutely positioned box that waits until its containing block is finished.
-#[allow(dead_code)] // TODO
 pub(crate) struct Waiting<'a> {
     pub elem: Elem<'a>,
     pub link: Option<NodeId>,
@@ -100,6 +100,8 @@ pub(crate) struct Context<'a> {
     /// Style of the block that contains the current line.
     pub block: &'a Style,
     pub line: Line<'a>,
+    pub floats: Floats,
+    pub late_floats: LateFloats<'a>,
     pub markers: Vec<Marker<'a>>,
     pub baseline: Option<f32>,
     pub last_baseline: Option<f32>,
@@ -116,6 +118,8 @@ impl<'a> Context<'a> {
             tops: Vec::new(),
             block,
             line: Line::default(),
+            floats: Floats::default(),
+            late_floats: Vec::new(),
             markers: Vec::new(),
             baseline: None,
             last_baseline: None,
@@ -173,7 +177,14 @@ pub(crate) fn run(
     }
     flow.end_line();
     flow.commit();
-    let height = flow.cx.y;
+    let height = flow.cx.y.max(flow.cx.floats.bottom());
+    let window = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport.width,
+        height: viewport.height,
+    };
+    flow.place_waiting(0, window, true);
     let mut page = flow.page;
     sort_items(&mut page.items, flow.layers);
     page.height = bottom(&page.items).max(height);
@@ -435,7 +446,11 @@ impl<'a> Flow<'a> {
 
     fn child(&mut self, elem: Elem<'a>) {
         let style = elem.style;
-        if elem.is_text() || style.display.is_inline() {
+        if style.is_absolute() {
+            self.absolute(elem);
+        } else if style.float != Float::None {
+            self.float(elem);
+        } else if elem.is_text() || style.display.is_inline() {
             self.inline(elem);
         } else {
             self.end_line();
@@ -447,9 +462,10 @@ impl<'a> Flow<'a> {
         self.doc.element(id)?.attr(name)?.trim().parse().ok()
     }
 
-    fn block(&mut self, elem: Elem<'a>) {
+    pub fn block(&mut self, elem: Elem<'a>) {
         let margin = margins(elem.style, self.cx.width);
         self.add_margin(margin.top);
+        self.clear(elem.style.clear);
         let link = self.enter_link(elem);
         let list = matches!(elem.name, "ul" | "ol" | "menu");
         if list {
@@ -476,7 +492,7 @@ impl<'a> Flow<'a> {
     }
 
     /// Distance from the left edge of the containing block to a box of the given width.
-    fn block_x(&self, style: &Style, width: f32) -> f32 {
+    pub fn block_x(&self, style: &Style, width: f32) -> f32 {
         let margin = margins(style, self.cx.width);
         let rest = (self.cx.width - width - across(margin)).max(0.0);
         let block = self.cx.block;
@@ -497,10 +513,14 @@ impl<'a> Flow<'a> {
     /// Lays out a block that is independent of the text around it.
     fn block_root(&mut self, elem: Elem<'a>) {
         self.commit();
-        let base = self.cx.width;
-        let free = base - across(margins(elem.style, base));
-        let width = self.used_width(elem, free, false);
-        let x = self.cx.left + self.block_x(elem.style, width);
+        let (x, width) = if self.has_floats() {
+            self.beside_floats(elem)
+        } else {
+            let base = self.cx.width;
+            let free = base - across(margins(elem.style, base));
+            let width = self.used_width(elem, free, false);
+            (self.cx.left + self.block_x(elem.style, width), width)
+        };
         let placed = self.boxed(elem, x, self.cx.y, width, None);
         let top = placed.rect.y;
         self.cx.y = top + placed.rect.height;
@@ -547,16 +567,16 @@ impl<'a> Flow<'a> {
             self.commit();
             self.cx.y += sides.bottom;
         }
-        if let Some(Some(top)) = self.cx.tops.pop() {
-            let rect = Rect {
-                x,
-                y: top,
-                width,
-                height: self.cx.y - top,
-            };
-            self.fill_boxes(fills, style, rect);
-            self.finish_box(elem, from, rect);
-        }
+        let top = self.cx.tops.pop().flatten();
+        let y = top.unwrap_or(self.cx.y + self.cx.margin);
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height: top.map_or(0.0, |top| self.cx.y - top),
+        };
+        self.fill_boxes(fills, style, rect);
+        self.finish_box(elem, from, rect);
     }
 
     /// Applies `height`, `min-height` and `max-height` to the block that is about to end.
@@ -668,7 +688,7 @@ impl<'a> Flow<'a> {
         self.commit();
         let inner = std::mem::replace(&mut self.cx, outer);
 
-        let natural = inner.y - top;
+        let natural = inner.y.max(inner.floats.bottom()) - top;
         let content = match (definite, own) {
             (Some(height), _) if elem.overflow() == Overflow::Scroll => height.max(natural),
             (Some(height), _) => height,
@@ -722,31 +742,6 @@ impl<'a> Flow<'a> {
         for (rect, _) in &mut self.page.links[links..] {
             *rect = rect.intersect(&area);
         }
-    }
-
-    /// How far `position: relative` moves a box.
-    fn offset(&self, style: &Style) -> (f32, f32) {
-        if style.position != Position::Relative {
-            return (0.0, 0.0);
-        }
-        let inset = style.rare().inset;
-        let side = |start: Size, end: Size, base: Option<f32>| {
-            let resolve = |size: Size| match base {
-                Some(base) => size.resolve(base),
-                None => size.px(),
-            };
-            resolve(start).or_else(|| resolve(end).map(|end| -end))
-        };
-        (
-            side(inset.left, inset.right, Some(self.cx.width)).unwrap_or(0.0),
-            side(inset.top, inset.bottom, self.cx.height).unwrap_or(0.0),
-        )
-    }
-
-    /// Last step for a box whose final size is known.
-    pub fn finish_box(&mut self, elem: Elem<'a>, from: Mark, _rect: Rect) {
-        let (dx, dy) = self.offset(elem.style);
-        self.shift(from, self.mark(), dx, dy);
     }
 
     /// Adds empty items for the background and borders, to keep them below the content.
@@ -842,7 +837,7 @@ impl<'a> Flow<'a> {
 }
 
 /// Number of items that the background and borders of a box need.
-fn fill_count(style: &Style) -> usize {
+pub(crate) fn fill_count(style: &Style) -> usize {
     if style.hidden {
         return 0;
     }

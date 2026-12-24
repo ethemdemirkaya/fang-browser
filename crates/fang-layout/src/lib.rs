@@ -4,11 +4,13 @@
 //! Every box is placed once, at its final width. Where a box must move afterwards, for
 //! example to center it in a table cell, its finished items are shifted.
 
+mod float;
 mod flow;
 mod image;
 mod inline;
 mod measure;
 mod order;
+mod position;
 mod table;
 #[cfg(all(test, windows))]
 mod tests;

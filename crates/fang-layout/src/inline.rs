@@ -76,6 +76,10 @@ impl Line<'_> {
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()
     }
+
+    pub fn width(&self) -> f32 {
+        self.width
+    }
 }
 
 fn is_wide(char: char) -> bool {
@@ -119,7 +123,8 @@ impl<'a> Flow<'a> {
             if self.cx.line.is_empty() {
                 self.push(Part::Text(""), 0.0, style);
             }
-            return self.end_line();
+            self.end_line();
+            return self.clear(style.clear);
         }
         let link = self.enter_link(elem);
         if style.display == Display::Inline && self.picture(elem).is_none() {
@@ -138,6 +143,9 @@ impl<'a> Flow<'a> {
         if let VerticalAlign::Raise(px) = style.vertical_align {
             self.cx.line.raise += px;
         }
+        self.cx.line.raise -= self.offset(style).1;
+        let waiting = self.waiting.len();
+        let start = self.cx.line.width;
         self.gap(margin.left, style);
         let decorated = style.background.a > 0 || style.border != Edges::all(0.0);
         if decorated {
@@ -161,6 +169,22 @@ impl<'a> Flow<'a> {
         }
         self.gap(margin.right, style);
         self.cx.line.raise = raise;
+        if style.is_positioned() && self.waiting.len() > waiting {
+            // The line is not finished, so this ignores centering and line breaks.
+            let start = if start <= self.cx.line.width {
+                start
+            } else {
+                0.0
+            };
+            let (above, below) = self.extent(style);
+            let area = Rect {
+                x: self.line_space().0 + start,
+                y: self.cx.y + self.cx.margin,
+                width: self.cx.line.width - start,
+                height: above + below,
+            };
+            self.place_waiting(waiting, area, false);
+        }
     }
 
     /// Horizontal margin, border and padding of inline elements.
@@ -300,7 +324,7 @@ impl<'a> Flow<'a> {
         for (at, char) in word.char_indices() {
             let advance = self.fonts.advance(font, char);
             let used = self.cx.line.width + width;
-            if used > 0.0 && used + advance > self.cx.width {
+            if used > 0.0 && used + advance > self.line_space().1 {
                 self.push(Part::Text(&word[start..at]), width, style);
                 self.end_line();
                 (start, width) = (at, 0.0);
@@ -322,8 +346,14 @@ impl<'a> Flow<'a> {
             raise: line.raise,
         });
         line.width += width;
+        if is_space {
+            return;
+        }
         // Rounding must not break a line that was measured to fit exactly.
-        if line.width > self.cx.width + 0.01 && line.cut > 0 && !is_space {
+        while self.cx.line.width > self.line_space().1 + 0.01 {
+            if self.cx.line.cut == 0 {
+                return self.find_room(self.cx.line.width);
+            }
             self.wrap();
         }
     }
@@ -332,6 +362,7 @@ impl<'a> Flow<'a> {
     fn wrap(&mut self) {
         let line = &mut self.cx.line;
         let tail = line.pieces.split_off(line.cut);
+        line.cut = 0;
         let Some(start) = tail.first().map(|piece| piece.x) else {
             return;
         };
@@ -381,6 +412,7 @@ impl<'a> Flow<'a> {
         }
         next.open = open;
         self.finish_line();
+        self.place_late_floats();
         self.cx.line = next;
     }
 
@@ -403,6 +435,7 @@ impl<'a> Flow<'a> {
         let open = std::mem::take(&mut line.open);
         let raise = line.raise;
         self.finish_line();
+        self.place_late_floats();
         self.cx.line = Line {
             open,
             raise,
@@ -460,8 +493,9 @@ impl<'a> Flow<'a> {
         below = below.max(tallest - above);
         let height = (above + below).max(0.0);
 
-        let free = (self.cx.width - line.width).max(0.0);
-        let start = self.cx.left
+        let (left, room) = self.line_space();
+        let free = (room - line.width).max(0.0);
+        let start = left
             + match block.align {
                 Align::Left => 0.0,
                 Align::Center => free / 2.0,

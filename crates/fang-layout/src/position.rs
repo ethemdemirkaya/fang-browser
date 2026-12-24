@@ -1,0 +1,157 @@
+//! Boxes that are placed by `position` instead of the normal flow.
+
+use crate::Rect;
+use crate::flow::{Context, Elem, Flow, Waiting, across, along, margins};
+use crate::order::Layer;
+use fang_css::{Edges, Float, Position, Size, Style};
+
+/// Position of a box in the stack. Normal content is below 0, and floats are at 0.
+fn level(style: &Style) -> Option<i32> {
+    if style.is_positioned() {
+        let z = style.rare().z_index.unwrap_or(0);
+        return Some(if z < 0 { z } else { z.saturating_add(1) });
+    }
+    (style.float != Float::None).then_some(0)
+}
+
+impl<'a> Flow<'a> {
+    /// Remembers an absolutely positioned box until its containing block is finished.
+    pub fn absolute(&mut self, elem: Elem<'a>) {
+        let x = if self.cx.line.is_empty() {
+            self.cx.left
+        } else {
+            self.line_space().0 + self.cx.line.width()
+        };
+        self.waiting.push(Waiting {
+            elem,
+            link: self.link,
+            x,
+            y: self.cx.y + self.cx.margin,
+        });
+    }
+
+    /// How far `position: relative` moves a box.
+    pub fn offset(&self, style: &Style) -> (f32, f32) {
+        if style.position != Position::Relative {
+            return (0.0, 0.0);
+        }
+        let inset = style.rare().inset;
+        let side = |start: Size, end: Size, base: Option<f32>| {
+            let resolve = |size: Size| match base {
+                Some(base) => size.resolve(base),
+                None => size.px(),
+            };
+            resolve(start)
+                .or_else(|| resolve(end).map(|end| -end))
+                .unwrap_or(0.0)
+        };
+        (
+            side(inset.left, inset.right, Some(self.cx.width)),
+            side(inset.top, inset.bottom, self.cx.height),
+        )
+    }
+
+    /// Last step for a box whose size is known: places the absolute boxes inside it,
+    /// moves it if it is relative, and puts it above its neighbours if needed.
+    pub fn finish_box(&mut self, elem: Elem<'a>, from: crate::flow::Mark, rect: Rect) {
+        let style = elem.style;
+        if style.is_positioned() && self.waiting.len() > from.waiting {
+            let border = style.border;
+            let area = Rect {
+                x: rect.x + border.left,
+                y: rect.y + border.top,
+                width: (rect.width - across(border)).max(0.0),
+                height: (rect.height - along(border)).max(0.0),
+            };
+            self.place_waiting(from.waiting, area, false);
+        }
+        let (dx, dy) = self.offset(style);
+        self.shift(from, self.mark(), dx, dy);
+        let end = self.page.items.len();
+        if let Some(level) = level(style)
+            && end > from.items
+        {
+            self.layers.push(Layer {
+                start: from.items,
+                end,
+                head: crate::flow::fill_count(style),
+                level,
+            });
+        }
+    }
+
+    /// Places the boxes that waited for a containing block with this padding box.
+    /// `fixed` boxes wait for the window, so only `last` places them.
+    pub fn place_waiting(&mut self, from: usize, area: Rect, last: bool) {
+        for waiting in self.waiting.split_off(from) {
+            if waiting.elem.style.position == Position::Fixed && !last {
+                self.waiting.push(waiting);
+            } else {
+                self.place_absolute(waiting, area);
+            }
+        }
+    }
+
+    fn place_absolute(&mut self, waiting: Waiting<'a>, area: Rect) {
+        let elem = waiting.elem;
+        let style = elem.style;
+        // Percentages refer to the containing block.
+        let context = Context::new(
+            area.x,
+            area.y,
+            area.width,
+            Some(area.height),
+            elem.line_style(),
+        );
+        let outer = std::mem::replace(&mut self.cx, context);
+        let link = std::mem::replace(&mut self.link, waiting.link);
+        self.enter_link(elem);
+
+        let inset = style.rare().inset;
+        let inset = Edges {
+            top: inset.top.resolve(area.height),
+            right: inset.right.resolve(area.width),
+            bottom: inset.bottom.resolve(area.height),
+            left: inset.left.resolve(area.width),
+        };
+        let margin = margins(style, area.width);
+        let free = area.width - inset.left.unwrap_or(0.0) - inset.right.unwrap_or(0.0);
+        let free = free - across(margin);
+        let shrink = inset.left.is_none() || inset.right.is_none();
+        let width = self.used_width(elem, free, shrink);
+        let x = match (inset.left, inset.right) {
+            (Some(left), right) => {
+                let rest = if right.is_some() { free - width } else { 0.0 };
+                let push = match (style.margin.left, style.margin.right) {
+                    (Size::Auto, Size::Auto) => rest.max(0.0) / 2.0,
+                    (Size::Auto, _) => rest.max(0.0),
+                    _ => 0.0,
+                };
+                area.x + left + margin.left + push
+            }
+            (None, Some(right)) => area.x + area.width - right - margin.right - width,
+            (None, None) => waiting.x + margin.left,
+        };
+
+        let room = inset
+            .top
+            .zip(inset.bottom)
+            .map(|(top, bottom)| (area.height - top - bottom - along(margin)).max(0.0));
+        let height = room.filter(|_| style.height == Size::Auto && self.picture(elem).is_none());
+        let mut placed = self.boxed(elem, x, 0.0, width, height);
+        let y = match (inset.top, inset.bottom) {
+            (Some(top), _) => {
+                let rest = room.map_or(0.0, |room| (room - placed.rect.height).max(0.0));
+                let center = style.margin.top == Size::Auto && style.margin.bottom == Size::Auto;
+                area.y + top + margin.top + if center { rest / 2.0 } else { 0.0 }
+            }
+            (None, Some(bottom)) => {
+                area.y + area.height - bottom - margin.bottom - placed.rect.height
+            }
+            (None, None) => waiting.y + margin.top,
+        };
+        self.move_box(&mut placed, 0.0, y);
+        self.link = link;
+        self.cx = outer;
+    }
+}

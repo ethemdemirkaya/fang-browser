@@ -469,3 +469,149 @@ fn shows_text_for_missing_pictures() {
     assert_eq!(texts(&found), []);
     assert_eq!(found.links.len(), 1);
 }
+
+const FLOATS: &str = "b{float:left; width:100px; height:30px; background:red} \
+    b.r{float:right} p{margin:0; font-size:8px; line-height:10px} .c{clear:both}";
+
+#[test]
+fn flows_text_around_floats() {
+    let html = format!("<b></b><b class=r></b><p>{}", "word ".repeat(100));
+    let found = page(&html, FLOATS);
+    assert_eq!((fills(&found)[0].x, fills(&found)[1].x), (0.0, 300.0));
+    let lines = texts(&found);
+    // Three lines fit beside the floats, the others use the full width.
+    assert!(lines[..3].iter().all(|line| line.1 == 100.0));
+    assert!(lines[3..].iter().all(|line| line.1 == 0.0));
+    assert!(lines[3].0.len() > lines[2].0.len() + 10);
+}
+
+#[test]
+fn stacks_and_clears_floats() {
+    let found = page(&"<b></b>".repeat(5), FLOATS);
+    let places: Vec<_> = fills(&found).iter().map(|rect| (rect.x, rect.y)).collect();
+    assert_eq!(places[3..], [(300.0, 0.0), (0.0, 30.0)]);
+    assert_eq!(found.height, 60.0);
+    let found = page("<b></b><p>x<p class=c>y", FLOATS);
+    assert_eq!(find(&found, "x").0, 100.0);
+    assert_eq!(find(&found, "y").0, 0.0);
+    assert!(find(&found, "y").1 > 30.0);
+    let html = "<b></b>x<br clear=all><p>y";
+    assert!(find(&page(html, FLOATS), "y").1 > 30.0);
+}
+
+#[test]
+fn contains_floats_only_in_their_own_context() {
+    let height = |css: &str| {
+        let css = format!("{FLOATS} div{{border-bottom:1px solid}} {css}");
+        fills(&page("<div><b></b></div>", &css))
+            .iter()
+            .find(|rect| rect.height == 1.0)
+            .unwrap()
+            .y
+    };
+    assert_eq!(height(""), 0.0);
+    assert_eq!(height("div{overflow:hidden}"), 30.0);
+    assert_eq!(height("div{display:flow-root}"), 30.0);
+    assert_eq!(
+        height("div::after{content:''; display:block; clear:both}"),
+        30.0
+    );
+}
+
+#[test]
+fn puts_blocks_beside_floats() {
+    let css = format!("{FLOATS} div{{overflow:hidden; background:blue}}");
+    let place = |html: &str| {
+        let found = fills(&page(html, &css));
+        // Floats are painted after the backgrounds of blocks.
+        (found[0].x, found[0].y, found[0].width)
+    };
+    assert_eq!(place("<b></b><div>a</div>"), (100.0, 0.0, 300.0));
+    let html = "<b></b><div style='width:350px'>a</div>";
+    assert_eq!(place(html), (0.0, 30.0, 350.0));
+}
+
+#[test]
+fn moves_floats_below_a_full_line() {
+    let html = format!("<p>{}<b></b> more", "x".repeat(98));
+    let found = page(&html, FLOATS);
+    assert_eq!(fills(&found)[0].y, 10.0);
+    assert_eq!(find(&found, "more").0, 100.0);
+}
+
+#[test]
+fn survives_many_floats() {
+    page(&"<b>x</b> word ".repeat(3000), FLOATS);
+    page(
+        &"<b>x".repeat(300),
+        "b{float:left; margin:-5px; width:200%}",
+    );
+    page("<b>x</b>word", "b{float:left; width:1e30px; height:1e30px}");
+}
+
+#[test]
+fn moves_relative_boxes() {
+    let css = "p{margin:0; line-height:20px} .r{position:relative; left:10px; top:5px}";
+    let plain = page("<p>a<p>b", css);
+    let moved = page("<p class=r>a<p>b", css);
+    let (before, after) = (find(&plain, "a"), find(&moved, "a"));
+    assert_eq!((after.0, after.1), (before.0 + 10.0, before.1 + 5.0));
+    assert_eq!(find(&moved, "b"), find(&plain, "b"));
+    let moved = page("a<b class=r>b</b>", css);
+    assert_eq!(find(&moved, "b").1, find(&moved, "a").1 + 5.0);
+}
+
+#[test]
+fn places_absolute_boxes() {
+    let place = |css: &str| {
+        let css = format!(
+            "div{{position:relative; margin:50px; padding:10px; height:100px; \
+             border:1px solid}} b{{position:absolute; width:20px; height:20px; \
+             background:red; {css}}}"
+        );
+        let found = page("<div>text<b></b></div>after", &css);
+        let area = *fills(&found).last().unwrap();
+        assert_eq!(find(&found, "after").0, 0.0);
+        (area.x, area.y, area.width, area.height)
+    };
+    // The padding box of the parent starts at 51 and is 298 by 120 pixels.
+    assert_eq!(place("left:0; top:0"), (51.0, 51.0, 20.0, 20.0));
+    assert_eq!(place("right:5px; bottom:5px"), (324.0, 146.0, 20.0, 20.0));
+    let (x, y, ..) = place("left:50%; top:100%");
+    assert_eq!((x, y), (200.0, 171.0));
+    assert_eq!(
+        place("inset:10px; width:auto; height:auto"),
+        (61.0, 61.0, 278.0, 100.0)
+    );
+    let (x, y, ..) = place("inset:0; margin:auto");
+    assert_eq!((x, y), (190.0, 101.0));
+    // Without insets it stays where it would have been.
+    let (x, y, ..) = place("");
+    assert!(x > 70.0 && y == 61.0, "{x} {y}");
+    let (x, y, ..) = place("position:fixed; right:0; bottom:0");
+    assert_eq!((x, y), (380.0, 280.0));
+}
+
+#[test]
+fn stacks_positioned_boxes() {
+    let css = "b{position:absolute; width:9px; height:9px} \
+               .a{background:#000001; z-index:2} .b{background:#000002} \
+               .c{background:#000003; z-index:-1} p{background:#000004; margin:0}";
+    let found = page("<b class=a></b><b class=b></b><b class=c></b><p>x", css);
+    let order: Vec<_> = found
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { color, .. } => Some(color.b),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [3, 4, 2, 1]);
+}
+
+#[test]
+fn moves_absolute_boxes_with_their_cell() {
+    let css = "td{height:100px; vertical-align:bottom} i{position:absolute}";
+    let found = page("<table><td>a<i>b</i></table>", css);
+    assert_eq!(find(&found, "b").1, find(&found, "a").1);
+}
