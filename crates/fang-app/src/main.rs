@@ -51,14 +51,14 @@ fn screenshot(url: &Url, file: &str) -> Result<(), Box<dyn Error>> {
         width: width as f32,
         height: height as f32,
     };
-    let mut loaded = page::load(url, None, &mut |_| {});
+    let mut loaded = page::load(url, None, page::Reload::Nothing, &mut |_| {});
     let mut page = loaded.layout(&fonts, viewport);
     // New pictures can move others into view, so look twice.
     for _ in 0..2 {
         let wanted = loaded.pictures.wanted(&page, 0.0, viewport.height);
         let mut files = Vec::new();
         let (loader, cancel) = (loader::Loader::shared(), loaded.cancel());
-        pictures::download(loader, wanted, &loaded.url, cancel, |group| {
+        pictures::download(loader, wanted, &loaded.url, cancel, loaded.files, |group| {
             files.extend(group);
         });
         loaded.pictures.add(files);

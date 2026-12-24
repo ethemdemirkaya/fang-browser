@@ -6,7 +6,7 @@ use data_url::DataUrl;
 use fang_dom::{Document, NodeId};
 use fang_image::{Image, ImageCache, Limits};
 use fang_layout::{Images, Item, Page};
-use fang_net::{Cancel, Kind, Url};
+use fang_net::{CacheMode, Cancel, Kind, Url};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -154,6 +154,7 @@ pub fn download(
     urls: Vec<Url>,
     top: &Url,
     cancel: &Cancel,
+    cache: CacheMode,
     mut ready: impl FnMut(Files),
 ) {
     let threads = urls.len().min(DOWNLOADS);
@@ -167,7 +168,7 @@ pub fn download(
                 while !cancel.is_cancelled()
                     && let Some(url) = next()
                 {
-                    let response = loader.resource(Kind::Image, url.clone(), top, cancel);
+                    let response = loader.resource(Kind::Image, url.clone(), top, cancel, cache);
                     if let Ok(response) = response
                         && response.status == 200
                     {

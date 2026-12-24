@@ -1,7 +1,7 @@
 //! Connects the network client with the shields.
 
 use fang_net::{
-    Cancel, Client, Config, Error, Guard, Kind, Partial, Request, Response, Url, Verdict,
+    CacheMode, Cancel, Client, Config, Error, Guard, Kind, Partial, Request, Response, Url, Verdict,
 };
 use fang_shields::{Decision, LISTS, Shields};
 use std::path::Path;
@@ -90,12 +90,14 @@ impl Loader {
         &self,
         url: &Url,
         from: Option<&Url>,
+        cache: CacheMode,
         watch: &mut dyn FnMut(Partial),
     ) -> Result<Response, Error> {
-        let request = match from {
+        let mut request = match from {
             Some(from) => Request::link(url.clone(), from),
             None => Request::page(url.clone()),
         };
+        request.cache = cache;
         self.shields.start_page(url);
         let result = self.client.send_watched(&request, watch);
         match result {
@@ -121,8 +123,10 @@ impl Loader {
         url: Url,
         top: &Url,
         cancel: &Cancel,
+        cache: CacheMode,
     ) -> Result<Response, Error> {
         self.client.send(&Request {
+            cache,
             cancel: cancel.clone(),
             ..Request::resource(kind, url, top)
         })
@@ -159,7 +163,7 @@ impl Loader {
             let url = Url::parse(list.url).map_err(|error| error.to_string())?;
             let request = Request {
                 credentials: false,
-                cache: fang_net::CacheMode::Off,
+                cache: CacheMode::Off,
                 ..Request::page(url)
             };
             let response = self

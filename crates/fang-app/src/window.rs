@@ -1,5 +1,5 @@
 use crate::loader::Loader;
-use crate::page::{Loaded, load};
+use crate::page::{Loaded, Reload, load};
 use crate::pictures::{Files, download};
 use crate::strings::strings;
 use crate::tabs::{Tabs, shown_address, typed_address};
@@ -209,7 +209,7 @@ impl App {
     }
 
     /// Starts loading the address of a tab.
-    fn load(&mut self, index: usize) {
+    fn load(&mut self, index: usize, reload: Reload) {
         self.requests += 1;
         let request = self.requests;
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -226,14 +226,14 @@ impl App {
             let mut show = |loaded| {
                 let _ = proxy.send_event(Finished::Page(request, Box::new(loaded)));
             };
-            let whole = load(&url, from.as_ref(), &mut show);
+            let whole = load(&url, from.as_ref(), reload, &mut show);
             show(whole);
         });
         self.sync();
     }
 
-    fn load_current(&mut self) {
-        self.load(self.tabs.active());
+    fn load_current(&mut self, reload: Reload) {
+        self.load(self.tabs.active(), reload);
     }
 
     /// Opens an address in this tab. `from` is the page with the link, if there was one.
@@ -242,12 +242,12 @@ impl App {
         tab.from = from;
         tab.go(url);
         self.stop_editing();
-        self.load_current();
+        self.load_current(Reload::Nothing);
     }
 
     fn travel(&mut self, forward: bool) {
         if self.tabs.current_mut().travel(forward) {
-            self.load_current();
+            self.load_current(Reload::Nothing);
         }
     }
 
@@ -284,9 +284,10 @@ impl App {
             return;
         }
         let (top, cancel) = (loaded.url.clone(), loaded.cancel().clone());
+        let cache = loaded.files;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            download(Loader::shared(), urls, &top, &cancel, |files| {
+            download(Loader::shared(), urls, &top, &cancel, cache, |files| {
                 let _ = proxy.send_event(Finished::Pictures(id, files));
             });
         });
@@ -340,11 +341,11 @@ impl App {
             Action::ReopenTab => {
                 if let Some(index) = self.tabs.reopen() {
                     self.shown_tab_changed();
-                    self.load(index);
+                    self.load(index, Reload::Nothing);
                 }
             }
             Action::CloseTab => self.close_tab(self.tabs.active(), events),
-            Action::Reload => self.load_current(),
+            Action::Reload => self.load_current(Reload::Page),
             Action::ZoomIn => {
                 self.tabs.current_mut().step_zoom(true);
                 self.relayout();
@@ -489,7 +490,7 @@ impl App {
             Some(Hit::Reload) => {
                 // While loading, this button stops.
                 if self.tabs.current_mut().request.take().is_none() {
-                    self.load_current();
+                    self.load_current(Reload::Page);
                 }
                 self.redraw();
             }
@@ -564,7 +565,7 @@ impl App {
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.from = from;
             }
-            self.load(index);
+            self.load(index, Reload::Nothing);
         } else {
             self.go(url, from);
         }
@@ -635,7 +636,8 @@ impl App {
         match key.as_ref() {
             Key::Named(NamedKey::ArrowLeft) if alt => self.travel(false),
             Key::Named(NamedKey::ArrowRight) if alt => self.travel(true),
-            Key::Named(NamedKey::F5) => self.load_current(),
+            Key::Named(NamedKey::F5) if shift => self.load_current(Reload::Everything),
+            Key::Named(NamedKey::F5) => self.load_current(Reload::Page),
             Key::Named(NamedKey::F6) => self.start_editing(),
             Key::Named(NamedKey::Tab) if control => {
                 self.tabs.step(!shift);
@@ -646,6 +648,7 @@ impl App {
                 "t" if shift => self.act(Action::ReopenTab, events),
                 "t" => self.act(Action::NewTab, events),
                 "w" => self.act(Action::CloseTab, events),
+                "r" if shift => self.load_current(Reload::Everything),
                 "r" => self.act(Action::Reload, events),
                 "l" => self.start_editing(),
                 "+" | "=" => self.act(Action::ZoomIn, events),
@@ -856,7 +859,7 @@ impl App {
         window.set_ime_allowed(true);
         self.window = Some(window);
         self.shown_tab_changed();
-        self.load_current();
+        self.load_current(Reload::Nothing);
         Ok(())
     }
 }

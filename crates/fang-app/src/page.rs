@@ -7,7 +7,7 @@ use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use fang_css::{Styles, Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_layout::Page;
-use fang_net::{Cancel, Kind, Response, Url};
+use fang_net::{CacheMode, Cancel, Kind, Response, Url};
 use fang_text::Fonts;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -31,6 +31,8 @@ pub struct Loaded {
     doc: Document,
     css: Vec<String>,
     pub pictures: Pictures,
+    /// How the files that belong to the page are loaded.
+    pub files: CacheMode,
     /// Kept while pictures arrive, because finding the styles is the slowest part.
     styles: Option<(Viewport, Styles)>,
     downloads: Downloads,
@@ -46,10 +48,35 @@ impl Drop for Downloads {
     }
 }
 
+/// How much of a page has to be new from the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reload {
+    Nothing,
+    Page,
+    /// With style sheets and pictures.
+    Everything,
+}
+
+impl Reload {
+    fn page(self) -> CacheMode {
+        match self {
+            Self::Nothing => CacheMode::Default,
+            Self::Page | Self::Everything => CacheMode::Reload,
+        }
+    }
+
+    fn files(self) -> CacheMode {
+        match self {
+            Self::Nothing | Self::Page => CacheMode::Default,
+            Self::Everything => CacheMode::Reload,
+        }
+    }
+}
+
 /// Loads a page. Failures become a page that explains the problem. `show` gets the page so
 /// far, as soon as there is something to see and its style sheets are there.
-pub fn load(url: &Url, from: Option<&Url>, show: &mut dyn FnMut(Loaded)) -> Loaded {
-    load_with(Loader::shared(), url, from, show)
+pub fn load(url: &Url, from: Option<&Url>, reload: Reload, show: &mut dyn FnMut(Loaded)) -> Loaded {
+    load_with(Loader::shared(), url, from, reload, show)
 }
 
 /// What the threads that load a page tell the one that puts it together.
@@ -69,6 +96,7 @@ fn load_with(
     loader: &Loader,
     url: &Url,
     from: Option<&Url>,
+    reload: Reload,
     show: &mut dyn FnMut(Loaded),
 ) -> Loaded {
     let (send, news) = mpsc::channel();
@@ -76,7 +104,7 @@ fn load_with(
         let sender = send.clone();
         scope.spawn(move || {
             let mut sent = 0;
-            let result = loader.page(url, from, &mut |partial| {
+            let result = loader.page(url, from, reload.page(), &mut |partial| {
                 if partial.body.len() < sent {
                     sent = 0;
                 }
@@ -96,6 +124,7 @@ fn load_with(
             scope,
             send,
             files: HashMap::new(),
+            cache: reload.files(),
         };
         assemble(sheets, &news, url, show)
     })
@@ -279,6 +308,7 @@ impl Draft {
         Loaded {
             pictures: Pictures::find(&self.doc, &self.base),
             complete: self.complete,
+            files: sheets.cache,
             ..with_css(self.url, self.base, self.doc, css)
         }
     }
@@ -302,6 +332,7 @@ fn with_css(url: Url, base: Url, doc: Document, css: Vec<String>) -> Loaded {
         doc,
         css,
         pictures: Pictures::none(),
+        files: CacheMode::Default,
         styles: None,
         downloads: Downloads::default(),
     }
@@ -345,6 +376,7 @@ struct Sheets<'scope, 'env> {
     send: mpsc::Sender<News>,
     /// `None` while a file is loading, `Some(None)` if that failed.
     files: HashMap<Url, Option<Option<String>>>,
+    cache: CacheMode,
 }
 
 impl Sheets<'_, '_> {
@@ -361,10 +393,10 @@ impl Sheets<'_, '_> {
             }
             ready = false;
             self.files.insert(url.clone(), None);
-            let (loader, send) = (self.loader, self.send.clone());
+            let (loader, send, cache) = (self.loader, self.send.clone(), self.cache);
             let (url, page) = (url.clone(), draft.url.clone());
             self.scope.spawn(move || {
-                let css = load_css(loader, url.clone(), &page);
+                let css = load_css(loader, url.clone(), &page, cache);
                 let _ = send.send(News::Sheet(url, css));
             });
         }
@@ -411,9 +443,9 @@ fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
     })
 }
 
-fn load_css(loader: &Loader, url: Url, page: &Url) -> Option<String> {
+fn load_css(loader: &Loader, url: Url, page: &Url, cache: CacheMode) -> Option<String> {
     let response = loader
-        .resource(Kind::Style, url, page, &Cancel::default())
+        .resource(Kind::Style, url, page, &Cancel::default(), cache)
         .ok()?;
     let kind = response.header("content-type").unwrap_or("text/css");
     (response.status == 200 && kind.to_ascii_lowercase().starts_with("text/css"))
@@ -509,6 +541,7 @@ mod tests {
                 scope,
                 send,
                 files: HashMap::new(),
+                cache: CacheMode::Default,
             };
             let url = Url::parse("https://a.test").unwrap();
             assemble(sheets, &news, &url, &mut |_| {})
@@ -547,7 +580,7 @@ mod tests {
         let (go, next) = mpsc::channel();
         let url = serve(&["<title>Işık</title><p>one<p>tw", "o<p>three"], next);
         let mut parts = Vec::new();
-        let whole = load_with(&Loader::new(), &url, None, &mut |part| {
+        let whole = load_with(&Loader::new(), &url, None, Reload::Nothing, &mut |part| {
             parts.push((part.title.clone(), part.doc.text(part.doc.root())));
             assert!(!part.complete);
             // The rest of the page is only sent after this.
@@ -563,7 +596,9 @@ mod tests {
         let (go, next) = mpsc::channel();
         let mut go = Some(go);
         let url = serve(&["<p>one</p>two", "never sent"], next);
-        let whole = load_with(&Loader::new(), &url, None, &mut |_| drop(go.take()));
+        let whole = load_with(&Loader::new(), &url, None, Reload::Nothing, &mut |_| {
+            drop(go.take())
+        });
         assert!(whole.complete && !whole.failed);
         assert_eq!(whole.doc.text(whole.doc.root()), "onetwo");
     }
