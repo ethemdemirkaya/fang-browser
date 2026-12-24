@@ -1,0 +1,13 @@
+[package]
+name = "fang-ui"
+description = "Browser toolbar, tabs and menu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fang-css.workspace = true
+fang-layout.workspace = true
+fang-paint.workspace = true
+fang-text.workspace = true
