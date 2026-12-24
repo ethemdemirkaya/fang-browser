@@ -1,6 +1,5 @@
 use super::*;
 use crate::test::{answer, serve_pieces};
-use fang_text::Fonts;
 use std::net::TcpListener;
 use std::sync::mpsc::Receiver;
 
@@ -28,7 +27,7 @@ fn pipes() -> (
 /// both together in `tests/sandboxed.rs`.
 pub fn thread() -> io::Result<Connection> {
     let (page_reads, to, from, page_writes) = pipes();
-    std::thread::spawn(move || renderer::run(page_reads, page_writes, Fonts::new()));
+    std::thread::spawn(move || renderer::run(page_reads, page_writes));
     Ok(Connection {
         process: None,
         to: Box::new(to),
@@ -286,6 +285,39 @@ fn gets_the_icon_as_pixels_and_only_once() {
 }
 
 #[test]
+fn shows_text_before_its_font_arrives() {
+    let (go, next) = mpsc::channel();
+    let page = b"<style>@font-face{font-family:x;src:url(no.woff2),url(arialbd.ttf)}\
+                 body{margin:0}span{font:50px x;background:#00ff00}</style><span>iiii</span>";
+    let windows = std::env::var_os("SystemRoot").unwrap();
+    let font = std::path::Path::new(&windows).join("Fonts\\arialbd.ttf");
+    let font = std::fs::read(font).unwrap();
+    let head = answer("text/plain", font.len(), b"");
+    let answers = vec![
+        vec![answer("text/html", page.len(), page)],
+        vec![answer("text/html", 9, b"not a font")],
+        vec![head, font],
+    ];
+    let mut test = Test::new(thread, serve_pieces(answers, next));
+    let green = |test: &mut Test| {
+        let pixels = pixels(test.page.as_mut().unwrap(), LOOK);
+        let row = &pixels[45 * SIZE.0 as usize..][..SIZE.0 as usize];
+        row.iter().rposition(|pixel| *pixel == 0x00ff00)
+    };
+    test.complete();
+    let before = green(&mut test).unwrap();
+    assert!(test.page.as_ref().unwrap().waiting > 0);
+    // After the first address failed, the page asks for the second one.
+    go.send(()).unwrap();
+    while test.page.as_ref().unwrap().waiting > 0 {
+        test.events.recv_timeout(LONG).expect("no font");
+        test.page.as_mut().unwrap().update();
+        green(&mut test);
+    }
+    assert!(green(&mut test).unwrap() > before);
+}
+
+#[test]
 fn hides_empty_ad_places() {
     let body = "<style>*{margin:0}p{height:100px}</style>\
                 <p>text<p class='ad-box x'>ad<p id=banner>ad<p class=other>more";
@@ -360,7 +392,7 @@ fn loaded() -> FromPage {
 
 #[test]
 fn ends_pages_that_break_the_rules() {
-    let too_much: [Connect; 6] = [
+    let too_much: [Connect; 7] = [
         // More than one icon.
         || hostile(|to| (0..2).for_each(|_| say(to, &FromPage::Icon(None)))),
         || {
@@ -384,6 +416,14 @@ fn ends_pages_that_break_the_rules() {
                     let url = "ftp://a.test/".into();
                     let kind = Wanted::Image;
                     say(to, &FromPage::Ask { id, kind, url });
+                }
+            })
+        },
+        || {
+            hostile(|to| {
+                for number in 0..=MAX_INSTALLED {
+                    let (name, style) = (number.to_string(), None);
+                    say(to, &FromPage::Font { name, style });
                 }
             })
         },
@@ -457,6 +497,8 @@ fn gives_a_page_only_files_that_it_can_use() {
     };
     let png = b"\x89PNG\r\n\x1a\n";
     let svg = b"<!-- x --><svg></svg>";
+    let ttf = b"\0\x01\0\0\0\x01\0\x10\0\0\0\0head\0\0\0\0\0\0\0\x1c\0\0\0\x01!";
+    let woff = b"wOF2\0\x01\0\0\0\0\0\x0c";
     let secret = b"<!-- mail --><html><svg></svg>secret";
     for (wanted, kind, status, body, may) in [
         (Wanted::Image, Some("text/plain"), 200, &png[..], true),
@@ -477,6 +519,15 @@ fn gives_a_page_only_files_that_it_can_use() {
         (Wanted::Style, None, 200, b"p{}", true),
         (Wanted::Style, Some("text/html"), 200, secret, false),
         (Wanted::Style, Some("application/json"), 200, b"{}", false),
+        (Wanted::Font, Some("text/plain"), 200, ttf, true),
+        (Wanted::Font, None, 200, woff, true),
+        (Wanted::Font, Some("font/ttf"), 200, &ttf[..28], false),
+        (Wanted::Font, Some("font/woff2"), 200, &woff[..11], false),
+        (Wanted::Font, Some("font/woff2"), 200, b"wOF2 secret", false),
+        (Wanted::Font, Some("font/ttf"), 200, b"OTTO", false),
+        (Wanted::Font, Some("font/ttf"), 200, b"true secret", false),
+        (Wanted::Font, Some("font/woff2"), 200, secret, false),
+        (Wanted::Font, Some("font/woff2"), 403, woff, false),
     ] {
         let found = may_have(wanted, &response(kind, status, body));
         assert_eq!(found, may, "{wanted:?} {kind:?} {status}");

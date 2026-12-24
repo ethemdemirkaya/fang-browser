@@ -5,6 +5,7 @@
 
 use crate::content::{Assembly, Content, Step};
 use crate::find::{self, Match};
+use crate::fonts::finder;
 use data_url::DataUrl;
 use fang_css::Viewport;
 use fang_image::Limits;
@@ -14,13 +15,14 @@ use fang_sandbox::message::{
     Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::{Canvas, lock_down, pipes};
-use fang_text::Fonts;
+use fang_text::{Fonts, unpack};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Pictures that arrive within this time are shown together, because each new size can
+/// Pictures and fonts that arrive within this time are shown together, because each new size can
 /// move the whole page.
 const GATHER: Duration = Duration::from_millis(200);
 
@@ -35,27 +37,34 @@ const ICON_LIMITS: Limits = Limits {
 /// Runs as a page process. `read` and `write` are the arguments of `fang_sandbox::start`.
 pub fn main(read: &str, write: &str, locked: bool) -> io::Result<()> {
     let (from, to) = pipes(read, write).ok_or(io::ErrorKind::InvalidInput)?;
-    let fonts = Fonts::new();
-    fonts.open_all();
     if locked {
         lock_down()?;
     }
-    run(from, to, fonts)
+    run(from, to)
 }
 
 /// Serves until the browser process closes the pipe.
-pub fn run(from: impl Read + Send + 'static, to: impl Write, fonts: Fonts) -> io::Result<()> {
+pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Result<()> {
     let (send, messages) = mpsc::channel();
+    let (send_font, fonts) = mpsc::channel();
     // Reads all the time, so the browser process never has to wait for a busy page.
     std::thread::spawn(move || {
         let mut from = BufReader::new(from);
-        while let Ok(message) = ToPage::receive(&mut from)
-            && send.send(message).is_ok()
-        {}
+        while let Ok(message) = ToPage::receive(&mut from) {
+            let sent = match message {
+                // The page is waiting for this one in the middle of its work.
+                ToPage::Font(font) => send_font.send(font).is_ok(),
+                message => send.send(message).is_ok(),
+            };
+            if !sent {
+                return;
+            }
+        }
     });
+    let to = Arc::new(Mutex::new(to));
     let mut page = Renderer {
+        fonts: Fonts::asking(finder(to.clone(), fonts)),
         to,
-        fonts,
         assembly: None,
         content: None,
         layout: None,
@@ -71,6 +80,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write, fonts: Fonts) -> io
         asked: HashMap::new(),
         next_id: 0,
         files: Vec::new(),
+        new_fonts: Vec::new(),
         gather: None,
     };
     page.tell(&FromPage::Hello { version: VERSION })?;
@@ -93,7 +103,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write, fonts: Fonts) -> io
 }
 
 struct Renderer<W> {
-    to: W,
+    to: Arc<Mutex<W>>,
     fonts: Fonts,
     assembly: Option<Assembly>,
     content: Option<Box<Content>>,
@@ -112,8 +122,10 @@ struct Renderer<W> {
     /// Files that were asked for, by number.
     asked: HashMap<u32, (Wanted, Url)>,
     next_id: u32,
-    /// Pictures that are not on the page yet, and when they will be.
+    /// Pictures and fonts that are not on the page yet, and when they will be. Fonts without
+    /// bytes failed.
     files: Vec<(Url, Vec<u8>)>,
+    new_fonts: Vec<(Url, Option<Vec<u8>>)>,
     gather: Option<Instant>,
 }
 
@@ -136,7 +148,7 @@ fn viewport(look: &Look) -> Viewport {
 
 impl<W: Write> Renderer<W> {
     fn tell(&mut self, message: &FromPage) -> io::Result<()> {
-        message.send(&mut self.to)
+        message.send(&mut *self.to.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn take(&mut self, message: ToPage) -> io::Result<()> {
@@ -172,12 +184,11 @@ impl<W: Write> Renderer<W> {
                 }
                 Some((Wanted::Image, url)) => {
                     self.files.extend(body.map(|bytes| (url, bytes)));
-                    let now = Instant::now();
-                    if self.loading_pictures() == 0 {
-                        self.gather = Some(now);
-                    } else {
-                        self.gather.get_or_insert(now + GATHER);
-                    }
+                    self.gather();
+                }
+                Some((Wanted::Font, url)) => {
+                    self.new_fonts.push((url, body.and_then(unpack)));
+                    self.gather();
                 }
                 Some((Wanted::Icon, _)) => {
                     let icon = body.and_then(|bytes| icon(&bytes));
@@ -212,11 +223,14 @@ impl<W: Write> Renderer<W> {
                     old: true,
                 });
             }
+            // Goes to the finder of the fonts instead.
+            ToPage::Font(_) => {}
             ToPage::Rest => {
                 self.find = None;
                 self.canvas = None;
                 self.layout = None;
                 self.painted = None;
+                self.fonts.rest();
                 if let Some(content) = &mut self.content {
                     content.rest();
                 }
@@ -225,9 +239,19 @@ impl<W: Write> Renderer<W> {
         Ok(())
     }
 
-    fn loading_pictures(&self) -> usize {
-        let images = |(kind, _): &&(Wanted, Url)| *kind == Wanted::Image;
-        self.asked.values().filter(images).count()
+    /// Pictures and fonts on their way.
+    fn loading(&self) -> usize {
+        let on_page = |(kind, _): &&(Wanted, Url)| matches!(kind, Wanted::Image | Wanted::Font);
+        self.asked.values().filter(on_page).count()
+    }
+
+    fn gather(&mut self) {
+        let now = Instant::now();
+        if self.loading() == 0 {
+            self.gather = Some(now);
+        } else {
+            self.gather.get_or_insert(now + GATHER);
+        }
     }
 
     /// Does everything that is due, and returns when there is more to do.
@@ -238,6 +262,9 @@ impl<W: Write> Renderer<W> {
                 self.gather = None;
                 if let Some(content) = &mut self.content {
                     content.pictures.add(self.files.drain(..));
+                    for (url, font) in self.new_fonts.drain(..) {
+                        content.web_fonts.add(url.as_str(), font);
+                    }
                 }
                 self.layout = None;
                 self.painted = None;
@@ -306,11 +333,21 @@ impl<W: Write> Renderer<W> {
                 let file = DataUrl::process(url.as_str()).ok();
                 let bytes = file.and_then(|file| Some(file.decode_to_vec().ok()?.0));
                 let icon = bytes.and_then(|bytes| self::icon(&bytes));
-                self.tell(&FromPage::Icon(icon))
+                self.tell(&FromPage::Icon(icon))?;
             }
-            Some(url) => self.ask(Wanted::Icon, url),
-            None => Ok(()),
+            Some(url) => self.ask(Wanted::Icon, url)?,
+            None => {}
         }
+        self.ask_fonts()
+    }
+
+    /// Asks for the fonts that the last layout missed. The text is already there in others.
+    fn ask_fonts(&mut self) -> io::Result<()> {
+        let missing = self.content.as_mut().map(|new| &mut new.missing_fonts);
+        for url in missing.map(std::mem::take).unwrap_or_default() {
+            self.ask(Wanted::Font, url)?;
+        }
+        Ok(())
     }
 
     fn ask(&mut self, kind: Wanted, url: Url) -> io::Result<()> {
@@ -332,13 +369,14 @@ impl<W: Write> Renderer<W> {
         Ok(())
     }
 
-    fn lay_out(&mut self) {
+    fn lay_out(&mut self) -> io::Result<()> {
         if self.layout.is_none()
             && let Some(content) = &mut self.content
         {
             self.layout = Some(content.layout(&self.fonts, self.viewport));
             self.find.iter_mut().for_each(|find| find.old = true);
         }
+        self.ask_fonts()
     }
 
     /// Looks for the text to mark, if the page or the text changed.
@@ -347,15 +385,18 @@ impl<W: Write> Renderer<W> {
         if self.find.is_none() {
             return Ok(());
         }
-        self.lay_out();
-        let (Some(find), Some(layout)) = (&mut self.find, &self.layout) else {
+        self.lay_out()?;
+        let (Some(find), Some(layout), Some(content)) =
+            (&mut self.find, &self.layout, &self.content)
+        else {
             return Ok(());
         };
         if !std::mem::take(&mut find.old) {
             return Ok(());
         }
-        find.matches = find::search(layout, &self.fonts, &find.text, find.match_case);
-        let place = |found: &Match| find::place(layout, &self.fonts, *found);
+        let fonts = &self.fonts.with(&content.web_fonts);
+        find.matches = find::search(layout, fonts, &find.text, find.match_case);
+        let place = |found: &Match| find::place(layout, fonts, *found);
         let at = match find.go {
             Go::From(height) => {
                 let below = |found| place(found).is_some_and(|area| area.y >= height);
@@ -381,7 +422,7 @@ impl<W: Write> Renderer<W> {
             self.layout = None;
             self.painted = None;
         }
-        self.lay_out();
+        self.lay_out()?;
         self.search()?;
         let (Some(content), Some(layout)) = (&mut self.content, &self.layout) else {
             return Ok(());
@@ -400,7 +441,7 @@ impl<W: Write> Renderer<W> {
                 width,
                 height,
             };
-            let (fonts, scale) = (&self.fonts, look.scale);
+            let (fonts, scale) = (&self.fonts.with(&content.web_fonts), look.scale);
             fang_paint::paint(layout, fonts, &content.pictures, scroll, scale, &mut canvas);
             if let Some(find) = &self.find
                 && let Go::To(at) = find.go
@@ -421,7 +462,7 @@ impl<W: Write> Renderer<W> {
         for url in content.pictures.wanted(layout, scroll, look.height) {
             self.ask(Wanted::Image, url)?;
         }
-        let waiting = self.loading_pictures() + usize::from(self.gather.is_some());
+        let waiting = self.loading() + usize::from(self.gather.is_some());
         self.tell(&FromPage::Shown {
             number,
             painted: new,

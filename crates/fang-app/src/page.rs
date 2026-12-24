@@ -5,6 +5,7 @@
 //! hostile. The address of the page and all rights come from this side, never from a message.
 
 use crate::content::{is_html, mime};
+use crate::fonts::{self, MAX_DOWNLOADS, MAX_INSTALLED};
 use crate::loader::Loader;
 use crate::pictures::MAX_PICTURES;
 use crate::renderer;
@@ -24,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// A page process may not ask for more. Honest ones stop earlier.
-const MAX_FILES: usize = MAX_PICTURES + 100;
+const MAX_FILES: usize = MAX_PICTURES + MAX_DOWNLOADS + 100;
 const MAX_NAMES: usize = 64;
 const DOWNLOADS: usize = 6;
 /// A page that does not answer for so long probably never will.
@@ -464,6 +465,7 @@ fn serve(
         asked: 0,
         names: 0,
         icons,
+        fonts: 0,
         queue: Arc::default(),
     };
     while let Ok(message) = FromPage::receive(&mut from)
@@ -504,6 +506,7 @@ struct Files {
     asked: usize,
     names: usize,
     icons: Icons,
+    fonts: usize,
     queue: Arc<Mutex<Queue>>,
 }
 
@@ -589,6 +592,14 @@ impl Files {
                     self.link.change(|state| state.icon = Some(icon));
                 }
             }
+            FromPage::Font { name, style } => {
+                self.fonts += 1;
+                if self.fonts > MAX_INSTALLED {
+                    return None;
+                }
+                let font = fonts::open(name, style, self.link.process.get());
+                write(&self.to, &ToPage::Font(font)).ok()?;
+            }
         }
         Some(())
     }
@@ -635,6 +646,7 @@ fn fetch(
         Wanted::Style => loader.resource(Kind::Style, url, top, cancel, cache),
         Wanted::Image => loader.resource(Kind::Image, url, top, cancel, cache),
         Wanted::Icon => loader.icon(url, top, cancel, cache),
+        Wanted::Font => loader.resource(Kind::Font, url, top, cancel, cache),
     };
     let response = response.ok()?;
     may_have(kind, &response).then(|| {
@@ -655,6 +667,7 @@ fn may_have(kind: Wanted, response: &Response) -> bool {
                 Some(Format::Svg) => mime.is_some_and(|mime| mime == "image/svg+xml"),
                 format => format.is_some(),
             },
+            Wanted::Font => fang_text::is_font(&response.body),
         }
 }
 
@@ -669,7 +682,7 @@ pub struct Loaded {
     pub height: f32,
     /// The link under the mouse.
     pub link: Option<Url>,
-    /// Pictures that the page process is still waiting for.
+    /// Pictures and fonts that the page process is still waiting for.
     pub waiting: u32,
     pub found: Found,
     /// Comes once, after the page is complete.

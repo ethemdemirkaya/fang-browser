@@ -2,7 +2,8 @@
 //! needs them, and the text is shown in another font until they arrive.
 
 use crate::face::{Source, unique};
-use crate::installed::{Installed, distance};
+use crate::installed::Installed;
+use crate::library::distance;
 use fang_css::{FontFace, FontSource};
 use read_fonts::model::Blob;
 use std::error::Error;
@@ -176,6 +177,29 @@ impl WebFonts {
             State::Ready(source) => Some(source.clone()),
             _ => None,
         }
+    }
+}
+
+/// Whether a downloaded file begins like a font. Pages may not read other files as "fonts".
+pub fn is_font(file: &[u8]) -> bool {
+    let Some((kind, rest)) = file.split_first_chunk::<4>() else {
+        return false;
+    };
+    match kind {
+        // The length of the whole file comes after the type of the font inside.
+        b"wOF2" | b"wOFF" => rest.get(4..8) == Some(&(file.len() as u32).to_be_bytes()),
+        // The number of tables, 6 bytes later the first one: name, checksum, place, length.
+        [0, 1, 0, 0] | b"OTTO" => {
+            let (Some(count), Some(table)) = (rest.get(..2), rest.get(8..24)) else {
+                return false;
+            };
+            let number = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|i| table[at + i]));
+            let end = u64::from(number(8)) + u64::from(number(12));
+            (1..=100).contains(&u16::from_be_bytes([count[0], count[1]]))
+                && table[..4].iter().all(|byte| matches!(byte, b' '..=b'~'))
+                && end <= file.len() as u64
+        }
+        _ => false,
     }
 }
 

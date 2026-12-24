@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -19,6 +19,8 @@ pub const MAX_TITLE: usize = 4 << 10;
 const MAX_KIND: usize = 1 << 10;
 /// Text to find in the page.
 pub const MAX_FIND: usize = 4 << 10;
+/// Name of an installed font.
+pub const MAX_FONT_NAME: usize = 256;
 /// Larger windows than any screen are refused. This also limits the shared memory.
 pub const MAX_SIDE: u32 = 16_384;
 
@@ -53,12 +55,23 @@ pub struct FileHandle {
     pub length: u64,
 }
 
+/// An installed font.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontHandle {
+    pub file: FileHandle,
+    /// Place in a file with several fonts.
+    pub index: u32,
+    /// The same for the same font.
+    pub number: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wanted {
     Style,
     Image,
     /// The small picture of the site.
     Icon,
+    Font,
 }
 
 /// The picture of a site as pixels: red, green, blue, alpha, premultiplied.
@@ -126,6 +139,8 @@ pub enum ToPage {
         match_case: bool,
         go: Go,
     },
+    /// The answer to [`FromPage::Font`]. `None` if there is no such font.
+    Font(Option<FontHandle>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -171,6 +186,14 @@ pub enum FromPage {
     /// The picture of the site, or `None` if it has none that can be shown. Comes once, after
     /// the whole document.
     Icon(Option<Icon>),
+    /// Asks for an installed font. The page waits for the answer, so there is only one
+    /// question at a time.
+    Font {
+        /// In lower case. Never a file.
+        name: String,
+        /// Weight and italic if it is the name of a family, and not of a single font.
+        style: Option<(u16, bool)>,
+    },
 }
 
 impl Look {
@@ -290,6 +313,16 @@ impl ToPage {
                     }
                 }
             }
+            Self::Font(font) => {
+                out.u8(8);
+                out.u8(font.is_some().into());
+                if let Some(font) = font {
+                    out.u64(font.file.handle);
+                    out.u64(font.file.length);
+                    out.u32(font.index);
+                    out.u32(font.number);
+                }
+            }
         }
         send(to, out, rest)
     }
@@ -341,6 +374,18 @@ impl ToPage {
                     _ => return Err(Broken::Value),
                 },
             },
+            8 => Self::Font(if from.bool()? {
+                Some(FontHandle {
+                    file: FileHandle {
+                        handle: from.u64()?,
+                        length: from.u64()?,
+                    },
+                    index: from.u32()?,
+                    number: from.u32()?,
+                })
+            } else {
+                None
+            }),
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -423,6 +468,7 @@ impl FromPage {
                     Wanted::Style => 0,
                     Wanted::Image => 1,
                     Wanted::Icon => 2,
+                    Wanted::Font => 3,
                 });
                 out.text(url);
             }
@@ -479,6 +525,15 @@ impl FromPage {
                     out.0.extend(&icon.pixels);
                 }
             }
+            Self::Font { name, style } => {
+                out.u8(8);
+                out.text(name);
+                out.u8(style.is_some().into());
+                if let Some((weight, italic)) = style {
+                    out.u32((*weight).into());
+                    out.u8((*italic).into());
+                }
+            }
         }
         send(to, out, &[])
     }
@@ -499,6 +554,7 @@ impl FromPage {
                     0 => Wanted::Style,
                     1 => Wanted::Image,
                     2 => Wanted::Icon,
+                    3 => Wanted::Font,
                     _ => return Err(Broken::Value),
                 },
                 url: from.text(MAX_URL)?,
@@ -533,6 +589,19 @@ impl FromPage {
             } else {
                 None
             }),
+            8 => Self::Font {
+                name: from.text(MAX_FONT_NAME)?,
+                style: if from.bool()? {
+                    let weight = from.u32()?;
+                    let weight = u16::try_from(weight).map_err(|_| Broken::Value)?;
+                    if !(1..=1000).contains(&weight) {
+                        return Err(Broken::Value);
+                    }
+                    Some((weight, from.bool()?))
+                } else {
+                    None
+                },
+            },
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -597,6 +666,15 @@ mod tests {
                 match_case: false,
                 go: Go::To(7),
             },
+            ToPage::Font(None),
+            ToPage::Font(Some(FontHandle {
+                file: FileHandle {
+                    handle: 0x48,
+                    length: 5 << 32,
+                },
+                index: 3,
+                number: 9,
+            })),
         ]
     }
 
@@ -644,6 +722,19 @@ mod tests {
                 height: 1,
                 pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
             })),
+            FromPage::Ask {
+                id: 3,
+                kind: Wanted::Font,
+                url: "https://a.test/x.woff2".into(),
+            },
+            FromPage::Font {
+                name: "メイリオ".into(),
+                style: Some((350, true)),
+            },
+            FromPage::Font {
+                name: "arial bold".into(),
+                style: None,
+            },
         ]
     }
 
@@ -717,13 +808,22 @@ mod tests {
             out.u8(0);
             assert_eq!(FromPage::parse(&out.0).is_ok(), fits, "{at} of {count}");
         }
+        let font = |length: usize, weight| {
+            let mut bytes = Vec::new();
+            let name = "x".repeat(length);
+            let style = Some((weight, false));
+            FromPage::Font { name, style }.send(&mut bytes).unwrap();
+            FromPage::receive(&mut &bytes[..]).is_ok()
+        };
+        assert!(font(MAX_FONT_NAME, 1000) && font(0, 1));
+        assert!(!font(MAX_FONT_NAME + 1, 400) && !font(1, 0) && !font(1, 1001));
         // Four billion names in a few bytes.
         assert_eq!(
             FromPage::parse(&[2, 0xff, 0xff, 0xff, 0xff]),
             Err(Broken::Short)
         );
         assert_eq!(FromPage::parse(&[4, 0]), Err(Broken::Long));
-        assert_eq!(FromPage::parse(&[8]), Err(Broken::Value));
+        assert_eq!(FromPage::parse(&[99]), Err(Broken::Value));
         assert_eq!(FromPage::parse(&[]), Err(Broken::Short));
         assert_eq!(
             FromPage::parse(&[3, 1, 0, 0, 0, 0xff]),
@@ -800,6 +900,10 @@ mod tests {
                         assert!(height.is_finite() && height >= 0.0);
                     }
                     FromPage::Found { found, .. } => assert!(found.at < found.count.max(1)),
+                    FromPage::Font { name, style } => {
+                        assert!(name.len() <= MAX_FONT_NAME);
+                        assert!(style.is_none_or(|style| (1..=1000).contains(&style.0)));
+                    }
                     _ => {}
                 }
             }

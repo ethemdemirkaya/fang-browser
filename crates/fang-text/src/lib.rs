@@ -5,6 +5,7 @@ pub mod bidi;
 mod color;
 mod face;
 mod installed;
+mod library;
 pub mod lines;
 mod raster;
 mod shape;
@@ -14,6 +15,8 @@ mod tests;
 mod web;
 
 use fang_css::{Color, Family, Lang};
+pub use installed::{Data, Finder, FontFile, Query};
+pub use library::{OpenFont, find_font};
 use raster::Glyphs;
 pub use raster::{Bitmap, Pixels};
 use shape::{Shaper, next_word};
@@ -21,7 +24,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-pub use web::{WebFonts, unpack};
+pub use web::{WebFonts, is_font, unpack};
 
 /// Letters of this size and above are placed on whole pixels. Nobody sees the difference.
 const LARGE: f32 = 32.0;
@@ -107,18 +110,22 @@ impl Default for Fonts {
 
 impl Fonts {
     pub fn new() -> Self {
+        Self::found_by(None)
+    }
+
+    /// For a process that cannot open files itself.
+    pub fn asking(finder: Finder) -> Self {
+        Self::found_by(Some(finder))
+    }
+
+    fn found_by(finder: Option<Finder>) -> Self {
         Self {
             engine: Rc::new(RefCell::new(Engine {
-                shaper: Shaper::new(),
+                shaper: Shaper::new(finder),
                 glyphs: Glyphs::default(),
             })),
             web: None,
         }
-    }
-
-    /// Opens the most used files now. A page process cannot open any later.
-    pub fn open_all(&self) {
-        self.engine.borrow_mut().shaper.installed.open_all();
     }
 
     /// The same fonts together with those of a page.
@@ -181,7 +188,17 @@ impl Fonts {
     /// of the world, and after layout most of them are never seen again. Those that are
     /// visible open their fonts quickly.
     pub fn release(&self) {
-        self.engine.borrow_mut().shaper.release();
+        let shaper = &mut self.engine.borrow_mut().shaper;
+        if shaper.installed.has_many_faces() {
+            shaper.release();
+        }
+    }
+
+    /// Frees everything that can be made again, for a page in the background.
+    pub fn rest(&self) {
+        let engine = &mut *self.engine.borrow_mut();
+        engine.shaper.release();
+        engine.glyphs = Glyphs::default();
     }
 
     pub fn metrics(&self, font: Font) -> Metrics {

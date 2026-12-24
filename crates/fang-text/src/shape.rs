@@ -3,7 +3,7 @@
 
 use crate::Font;
 use crate::face::Face;
-use crate::installed::Installed;
+use crate::installed::{Finder, Installed};
 use crate::stack::Stack;
 use crate::web::WebFonts;
 use fang_css::Lang;
@@ -67,9 +67,9 @@ pub(crate) struct Shaper {
 type Web<'a> = Option<&'a Arc<WebFonts>>;
 
 impl Shaper {
-    pub fn new() -> Self {
+    pub fn new(finder: Option<Finder>) -> Self {
         Self {
-            installed: Installed::new(),
+            installed: Installed::new(finder),
             stacks: Vec::new(),
             widths: Box::new([Known::default(); WIDTHS]),
             shaped: Shaped::default(),
@@ -91,13 +91,11 @@ impl Shaper {
         self.stacks.len() - 1
     }
 
-    /// See [`crate::Fonts::release`]. Known widths stay.
+    /// Closes all fonts. Known widths stay.
     pub fn release(&mut self) {
-        if self.installed.has_many_faces() {
-            self.shaped = Shaped::default();
-            self.stacks.iter_mut().for_each(Stack::release);
-            self.installed.close();
-        }
+        self.shaped = Shaped::default();
+        self.stacks.iter_mut().for_each(Stack::release);
+        self.installed.close();
     }
 
     /// Ascent, descent and line gap in em.

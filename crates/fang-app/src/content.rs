@@ -1,6 +1,7 @@
 //! From the bytes of a page to something that can be painted. Runs in the page process, so
 //! everything that it needs from outside is asked for with messages.
 
+use crate::fonts::{MAX_DOWNLOADS, faces, take_wanted};
 use crate::pictures::Pictures;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use fang_css::{Styles, Stylesheet, Viewport};
@@ -8,8 +9,9 @@ use fang_dom::{Document, NodeId};
 use fang_layout::Page;
 use fang_net::Url;
 use fang_sandbox::message::{FromPage, ICON_SIDE};
-use fang_text::Fonts;
+use fang_text::{Fonts, WebFonts};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Longer addresses with the icon inside are ignored.
@@ -28,8 +30,15 @@ pub struct Content {
     pub icon: Option<Url>,
     base: Url,
     doc: Document,
-    css: Vec<String>,
+    /// Style sheets and their addresses.
+    css: Vec<(String, Url)>,
     pub pictures: Pictures,
+    /// Fonts that the page brings along.
+    pub web_fonts: Arc<WebFonts>,
+    /// Fonts that the layout needs and nobody has asked for yet.
+    pub missing_fonts: Vec<Url>,
+    /// How many more fonts may be downloaded.
+    font_downloads: usize,
     /// Kept while pictures arrive, because finding the styles is the slowest part.
     styles: Option<(Viewport, Styles)>,
 }
@@ -250,9 +259,9 @@ impl Draft {
         let mut css: Vec<_> = self
             .sheets
             .iter()
-            .filter_map(|sheet| sheet.css(files))
+            .filter_map(|sheet| sheet.css(files, &self.base))
             .collect();
-        css.push(hiding);
+        css.push((hiding, self.base.clone()));
         let title = self.doc.find("title").map(|id| self.doc.text(id));
         let title = title.unwrap_or_default();
         Content {
@@ -260,6 +269,9 @@ impl Draft {
             complete: self.complete,
             icon: self.icon,
             pictures: Pictures::find(&self.doc, &self.base),
+            web_fonts: Arc::new(WebFonts::new(Vec::new())),
+            missing_fonts: Vec::new(),
+            font_downloads: MAX_DOWNLOADS,
             base: self.base,
             doc: self.doc,
             css,
@@ -312,16 +324,18 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn css(&self, files: &Files) -> Option<String> {
-        let css = match &self.source {
-            Source::Text(text) => text,
-            Source::Link(url) => files.get(url)?.as_ref()?.as_ref()?,
+    /// The text, and the address that others in it are relative to.
+    fn css(&self, files: &Files, base: &Url) -> Option<(String, Url)> {
+        let (css, base) = match &self.source {
+            Source::Text(text) => (text, base),
+            Source::Link(url) => (files.get(url)?.as_ref()?.as_ref()?, url),
         };
-        Some(if self.media.is_empty() {
+        let css = if self.media.is_empty() {
             css.clone()
         } else {
             format!("@media {} {{\n{css}\n}}", self.media)
-        })
+        };
+        Some((css, base.clone()))
     }
 }
 
@@ -386,19 +400,34 @@ impl Content {
     pub fn layout(&mut self, fonts: &Fonts, viewport: Viewport) -> Page {
         let known = self.styles.take().filter(|(size, _)| *size == viewport);
         let (_, styles) = self.styles.insert(known.unwrap_or_else(|| {
-            let sheets: Vec<_> = self
-                .css
-                .iter()
-                .map(|css| Stylesheet::parse(css, viewport))
-                .collect();
+            let (mut sheets, mut rules) = (Vec::new(), Vec::new());
+            for (css, base) in &self.css {
+                let sheet = Stylesheet::parse(css, viewport);
+                rules.extend(faces(&sheet, base));
+                sheets.push(sheet);
+            }
+            if self.web_fonts.rules() != rules {
+                self.web_fonts = Arc::new(self.web_fonts.update(rules));
+            }
             let styles = fang_css::compute(&self.doc, &sheets, viewport);
             (viewport, styles)
         }));
-        fang_layout::layout_with_images(&self.doc, styles, fonts, viewport, &self.pictures)
+        let fonts = fonts.with(&self.web_fonts);
+        loop {
+            let (doc, pictures) = (&self.doc, &self.pictures);
+            let page = fang_layout::layout_with_images(doc, styles, &fonts, viewport, pictures);
+            let (missing, left) = (&mut self.missing_fonts, &mut self.font_downloads);
+            if !take_wanted(&self.web_fonts, missing, left) {
+                return page;
+            }
+        }
     }
 
-    /// Takes over the pictures from an earlier part of the same page.
+    /// Takes over the pictures and fonts from an earlier part of the same page.
     pub fn replace(&mut self, old: Self) {
+        self.web_fonts = old.web_fonts;
+        self.missing_fonts = old.missing_fonts;
+        self.font_downloads = old.font_downloads;
         self.pictures = old.pictures;
         self.pictures.search(&self.doc, &self.base);
     }
@@ -496,6 +525,28 @@ mod tests {
         let mut new = content("text/html", b"<img src=a><img src=b>");
         new.replace(old);
         assert_eq!(wanted(&mut new), 1);
+    }
+
+    #[test]
+    fn finds_the_fonts_of_a_page() {
+        // The one inside is broken, so the next one is wanted in the same layout.
+        let html = "<style>@font-face{font-family:x;src:url(data:font/ttf;base64,AAEAAA==),url(f)}\
+                    @font-face{font-family:y;src:url(unused)}p{font-family:x}</style><p>text";
+        let mut old = content("text/html", html.as_bytes());
+        let fonts = Fonts::new();
+        assert_eq!(old.layout(&fonts, VIEW).items.len(), 1);
+        assert_eq!(old.missing_fonts.len(), 1);
+        assert_eq!(old.missing_fonts.remove(0).as_str(), "https://a.test/b/f");
+        // It is not asked for again while more of the page arrives.
+        let mut new = content("text/html", html.as_bytes());
+        new.replace(old);
+        new.layout(&fonts, VIEW);
+        assert!(new.missing_fonts.is_empty());
+        let rules = html.replace("base64,AAEAAA==", &"x".repeat(70_000));
+        let rules = rules.replace("url(f)", &format!("url(/{})", "y".repeat(70_000)));
+        let mut long = content("text/html", rules.as_bytes());
+        long.layout(&fonts, VIEW);
+        assert!(long.missing_fonts.is_empty());
     }
 
     #[test]

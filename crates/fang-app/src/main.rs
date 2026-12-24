@@ -11,6 +11,7 @@ mod app;
 mod backdrop;
 mod content;
 mod find;
+mod fonts;
 mod instance;
 mod loader;
 mod memory;

@@ -24,7 +24,8 @@ fn screenshot(options: &[&str], name: &str) -> (png::OutputInfo, Vec<u8>) {
                 ("image/svg+xml", picture)
             } else {
                 let page = "<body style='margin:0;background:#00ff00'>\
-                            <img src=red.svg style='display:block'><p>text ışık \u{2603}";
+                            <img src=red.svg style='display:block'><p>text ışık \u{2603} \u{1f600}\
+                            <p style='font:italic bold 20px Georgia'>\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{65e5}\u{672c} Ghi";
                 ("text/html; charset=utf-8", page)
             };
             write!(
@@ -62,7 +63,9 @@ fn saves_the_same_picture_with_and_without_rights() {
     assert_eq!((info.width, info.height), (1000, 700));
     assert_eq!((at(10, 10), at(900, 600)), ([255, 0, 0], [0, 255, 0]));
     assert!(locked.chunks(3).any(|pixel| pixel == [0, 0, 0]), "no text");
-    // The fonts were opened before the rights were gone.
+    let is_yellow = |pixel: &[u8]| pixel[0] > 200 && pixel[1] > 150 && pixel[2] < 100;
+    assert!(locked.chunks(3).any(is_yellow), "no emoji");
+    // Without rights, the fonts come from the browser process.
     let (_, open) = screenshot(&["--no-sandbox"], "open.png");
     assert!(locked == open);
 }
