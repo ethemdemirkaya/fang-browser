@@ -1,6 +1,7 @@
 //! `Map`, `Set`, their weak forms, `WeakRef` and `FinalizationRegistry`.
 
 use super::*;
+use crate::heap::FIRST_NATIVE_LOOP;
 use crate::vm::{Args, Res};
 
 /// The entries of a map or set in the order they were added.
@@ -179,15 +180,11 @@ pub(crate) fn step(vm: &mut Vm, o: ObjId, owner: ObjId) -> Option<(Value, Value)
 
 /// Calls `f` for each entry, also for those added meanwhile.
 fn each(vm: &mut Vm, o: ObjId, mut f: impl FnMut(&mut Vm, Value, Value) -> Res<bool>) -> Res<()> {
-    // Loops of native code end in the reverse order of their start.
+    // A loop of native code has no iterator object, so it gets a number that no object has.
     let t = table_mut(vm, o);
-    let place = t.cursors.len();
-    t.cursors.push(Cursor {
-        owner: ObjId::NONE,
-        at: 0,
-    });
-    let owner = ObjId(u32::MAX - place as u32);
-    t.cursors[place].owner = owner;
+    let inner = t.cursors.iter().map(|c| c.owner.0).max();
+    let owner = ObjId(inner.map_or(0, |i| i + 1).max(FIRST_NATIVE_LOOP));
+    t.cursors.push(Cursor { owner, at: 0 });
     let r = loop {
         let t = table_mut(vm, o);
         let Some(c) = t.cursors.iter().rposition(|c| c.owner == owner) else {
@@ -433,7 +430,9 @@ fn for_each(vm: &mut Vm, a: &Args, o: ObjId) -> Res<Value> {
         return vm.type_error("the argument of forEach is not a function");
     }
     each(vm, o, |vm, k, v| {
+        let held = vm.temp.len();
         vm.call(f, this, &[v, k, Value::obj(o)])?;
+        vm.temp.truncate(held);
         Ok(true)
     })?;
     Ok(Value::UNDEFINED)

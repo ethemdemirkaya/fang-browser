@@ -206,6 +206,9 @@ const SHAPE_BYTES: usize = std::mem::size_of::<Shape>();
 /// Below this it is not worth collecting.
 const FIRST_GC: usize = 1 << 20;
 
+/// Owners of map cursors from here on are loops of native code, not objects.
+pub(crate) const FIRST_NATIVE_LOOP: u32 = u32::MAX - (1 << 20);
+
 /// Layouts with more properties than this belong to one object.
 const MAX_SHARED: u32 = 64;
 
@@ -901,8 +904,9 @@ impl Heap {
                     }
                 }
                 Kind::Map(t) | Kind::Set(t) => {
-                    t.cursors
-                        .retain(|c| c.owner.is_none() || self.objects.marked(c.owner.0));
+                    t.cursors.retain(|c| {
+                        c.owner.0 >= FIRST_NATIVE_LOOP || self.objects.marked(c.owner.0)
+                    });
                 }
                 _ => {}
             }

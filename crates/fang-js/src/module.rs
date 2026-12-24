@@ -174,13 +174,21 @@ impl Vm {
         script.module.set(Some(id));
         let (info, out, ast) = self.compile_script(&script, FnKind::Module, false, 0, None)?;
         let f = self.function(info, EnvId::NONE);
-        let _ = out.code;
-        let co = self.call(Value::obj(f), Value::UNDEFINED, &[])?;
-        module.co = co.as_obj().unwrap_or(ObjId::NONE);
-        module.env = self.coroutine_env(module.co);
         module.scope = out.scope;
         module.ast = ast.map(|a| *a).unwrap_or_default();
+        // It must be in the list before anything runs, so that the collector sees its names.
         self.modules.push(module);
+        let co = match self.call(Value::obj(f), Value::UNDEFINED, &[]) {
+            Ok(v) => v.as_obj().unwrap_or(ObjId::NONE),
+            Err(e) => {
+                self.modules.pop();
+                return Err(e);
+            }
+        };
+        let env = self.coroutine_env(co);
+        let module = &mut self.modules[id as usize];
+        module.co = co;
+        module.env = env;
         Ok(id)
     }
 

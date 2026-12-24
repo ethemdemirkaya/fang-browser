@@ -4,6 +4,9 @@ use super::*;
 use crate::generator::Mode;
 use crate::vm::{Abrupt, Args, Res};
 
+/// What a job costs apart from the script in it.
+const JOB_STEPS: usize = 10;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum State {
     Pending,
@@ -401,6 +404,11 @@ impl Vm {
         let Some(job) = self.jobs.pop_front() else {
             return Ok(false);
         };
+        // Jobs that make new jobs must end too, even if no script runs in them.
+        if let Err(e) = self.tick(JOB_STEPS) {
+            self.jobs.push_front(job);
+            return Err(e);
+        }
         let temp = self.temp.len();
         match job {
             Job::React(r, ok, v) => {

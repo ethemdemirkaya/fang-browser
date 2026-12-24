@@ -12,9 +12,10 @@ use crate::host::{Host, ImportId};
 use crate::limits::{Limits, Stack};
 use crate::names::Names;
 use crate::object::*;
+use crate::string::Text;
 use crate::symbols::Symbols;
 use crate::value::*;
-use crate::vm::{Abrupt, NativeFn, Res, StopReason, Vm};
+use crate::vm::{Abrupt, Args, NativeFn, Res, StopReason, Vm};
 
 /// A world of objects. It belongs to one thread.
 pub struct Runtime {
@@ -319,6 +320,53 @@ impl Vm {
     pub fn drop_kept(&mut self, i: u32) {
         self.handles[i as usize] = Value::UNDEFINED;
         self.free_handles.push(i);
+    }
+
+    /// The value of `keep`.
+    pub fn kept(&self, i: u32) -> Value {
+        self.handles[i as usize]
+    }
+
+    /// The key for a property name. `"3"` gives the same key as the number 3.
+    pub fn key(&mut self, name: &str) -> Key {
+        self.heap.key(name)
+    }
+
+    /// The text of a string without a copy, for those that are not a chain of parts.
+    pub fn text(&mut self, s: StrId) -> Text<'_> {
+        self.heap.flat(s)
+    }
+
+    /// A new object with a certain prototype, or with none.
+    pub fn object_with(&mut self, proto: Option<ObjId>) -> ObjId {
+        self.object_of(proto.unwrap_or(ObjId::NONE), Kind::Ordinary)
+    }
+
+    /// A native function that works with `new` and has this prototype. `f` makes the object
+    /// itself, with the prototype from `Vm::new_proto`, so that scripts can extend the class.
+    pub fn class(&mut self, name: &str, len: u8, f: NativeFn, proto: ObjId) -> Res<ObjId> {
+        let c = self.closure(name, len, f, vec![Value::obj(proto)]);
+        if let Kind::Closure(c) = &mut self.heap.obj_mut(c).kind {
+            c.def.ctor = true;
+        }
+        let key = Key::Str(self.names.prototype);
+        self.define(c, key, crate::props::Desc::data(Value::obj(proto), 0))?;
+        self.define_hidden(proto, "constructor", Value::obj(c))?;
+        Ok(c)
+    }
+
+    /// In a function made with `Vm::class`: the prototype for the new object. Throws if the
+    /// function was called without `new`.
+    pub fn new_proto(&mut self, a: &Args) -> Res<ObjId> {
+        let Some(target) = a.new_target.as_obj() else {
+            return self.type_error("this class needs new");
+        };
+        let own = self.captured(a, 0).as_obj().unwrap_or(ObjId::NONE);
+        if target == a.callee {
+            return Ok(own);
+        }
+        let v = self.get(target, Key::Str(self.names.prototype))?;
+        Ok(v.as_obj().unwrap_or(own))
     }
 
     /// Adds a property that `for in` does not show, as built-in functions have.

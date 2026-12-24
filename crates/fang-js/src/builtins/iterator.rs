@@ -567,13 +567,14 @@ impl Vm {
     /// The values of a normal array, if nobody changed how arrays are gone through.
     pub(crate) fn plain_items(&mut self, v: Value) -> Option<Vec<Value>> {
         let o = self.plain_array(v)?;
-        let items = self.dense(o)?;
-        Some(
-            items
-                .iter()
-                .map(|&v| if v.is_empty() { Value::UNDEFINED } else { v })
-                .collect(),
-        )
+        let items: Vec<Value> = self
+            .dense(o)?
+            .iter()
+            .map(|&v| if v.is_empty() { Value::UNDEFINED } else { v })
+            .collect();
+        // The script may change the array while they are used.
+        self.temp.extend(&items);
+        Some(items)
     }
 
     fn plain_array(&mut self, v: Value) -> Option<ObjId> {

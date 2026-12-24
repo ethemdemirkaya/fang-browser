@@ -660,7 +660,9 @@ fn replace(vm: &mut Vm, a: &Args, all: bool) -> Res<Value> {
     let mut out = Buf::new();
     let mut end = 0;
     let mut from = 0;
+    let held = vm.temp.len();
     while from <= vm.heap.str_len(s) {
+        vm.temp.truncate(held);
         let Some(at) = find(vm, s, n, from) else {
             break;
         };

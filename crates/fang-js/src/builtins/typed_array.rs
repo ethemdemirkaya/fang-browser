@@ -305,9 +305,12 @@ fn search(vm: &mut Vm, a: &Args, back: bool, wanted: bool) -> Res<Option<(usize,
     let (o, n) = valid(vm, a.this)?;
     let f = function(vm, a)?;
     let t = vm.arg(a, 1);
+    let held = vm.temp.len();
     for i in 0..n {
+        vm.temp.truncate(held);
         let i = if back { n - 1 - i } else { i };
         let v = elem(vm, o, i);
+        vm.hold(v);
         let r = vm.call(f, t, &[v, Value::num(i as f64), a.this])?;
         if vm.to_bool(r) == wanted {
             return Ok(Some((i, v)));
@@ -325,13 +328,16 @@ fn reduce(vm: &mut Vm, a: &Args, back: bool) -> Res<Value> {
     let (o, n) = valid(vm, a.this)?;
     let f = function(vm, a)?;
     let mut acc = if a.len > 1 { Some(vm.arg(a, 1)) } else { None };
+    let held = vm.temp.len();
     for i in 0..n {
         let i = if back { n - 1 - i } else { i };
         let v = elem(vm, o, i);
-        acc = Some(match acc {
+        let new = match acc {
             None => v,
             Some(x) => vm.call(f, Value::UNDEFINED, &[x, v, Value::num(i as f64), a.this])?,
-        });
+        };
+        vm.temp.truncate(held);
+        acc = Some(vm.hold(new));
         vm.tick(1)?;
     }
     match acc {
@@ -417,8 +423,10 @@ fn sorted(vm: &mut Vm, o: ObjId, n: usize, f: Value) -> Res<Vec<Value>> {
         return Ok(all);
     }
     merge_sort(vm, all, |vm, x, y| {
+        let held = vm.temp.len();
         let r = vm.call(f, Value::UNDEFINED, &[x, y])?;
         let n = vm.to_number(r)?;
+        vm.temp.truncate(held);
         Ok(n.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
     })
 }
@@ -573,7 +581,9 @@ pub(crate) const BASE_PROTO: &[Item] = &[
         let (o, n) = valid(vm, a.this)?;
         let f = function(vm, a)?;
         let t = vm.arg(a, 1);
+        let held = vm.temp.len();
         for i in 0..n {
+            vm.temp.truncate(held);
             let v = elem(vm, o, i);
             vm.call(f, t, &[v, Value::num(i as f64), a.this])?;
             vm.tick(1)?;
@@ -613,7 +623,9 @@ pub(crate) const BASE_PROTO: &[Item] = &[
         let f = function(vm, a)?;
         let t = vm.arg(a, 1);
         let new = species(vm, o, n)?;
+        let held = vm.temp.len();
         for i in 0..n {
+            vm.temp.truncate(held);
             let v = elem(vm, o, i);
             let r = vm.call(f, t, &[v, Value::num(i as f64), a.this])?;
             vm.put(new, Key::Index(i as u32), r)?;

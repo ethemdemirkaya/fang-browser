@@ -200,6 +200,7 @@ impl Suite {
         let printed = Printed::default();
         r.set_data(Box::new(printed.clone()));
         r.set_budget(Some(STEPS));
+        r.set_stress(std::env::var_os("STRESS").is_some());
         add_host_objects(&mut r).map_err(|e| e.to_string())?;
         let flag = |f: &str| m.flags.iter().any(|x| x == f);
         let is_async = flag("async");

@@ -225,16 +225,21 @@ impl Vm {
             self.refuel(0)?;
         }
         let limit = self.limits.memory;
-        if self.heap.bytes >= self.heap.next_gc || self.heap.bytes > limit || self.stress {
+        if self.heap.bytes >= self.heap.next_gc || self.stress {
             self.gc();
-            if self.heap.bytes > limit {
-                if self.over_limit && self.heap.bytes > limit + limit / 8 {
-                    return Err(Abrupt::Stop(StopReason::Memory));
-                }
-                self.over_limit = true;
+            // Close to the limit there would be a collection after every few objects.
+            if self.heap.bytes > limit - limit / 32 {
                 // Room for the error itself and for code that cleans up.
                 self.heap.next_gc = limit + limit / 8;
-                return self.range_error("out of memory");
+                if !self.over_limit {
+                    self.over_limit = true;
+                    return self.range_error("out of memory");
+                }
+                // It was told once. Now it may go on until that room is used up.
+                if self.heap.bytes > limit + limit / 16 {
+                    return Err(Abrupt::Stop(StopReason::Memory));
+                }
+                return Ok(());
             }
             self.over_limit = false;
             self.heap.next_gc = self.heap.next_gc.min(limit);
@@ -254,6 +259,11 @@ impl Vm {
                 return Err(Abrupt::Stop(StopReason::Budget));
             }
             *b -= step;
+        }
+        // Native loops have no safe points, so what they add is only checked here.
+        if self.heap.bytes > self.limits.memory + self.limits.memory / 4 {
+            self.heap.next_gc = 0;
+            return self.range_error("out of memory");
         }
         Ok(())
     }
@@ -507,6 +517,15 @@ impl Vm {
             return self.range_error("too much recursion");
         }
         let before = self.temp.len();
+        // Without this, `array.map(f)` would leave its garbage until the end. What native
+        // functions hold is below `before`.
+        if let Some(o) = self.stack[height].as_obj()
+            && matches!(self.heap.obj(o).kind, Kind::Function { .. })
+            && let Err(e) = self.safe_point(before)
+        {
+            self.stack.truncate(height);
+            return Err(e);
+        }
         let result = match self.invoke(argc, new_target) {
             Ok(Invoked::Done(v)) => Ok(v),
             Ok(Invoked::Frame) => {

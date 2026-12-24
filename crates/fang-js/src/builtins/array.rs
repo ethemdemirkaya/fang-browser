@@ -224,7 +224,7 @@ pub(crate) const PROTO: &[Item] = &[
     }),
     m("push", 1, |vm, a| {
         if let Some(o) = a.this.as_obj()
-            && plain(vm, o)
+            && open_ended(vm, o)
         {
             for i in 0..a.len {
                 let v = vm.arg(a, i);
@@ -281,10 +281,14 @@ pub(crate) const PROTO: &[Item] = &[
             set_len(vm, o, 0.0)?;
             return Ok(Value::UNDEFINED);
         }
-        if plain(vm, o)
+        // Holes move along, as they should.
+        if open_ended(vm, o)
             && let Some(Elems::Dense(v)) = vm.heap.obj_mut(o).elems.as_deref_mut()
         {
-            let r = v.remove(0);
+            let r = match v.remove(0) {
+                Value::EMPTY => Value::UNDEFINED,
+                v => v,
+            };
             vm.heap.obj_mut(o).length -= 1;
             vm.tick(n as usize / 64)?;
             return Ok(r);
@@ -323,9 +327,11 @@ pub(crate) const PROTO: &[Item] = &[
             return Ok(Value::obj(o));
         }
         let mut all = Vec::new();
+        let held = vm.array(Vec::new());
         walk(vm, o, n, |vm, _, v| {
-            vm.hold(v);
             all.push(v);
+            // Kept here until the end, because `walk` lets go what it holds.
+            vm.push_elem(Value::obj(held), v);
             Ok(true)
         })?;
         let count = all.len();
@@ -495,8 +501,18 @@ fn function(vm: &mut Vm, a: &Args) -> Res<Value> {
     Ok(f)
 }
 
-/// An array that can be changed directly: no holes and nothing forbidden.
+/// An array that can be changed directly: no holes and nothing forbidden. This looks at all
+/// elements.
 fn plain(vm: &Vm, o: ObjId) -> bool {
+    open_ended(vm, o)
+        && match vm.heap.obj(o).elems.as_deref() {
+            Some(Elems::Dense(v)) => !v.iter().any(|v| v.is_empty()),
+            _ => true,
+        }
+}
+
+/// An array that can take more elements at its end.
+fn open_ended(vm: &Vm, o: ObjId) -> bool {
     let x = vm.heap.obj(o);
     let free = x.flags & (flag::NO_NEW | flag::FIXED_LENGTH | flag::FROZEN | flag::SEALED) == 0;
     matches!(x.kind, Kind::Array)
@@ -504,9 +520,7 @@ fn plain(vm: &Vm, o: ObjId) -> bool {
         && !vm.heap.proto_elems
         && match x.elems.as_deref() {
             None => x.length == 0,
-            Some(Elems::Dense(v)) => {
-                v.len() == x.length as usize && !v.iter().any(|v| v.is_empty())
-            }
+            Some(Elems::Dense(v)) => v.len() == x.length as usize,
             _ => false,
         }
 }
@@ -516,7 +530,8 @@ fn get(vm: &mut Vm, o: ObjId, i: f64) -> Res<Value> {
         && let Some(&v) = d.get(i as usize)
         && !v.is_empty()
     {
-        return Ok(v);
+        // The script may take it out of the array before it is used.
+        return Ok(vm.hold(v));
     }
     let k = vm.index_key(i);
     vm.get(o, k)
@@ -528,7 +543,7 @@ fn get_if(vm: &mut Vm, o: ObjId, i: f64) -> Res<Option<Value>> {
         && let Some(&v) = d.get(i as usize)
         && !v.is_empty()
     {
-        return Ok(Some(v));
+        return Ok(Some(vm.hold(v)));
     }
     let k = vm.index_key(i);
     if vm.has(o, k)? {
@@ -557,6 +572,7 @@ fn walk(
     n: f64,
     mut f: impl FnMut(&mut Vm, f64, Value) -> Res<bool>,
 ) -> Res<()> {
+    let held = vm.temp.len();
     let mut i = 0.0;
     while i < n {
         if let Some(v) = get_if(vm, o, i)?
@@ -564,6 +580,8 @@ fn walk(
         {
             return Ok(());
         }
+        // Nothing of one step is needed in the next.
+        vm.temp.truncate(held);
         vm.tick(1)?;
         i += 1.0;
     }
@@ -582,7 +600,8 @@ fn copy(vm: &mut Vm, o: ObjId, n: f64) -> Res<Vec<Value>> {
     check_size(vm, n)?;
     let mut all = Vec::with_capacity(n as usize);
     for i in 0..n as u32 {
-        all.push(get(vm, o, i as f64)?);
+        let v = get(vm, o, i as f64)?;
+        all.push(vm.hold(v));
         vm.tick(1)?;
     }
     Ok(all)
@@ -729,8 +748,10 @@ fn find(vm: &mut Vm, a: &Args, back: bool, want_index: bool) -> Res<Value> {
     let (o, n) = this(vm, a)?;
     let f = function(vm, a)?;
     let t = vm.arg(a, 1);
+    let held = vm.temp.len();
     let mut i = 0.0;
     while i < n {
+        vm.temp.truncate(held);
         let at = if back { n - 1.0 - i } else { i };
         let v = get(vm, o, at)?;
         vm.hold(v);
@@ -779,8 +800,10 @@ fn flatten(
     if !vm.native_stack.ok() {
         return vm.range_error("too deeply nested");
     }
+    let held = vm.temp.len();
     let mut i = 0.0;
     while i < n {
+        vm.temp.truncate(held);
         if let Some(mut v) = get_if(vm, o, i)? {
             if let Some((f, t)) = f {
                 v = vm.call(f, t, &[v, Value::num(i), Value::obj(o)])?;
@@ -816,9 +839,11 @@ fn join(vm: &mut Vm, o: ObjId, n: f64, by: StrId, local: bool) -> Res<Value> {
 }
 
 fn join_all(vm: &mut Vm, o: ObjId, n: f64, by: StrId, local: bool) -> Res<Buf> {
+    let held = vm.temp.len();
     let mut out = Buf::new();
     let mut i = 0.0;
     while i < n {
+        vm.temp.truncate(held);
         if i > 0.0 {
             string::append(vm, &mut out, by)?;
         }
@@ -843,14 +868,17 @@ fn reduce(vm: &mut Vm, a: &Args, right: bool) -> Res<Value> {
     let (o, n) = this(vm, a)?;
     let f = function(vm, a)?;
     let mut acc = if a.len > 1 { Some(vm.arg(a, 1)) } else { None };
+    let held = vm.temp.len();
     let mut i = 0.0;
     while i < n {
         let at = if right { n - 1.0 - i } else { i };
         if let Some(v) = get_if(vm, o, at)? {
-            acc = Some(match acc {
-                None => vm.hold(v),
+            let new = match acc {
+                None => v,
                 Some(x) => vm.call(f, Value::UNDEFINED, &[x, v, Value::num(at), Value::obj(o)])?,
-            });
+            };
+            vm.temp.truncate(held);
+            acc = Some(vm.hold(new));
         }
         vm.tick(1)?;
         i += 1.0;
@@ -945,6 +973,7 @@ fn sort(vm: &mut Vm, all: Vec<Value>, f: Value) -> Res<Vec<Value>> {
         let mut pairs = Vec::with_capacity(all.len());
         for v in all {
             let s = vm.to_string(v)?;
+            vm.hold(Value::str(s));
             vm.heap.flat(s);
             pairs.push((s, v));
         }
@@ -953,8 +982,10 @@ fn sort(vm: &mut Vm, all: Vec<Value>, f: Value) -> Res<Vec<Value>> {
         pairs.into_iter().map(|p| p.1).collect()
     } else {
         merge_sort(vm, all, |vm, x, y| {
+            let held = vm.temp.len();
             let r = vm.call(f, Value::UNDEFINED, &[x, y])?;
             let n = vm.to_number(r)?;
+            vm.temp.truncate(held);
             Ok(n.partial_cmp(&0.0).unwrap_or(Ordering::Equal))
         })?
     };
@@ -971,6 +1002,7 @@ pub(crate) fn merge_sort(
 ) -> Res<Vec<Value>> {
     // Short runs are sorted by insertion first.
     const RUN: usize = 8;
+    vm.temp.extend(&all);
     let n = all.len();
     for start in (0..n).step_by(RUN) {
         for i in start + 1..(start + RUN).min(n) {
@@ -1014,6 +1046,7 @@ fn from(vm: &mut Vm, a: &Args) -> Res<Value> {
         let (iter, next) = vm.iterator_by(items, method)?;
         vm.temp.extend([iter, next]);
         let mut i = 0.0;
+        let held = vm.temp.len();
         vm.each_next(iter, next, |vm, v| {
             let v = if f.is_undefined() {
                 v
@@ -1022,6 +1055,7 @@ fn from(vm: &mut Vm, a: &Args) -> Res<Value> {
             };
             let k = vm.index_key(i);
             vm.create(out, k, v)?;
+            vm.temp.truncate(held);
             i += 1.0;
             Ok(())
         })?;
@@ -1031,8 +1065,10 @@ fn from(vm: &mut Vm, a: &Args) -> Res<Value> {
     let o = vm.to_object(items)?;
     let n = vm.length_of(o)?;
     let out = make_by(vm, a.this, Some(n))?;
+    let held = vm.temp.len();
     let mut i = 0.0;
     while i < n {
+        vm.temp.truncate(held);
         let mut v = get(vm, o, i)?;
         if !f.is_undefined() {
             v = vm.call(f, t, &[v, Value::num(i)])?;

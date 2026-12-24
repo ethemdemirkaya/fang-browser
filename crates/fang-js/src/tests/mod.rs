@@ -3,6 +3,8 @@
 use crate::*;
 
 mod language;
+mod limits;
+mod modules;
 
 /// Runs a script and all its jobs. Gives the text of `out` if it was set, or of the value.
 pub(crate) fn run_with(r: &mut Runtime, source: &str) -> String {
