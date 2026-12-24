@@ -11,6 +11,7 @@ use crate::request::{Kind, Request, check_url};
 use crate::site::{Site, origin, same_origin};
 use crate::stream;
 use rustls::ClientConfig;
+use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -35,6 +36,17 @@ impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
         http::header(&self.headers, name)
     }
+}
+
+/// The part of a response that has arrived so far.
+#[derive(Clone, Copy, Debug)]
+pub struct Partial<'a> {
+    /// Address after the redirects.
+    pub url: &'a Url,
+    pub status: u16,
+    pub headers: &'a [(String, String)],
+    /// Everything since the start, decompressed.
+    pub body: &'a [u8],
 }
 
 /// Looks at every address before anything is sent to it, also after redirects.
@@ -90,13 +102,14 @@ impl Default for Client {
 }
 
 /// A request on its way through redirects.
-struct Hop {
+struct Hop<'a> {
     request: Request,
     deadline: Instant,
     /// A redirect passed through a third origin, so the first one cannot be vouched for.
     tainted: bool,
     /// Another site was part of the redirects.
     cross_site: bool,
+    watch: RefCell<&'a mut dyn FnMut(Partial)>,
 }
 
 impl Client {
@@ -112,11 +125,22 @@ impl Client {
 
     /// Loads `request` and follows redirects. Blocks until the body is complete.
     pub fn send(&self, request: &Request) -> Result<Response> {
+        self.send_watched(request, &mut |_| {})
+    }
+
+    /// Like [`Client::send`]. `watch` also sees the body while it arrives. It must be quick,
+    /// because it holds up the download. If a request is repeated, the body starts again.
+    pub fn send_watched(
+        &self,
+        request: &Request,
+        watch: &mut dyn FnMut(Partial),
+    ) -> Result<Response> {
         let mut hop = Hop {
             request: request.clone(),
             deadline: Instant::now() + request.timeout,
             tainted: false,
             cross_site: false,
+            watch: RefCell::new(watch),
         };
         self.follow(&mut hop)
     }
@@ -327,7 +351,19 @@ fn utf8(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-impl Hop {
+impl Hop<'_> {
+    /// Shows a piece of the final answer, not of redirects.
+    fn show(&self, status: u16, headers: &Headers, body: &[u8]) {
+        if !(300..400).contains(&status) {
+            (self.watch.borrow_mut())(Partial {
+                url: &self.request.url,
+                status,
+                headers,
+                body,
+            });
+        }
+    }
+
     fn go_to(&mut self, url: Url) {
         let from = &self.request.url;
         let initiator = self.request.initiator.as_ref();
@@ -406,7 +442,12 @@ impl Hop {
         wire.cancel = request.cancel.clone();
         self.write(headers, connection.get_mut())?;
         let bodiless = request.method == "HEAD";
-        let (parts, keep) = http::read(&mut connection, bodiless, request.limit())?;
+        let (parts, keep) = http::read(
+            &mut connection,
+            bodiless,
+            request.limit(),
+            &mut |status, headers, body| self.show(status, headers, body),
+        )?;
         if keep && connection.buffer().is_empty() {
             slot.keep(connection);
         }
@@ -441,6 +482,7 @@ impl Hop {
             request.limit(),
             &request.cancel,
             self.deadline,
+            &mut |status, headers, body| self.show(status, headers, body),
         )
     }
 

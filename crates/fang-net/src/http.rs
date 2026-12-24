@@ -8,6 +8,7 @@ const MAX_LINE: u64 = 64 * 1024;
 const MAX_HEAD: usize = 256 * 1024;
 const MAX_HEADERS: usize = 200;
 const MAX_ENCODINGS: usize = 3;
+const PIECE: usize = 16 * 1024;
 
 pub(crate) type Headers = Vec<(String, String)>;
 
@@ -18,6 +19,9 @@ pub(crate) struct Parts {
     pub headers: Headers,
     pub body: Vec<u8>,
 }
+
+/// Sees status, headers and the body so far whenever more of it arrived.
+pub(crate) type Watch<'a> = &'a mut dyn FnMut(u16, &Headers, &[u8]);
 
 pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     all(headers, name).next()
@@ -71,6 +75,7 @@ pub(crate) fn read(
     input: &mut impl BufRead,
     bodiless: bool,
     limit: u64,
+    watch: Watch,
 ) -> io::Result<(Parts, bool)> {
     let mut hints = 0;
     let (version, status, headers) = loop {
@@ -123,7 +128,9 @@ pub(crate) fn read(
     let body = if matches!(raw.framing, Framing::Length(0)) {
         Vec::new()
     } else {
-        decode(&mut raw, &headers, limit)?
+        decode(&mut raw, &headers, limit, &mut |body| {
+            watch(status, &headers, body)
+        })?
     };
     // A decoder can stop before the end of the stream. Read the small rest, or give up
     // the connection.
@@ -169,7 +176,13 @@ fn head(input: &mut impl BufRead) -> io::Result<(u8, u16, Headers)> {
 }
 
 /// Undoes `Content-Encoding` and applies the size limit to the result.
-pub(crate) fn decode(raw: impl Read, headers: &Headers, limit: u64) -> io::Result<Vec<u8>> {
+/// `watch` sees the body so far whenever more of it arrived.
+pub(crate) fn decode(
+    raw: impl Read,
+    headers: &Headers,
+    limit: u64,
+    watch: &mut dyn FnMut(&[u8]),
+) -> io::Result<Vec<u8>> {
     let encodings: Vec<_> = words(headers, "content-encoding")
         .map(str::to_ascii_lowercase)
         .filter(|name| name != "identity")
@@ -194,11 +207,22 @@ pub(crate) fn decode(raw: impl Read, headers: &Headers, limit: u64) -> io::Resul
         };
     }
     let mut body = Vec::new();
-    input.take(limit.saturating_add(1)).read_to_end(&mut body)?;
-    if body.len() as u64 > limit {
-        return Err(Error::TooLarge(limit).into());
+    let mut piece = [0; PIECE];
+    loop {
+        let read = match input.read(&mut piece) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&piece[..read]);
+        if body.len() as u64 > limit {
+            return Err(Error::TooLarge(limit).into());
+        }
+        watch(&body);
     }
-    // `read_to_end` grows in big steps. Bodies live long enough to give the rest back.
+    // The vector grows in big steps. Bodies live long enough to give the rest back.
     body.shrink_to_fit();
     Ok(body)
 }
@@ -326,7 +350,7 @@ mod tests {
     const LIMIT: u64 = 1024 * 1024;
 
     fn full(mut response: &[u8]) -> io::Result<(Parts, bool)> {
-        read(&mut response, false, LIMIT)
+        read(&mut response, false, LIMIT, &mut |_, _, _| {})
     }
 
     fn body(response: &[u8]) -> io::Result<Vec<u8>> {

@@ -16,7 +16,7 @@ mod stream;
 mod tests;
 
 pub use cache::CacheMode;
-pub use client::{Client, Config, Guard, Response, Verdict};
+pub use client::{Client, Config, Guard, Partial, Response, Verdict};
 pub use cookie::{Cookie, CookieJar, CookiePolicy, SameSite};
 pub use error::{CertificateProblem, Error, Result};
 pub use pool::PoolLimits;

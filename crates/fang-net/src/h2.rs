@@ -5,7 +5,7 @@
 
 use crate::error::{Error, Result};
 use crate::hpack;
-use crate::http::{self, Headers, Parts};
+use crate::http::{self, Headers, Parts, Watch};
 use crate::request::Cancel;
 use crate::stream::{POLL, SILENCE};
 use rustls::ClientConnection;
@@ -197,6 +197,7 @@ impl Connection {
         limit: u64,
         cancel: &Cancel,
         deadline: Instant,
+        watch: Watch,
     ) -> std::result::Result<Parts, Failure> {
         let mut state = self.state();
         while state.streams.len() >= state.max_streams {
@@ -214,7 +215,7 @@ impl Connection {
             left: limit.saturating_add(64 * 1024),
             limit,
         };
-        let mut result = self.exchange(&mut stream, head, body, limit);
+        let mut result = self.exchange(&mut stream, head, body, watch);
         if let Err(failure) = &mut result {
             let mut state = self.state();
             // After silence nobody knows if the connection still works.
@@ -233,7 +234,7 @@ impl Connection {
         stream: &mut Reader,
         head: &[(&str, &str)],
         body: &[u8],
-        limit: u64,
+        watch: Watch,
     ) -> std::result::Result<Parts, Failure> {
         stream.send_body(body)?;
         let mut state = self.state();
@@ -251,7 +252,10 @@ impl Connection {
             Vec::new()
         } else {
             let start = stream.left;
-            let body = http::decode(&mut *stream, &headers, limit)?;
+            let limit = stream.limit;
+            let body = http::decode(&mut *stream, &headers, limit, &mut |body| {
+                watch(status, &headers, body)
+            })?;
             // Read what a decoder left behind, to see that the answer is complete.
             let rest = io::copy(&mut (&mut *stream).take(1024), &mut io::sink())?;
             let length = http::header(&headers, "content-length").filter(|_| rest < 1024);
@@ -1003,7 +1007,14 @@ mod tests {
     ) -> std::result::Result<Parts, Failure> {
         let head = [(":method", "GET"), (":path", path)];
         let deadline = Instant::now() + Duration::from_secs(5);
-        connection.request(&head, body, 8 << 20, &Cancel::new(), deadline)
+        connection.request(
+            &head,
+            body,
+            8 << 20,
+            &Cancel::new(),
+            deadline,
+            &mut |_, _, _| {},
+        )
     }
 
     /// What happens to one request if the server sends these frames after it.
@@ -1120,7 +1131,14 @@ mod tests {
         std::thread::scope(|scope| {
             let running = scope.spawn(|| {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                connection.request(&[(":path", "/")], b"", 100, &cancel, deadline)
+                connection.request(
+                    &[(":path", "/")],
+                    b"",
+                    100,
+                    &cancel,
+                    deadline,
+                    &mut |_, _, _| {},
+                )
             });
             std::thread::sleep(Duration::from_millis(100));
             cancel.cancel();
