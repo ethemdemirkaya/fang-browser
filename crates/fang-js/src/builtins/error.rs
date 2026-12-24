@@ -238,7 +238,10 @@ fn set_stack(vm: &mut Vm, a: &Args) -> Res<Value> {
         return vm.type_error("the setter of stack needs an object");
     };
     let v = vm.arg(a, 0);
+    if !v.is_str() {
+        return vm.type_error("the stack must be a text");
+    }
     let key = Key::Str(vm.names.stack);
-    vm.define(o, key, crate::props::Desc::data(v, attr::HIDDEN))?;
+    helpers::set_own(vm, o, vm.intr.error_proto, key, v)?;
     Ok(Value::UNDEFINED)
 }

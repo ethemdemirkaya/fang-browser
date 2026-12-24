@@ -476,11 +476,11 @@ impl<'a> Lexer<'a> {
             push_wtf8(&mut name, c);
         }
         tok.atom = h.intern_text(from_wtf8(&name).text());
-        // Only possible with escapes.
-        Ok(if !private && keyword(&name).is_some() {
-            T::EscapedKeyword
-        } else {
-            T::Ident
+        // A keyword can have a character of another alphabet behind it, such as a space.
+        Ok(match keyword(&name) {
+            Some(t) if !private && !tok.escaped => t,
+            Some(_) if !private => T::EscapedKeyword,
+            _ => T::Ident,
         })
     }
 

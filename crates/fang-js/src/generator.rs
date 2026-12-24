@@ -127,26 +127,18 @@ impl Vm {
         }
     }
 
-    pub(crate) fn new_coroutine(&mut self, callee: ObjId, info: &Rc<FuncInfo>) -> Res<ObjId> {
+    pub(crate) fn new_coroutine(&mut self, info: &Rc<FuncInfo>) -> ObjId {
         let kind = match (info.pre.is_async, info.pre.is_gen) {
             (true, true) => CoKind::AsyncGenerator,
             (true, false) => CoKind::Async,
             _ => CoKind::Generator,
         };
         let mut promise = ObjId::NONE;
-        let proto = if kind == CoKind::Async {
+        if kind == CoKind::Async {
             promise = promise::new(self);
-            ObjId::NONE
-        } else {
-            let key = Key::Str(self.names.prototype);
-            let p = self.get(callee, key)?;
-            let i = &self.intr;
-            p.as_obj().unwrap_or(if kind == CoKind::Generator {
-                i.generator_proto
-            } else {
-                i.async_generator_proto
-            })
-        };
+        }
+        // Generators get theirs in `generator_proto`.
+        let proto = ObjId::NONE;
         let c = Coroutine {
             kind,
             state: CoState::Running,
@@ -154,7 +146,7 @@ impl Vm {
             promise,
             queue: VecDeque::new(),
         };
-        Ok(self.object_of(proto, Kind::Generator(Box::new(c))))
+        self.object_of(proto, Kind::Generator(Box::new(c)))
     }
 
     /// Takes the running frame off the stack. Gives its object and whether native code
@@ -171,6 +163,29 @@ impl Vm {
         let more = self.co(co).bytes();
         self.heap.bytes += more;
         (co, entry)
+    }
+
+    /// Gives a generator its prototype. This comes after the default values of parameters,
+    /// which may change it.
+    pub(crate) fn generator_proto(&mut self) -> Res<()> {
+        let Some(f) = self.frames.last() else {
+            return Ok(());
+        };
+        let (co, func) = (f.co, f.func);
+        let kind = self.co(co).kind;
+        if kind == CoKind::Async {
+            return Ok(());
+        }
+        let key = Key::Str(self.names.prototype);
+        let p = self.get(func, key)?;
+        let i = &self.intr;
+        let p = p.as_obj().unwrap_or(if kind == CoKind::Generator {
+            i.generator_proto
+        } else {
+            i.async_generator_proto
+        });
+        self.set_proto_of(co, p)?;
+        Ok(())
     }
 
     pub(crate) fn suspend_start(&mut self) -> (bool, Value) {

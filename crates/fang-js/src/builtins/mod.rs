@@ -4,6 +4,7 @@
 //! looks into it for the first time, so a page pays only for what it uses.
 
 pub(crate) mod array;
+pub(crate) mod base64;
 pub(crate) mod bigint;
 pub(crate) mod collections;
 pub(crate) mod date;
@@ -375,6 +376,9 @@ impl Intrinsics {
         i.parse_int = func(&global::PARSE_INT);
         i.typed_values = func(&typed_array::VALUES);
         let thrower = func(&function::THROWER);
+        if let Some(o) = thrower.as_obj() {
+            heap.obj_mut(o).flags |= flag::NO_NEW;
+        }
         let shape = heap.root_shape(ObjId::NONE);
         let pair = Object::new(shape, Kind::Accessor(Box::new((thrower, thrower))));
         i.thrower = Value::obj(heap.add_obj(pair));

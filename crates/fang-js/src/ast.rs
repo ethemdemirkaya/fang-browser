@@ -52,7 +52,8 @@ pub(crate) enum Ex {
     /// Only as the start of a chain, followed by a member or a call.
     Super,
     Seq(Vec<Expr>),
-    Spread(Box<Expr>),
+    /// The flag says that a comma follows, which a pattern does not allow.
+    Spread(Box<Expr>, bool),
     Yield(Option<Box<Expr>>, bool),
     Await(Box<Expr>),
     Paren(Box<Expr>),
@@ -87,7 +88,7 @@ pub(crate) enum Prop {
     Method(PropName, Rc<FuncInfo>),
     Get(PropName, Rc<FuncInfo>),
     Set(PropName, Rc<FuncInfo>),
-    Spread(Expr),
+    Spread(Expr, bool),
     /// `{__proto__: a}`
     Proto(Expr),
 }

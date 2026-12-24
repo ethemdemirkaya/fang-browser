@@ -1,5 +1,6 @@
 //! Reading, writing and defining properties, with the rules of special objects.
 
+use crate::builtins::function::THROWER;
 use crate::builtins::{proxy, typed};
 use crate::code::{FnKind, Ic};
 use crate::module;
@@ -154,10 +155,14 @@ impl Vm {
             _ => return crate::builtins::fill(self, id),
         };
         self.temp.push(Value::str(name));
+        // The function that only throws must be the same for all time.
+        let is_thrower =
+            matches!(self.heap.obj(id).kind, Kind::Native(d) if std::ptr::eq(d, &THROWER));
+        let attrs = if is_thrower { 0 } else { attr::C };
         self.heap
-            .add_prop(id, Key::Str(n.length), Value::num(len as f64), attr::C);
+            .add_prop(id, Key::Str(n.length), Value::num(len as f64), attrs);
         self.heap
-            .add_prop(id, Key::Str(n.name), Value::str(name), attr::C);
+            .add_prop(id, Key::Str(n.name), Value::str(name), attrs);
         if is_gen > 0 {
             let p = if is_gen == 1 {
                 self.intr.generator_proto

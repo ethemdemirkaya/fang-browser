@@ -566,6 +566,16 @@ impl Vm {
                         self.stack.pop();
                         self.set_top(Value::bool(ok));
                     }
+                    op::SUPER_BASE => {
+                        if let Some(h) = self.peek(0).as_obj() {
+                            let p = slow!(self.proto_of(h));
+                            self.set_top(if p.is_none() {
+                                Value::NULL
+                            } else {
+                                Value::obj(p)
+                            });
+                        }
+                    }
                     op::GET_SUPER => {
                         let (this, home, key) = (self.peek(2), self.peek(1), self.peek(0));
                         let k = slow!(self.to_key(key));
@@ -991,10 +1001,13 @@ impl Vm {
                             });
                         }
                     }
-                    op::EVAL => {
-                        let n = num!() as usize;
+                    op::EVAL | op::EVAL_SPREAD => {
+                        let mut n = num!() as usize;
                         let scope = num!() as usize;
                         let rules = num!() as u8;
+                        if o == op::EVAL_SPREAD {
+                            n = self.spread_args();
+                        }
                         if self.peek(n + 1) != self.intr.eval {
                             called!(self.invoke(n, Value::UNDEFINED));
                             continue;
@@ -1245,6 +1258,7 @@ impl Vm {
 
                     op::START => {
                         self.pc = pc;
+                        slow!(self.generator_proto());
                         let (entry, r) = self.suspend_start();
                         if entry {
                             return Ok(r);
@@ -1643,26 +1657,24 @@ impl Vm {
         self.put_v(object, k, value, strict)
     }
 
-    fn get_super(&mut self, this: Value, home: Value, key: Key) -> Res<Value> {
-        let Some(h) = home.as_obj() else {
-            return Ok(Value::UNDEFINED);
-        };
-        let p = self.proto_of(h)?;
-        if p.is_none() {
+    fn get_super(&mut self, this: Value, base: Value, key: Key) -> Res<Value> {
+        let Some(p) = base.as_obj() else {
+            if base.is_undefined() {
+                return Ok(base);
+            }
             let name = self.key_text(key);
             return self.type_error(&format!("cannot read property '{name}' of null"));
-        }
+        };
         self.get_with(p, key, this)
     }
 
-    fn set_super(&mut self, this: Value, home: Value, key: Key, v: Value, strict: bool) -> Res<()> {
-        let Some(h) = home.as_obj() else {
-            return Ok(());
-        };
-        let p = self.proto_of(h)?;
-        if p.is_none() {
+    fn set_super(&mut self, this: Value, base: Value, key: Key, v: Value, strict: bool) -> Res<()> {
+        let Some(p) = base.as_obj() else {
+            if base.is_undefined() {
+                return Ok(());
+            }
             return self.type_error("cannot set a property of null");
-        }
+        };
         if !self.set_with(p, key, v, this)? && strict {
             let name = self.key_text(key);
             return self.type_error(&format!("cannot assign to read only property '{name}'"));

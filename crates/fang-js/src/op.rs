@@ -98,9 +98,11 @@ ops! {
     DELETE,
     /// name: `[] -> [bool]`
     DELETE_GLOBAL,
-    /// `[this home key] -> [value]`
+    /// `[home] -> [parent of home]`: where `super.x` looks.
+    SUPER_BASE,
+    /// `[this parent key] -> [value]`
     GET_SUPER,
-    /// `[this home key value] -> [value]`
+    /// `[this parent key value] -> [value]`
     SET_SUPER,
     /// Makes a property key of the top.
     TO_KEY,
@@ -187,6 +189,8 @@ ops! {
     SUPER_CTOR,
     /// n, scope, rules: like `CALL`, but may be a direct `eval`.
     EVAL,
+    /// 0, scope, rules: like `CALL_SPREAD`, but may be a direct `eval`.
+    EVAL_SPREAD,
     RET, RET_UNDEF,
     /// `[value this] -> [object]`: what a constructor of a child class gives.
     CTOR_RESULT,

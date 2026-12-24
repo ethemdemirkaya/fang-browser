@@ -535,12 +535,23 @@ impl Like {
     }
 
     /// Goes through the keys until `f` gives false.
-    fn each(&self, vm: &mut Vm, mut f: impl FnMut(&mut Vm, Value) -> Res<bool>) -> Res<()> {
+    fn each(&self, vm: &mut Vm, f: impl FnMut(&mut Vm, Value) -> Res<bool>) -> Res<()> {
+        self.each_after(vm, |_| (), f)
+    }
+
+    /// The same, but does something before the first value.
+    fn each_after(
+        &self,
+        vm: &mut Vm,
+        ready: impl FnOnce(&mut Vm),
+        mut f: impl FnMut(&mut Vm, Value) -> Res<bool>,
+    ) -> Res<()> {
         let iter = vm.call(self.keys, self.object, &[])?;
         let Some(i) = iter.as_obj() else {
             return vm.type_error("keys did not give an iterator");
         };
         let next = vm.get(i, Key::Str(vm.names.next))?;
+        ready(vm);
         loop {
             let v = vm.iter_next(iter, next)?;
             if v.is_empty() {
@@ -566,14 +577,16 @@ fn union(vm: &mut Vm, a: &Args) -> Res<Value> {
     let other = like(vm, a)?;
     let mut extra = Vec::new();
     let new = vm.object_of(vm.intr.set_proto, Kind::Set(Box::default()));
-    other.each(vm, |vm, v| {
+    let start = |vm: &mut Vm| {
+        for (k, _) in entries(vm, o) {
+            map_set(vm, new, k, k);
+        }
+    };
+    other.each_after(vm, start, |vm, v| {
         vm.hold(v);
         extra.push(v);
         Ok(true)
     })?;
-    for (k, _) in entries(vm, o) {
-        map_set(vm, new, k, k);
-    }
     for k in extra {
         let k = canonical(vm, new, k);
         map_set(vm, new, k, k);

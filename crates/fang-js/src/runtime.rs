@@ -125,6 +125,7 @@ impl Runtime {
             outcome: Outcome::Return,
             jobs: VecDeque::new(),
             modules: Vec::new(),
+            module_order: 0,
             host,
             data: Box::new(()),
             handles: Vec::new(),
@@ -133,6 +134,7 @@ impl Runtime {
             over_limit: false,
             stress: false,
             last_match: None,
+            regexp_input: Value::UNDEFINED,
             rejected: Vec::new(),
             joining: Vec::new(),
             internal: Vec::new(),
@@ -400,6 +402,25 @@ impl Vm {
         self.heap.obj_mut(o).flags |= flag::HTMLDDA;
     }
 
+    /// The name of the function that made an object, if it can be found without running
+    /// a script.
+    fn class_name(&mut self, o: ObjId) -> String {
+        let mut cur = o;
+        while !cur.is_none() && !matches!(self.heap.obj(cur).kind, Kind::Proxy(_) | Kind::Host(_)) {
+            if let Ok(Some(own)) = self.own_plain(cur, Key::Str(self.names.constructor)) {
+                if let Some(c) = own.value.as_obj()
+                    && let Kind::Function { info, .. } = &self.heap.obj(c).kind
+                    && !info.name.get().is_none()
+                {
+                    return self.heap.text(info.name.get()).to_rust();
+                }
+                break;
+            }
+            cur = self.heap.proto(cur);
+        }
+        String::new()
+    }
+
     pub(crate) fn describe_error(&mut self, v: Value) -> ScriptError {
         let mut trace = Vec::new();
         let (mut name, mut message) = (String::new(), String::new());
@@ -438,6 +459,10 @@ impl Vm {
                     }
                     cur = self.heap.proto(cur);
                 }
+            }
+            // Some sites throw objects of their own. Their class says what they are.
+            if name.is_empty() {
+                name = self.class_name(o);
             }
             if name.is_empty() && message.is_empty() {
                 message = self.describe(v);

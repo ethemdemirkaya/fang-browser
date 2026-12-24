@@ -29,6 +29,9 @@ pub(crate) struct Output {
     pub globals: Globals,
     /// The variables of a module by name, all in its outermost scope.
     pub scope: Option<Rc<StaticScope>>,
+    /// The number of captured variables of a script. If there are some, whoever runs it
+    /// makes their environment.
+    pub top_vars: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -139,6 +142,9 @@ pub(crate) struct Gen<'a> {
     return_local: Option<u32>,
     /// Jumps to `finally` blocks: the place in `ctl` and the jump.
     finally_jumps: Vec<(usize, usize)>,
+    in_params: bool,
+    /// See `Output::top_vars`.
+    top_vars: u32,
 }
 
 pub(crate) fn compile(
@@ -177,6 +183,8 @@ pub(crate) fn compile(
         module_scope: None,
         return_local: None,
         finally_jumps: Vec::new(),
+        in_params: false,
+        top_vars: 0,
     };
     g.function()?;
     let params = ast.params.len() as u32 - ast.params.last().is_some_and(|p| p.rest) as u32;
@@ -202,6 +210,7 @@ pub(crate) fn compile(
         code: Rc::new(code),
         globals: g.globals,
         scope: g.module_scope,
+        top_vars: g.top_vars,
     })
 }
 
@@ -359,7 +368,12 @@ impl Gen<'_> {
         }
         let env = !vars.is_empty() || is_top && self.info.pre.kind == FnKind::Module;
         if env {
-            self.op1(op::PUSH_ENV, vars.len() as u32);
+            if is_top && matches!(self.info.pre.kind, FnKind::Script | FnKind::Eval) {
+                // Functions are declared before the code runs and need these too.
+                self.top_vars = vars.len() as u32;
+            } else {
+                self.op1(op::PUSH_ENV, vars.len() as u32);
+            }
             self.push_chain(StaticKind::Plain, vars);
         }
         if is_top && self.info.pre.kind == FnKind::Module {
@@ -705,7 +719,9 @@ impl Gen<'_> {
         let top = &ast.scopes[0];
         let own_arguments = top.find(n.arguments).map(|i| &top.decls[i]);
         // `var arguments` still starts with the object, a parameter or function does not.
-        let body_has = ast.body_scope != 0
+        // Default values of parameters can see the object in any case.
+        let body_has = ast.simple
+            && ast.body_scope != 0
             && ast.scopes[ast.body_scope as usize]
                 .find(n.arguments)
                 .is_some_and(|i| ast.scopes[ast.body_scope as usize].decls[i].func.is_some());
@@ -798,6 +814,7 @@ impl Gen<'_> {
                 }
             }
         } else {
+            self.in_params = true;
             for (i, p) in ast.params.iter().enumerate() {
                 self.op1(op::GET_LOC, if p.rest { rest_at } else { i as u32 });
                 if let Some(d) = &p.default {
@@ -805,6 +822,7 @@ impl Gen<'_> {
                 }
                 self.pattern(&p.pat, true)?;
             }
+            self.in_params = false;
         }
         if ast.body_scope != 0 {
             self.enter(ast.body_scope);
@@ -1637,10 +1655,20 @@ impl Gen<'_> {
         });
         mine.into_iter().for_each(|h| self.land(h));
         self.ctl.push(Ctl::Drop(2));
-        // The block does not change the value of the whole statement.
-        let completion = self.completion.take();
+        // The block changes the value of the whole statement only if it jumps out.
+        let before = self.completion.map(|c| {
+            let tmp = self.local();
+            self.op1(op::GET_LOC, c);
+            self.op1(op::SET_LOC, tmp);
+            self.reset_completion();
+            tmp
+        });
         self.block(finally)?;
-        self.completion = completion;
+        if let (Some(c), Some(tmp)) = (self.completion, before) {
+            self.op1(op::GET_LOC, tmp);
+            self.op1(op::SET_LOC, c);
+            self.next_local -= 1;
+        }
         self.ctl.pop();
         let mut holes = Vec::new();
         for k in 0..exits.len() {
@@ -1912,6 +1940,7 @@ impl Gen<'_> {
                     if let (T::Minus, Ex::Num(n)) = (o, &e.ex)
                         && n.abs() < 1e6
                         && n.fract() == 0.0
+                        && *n != 0.0
                     {
                         self.mark(e.pos);
                         self.op1(op::ADD_INT, zigzag(-*n as i32));
@@ -1963,7 +1992,7 @@ impl Gen<'_> {
                     None => self.op(op::NEW_SPREAD),
                 }
             }
-            Ex::Super | Ex::Spread(_) | Ex::CoverInit(..) => {
+            Ex::Super | Ex::Spread(..) | Ex::CoverInit(..) => {
                 return error("unexpected token", e.pos);
             }
             Ex::Seq(all) => {
@@ -2030,6 +2059,24 @@ impl Gen<'_> {
         }
         let end = self.jump(op::DELEGATE_CHECK);
         self.op(op::DELEGATE_YIELD);
+        if is_async {
+            // Being told to return a promise means to wait for it first.
+            self.op(op::DUP);
+            self.op1(op::INT, zigzag(2));
+            self.op(op::SEQ);
+            let other = self.jump(op::JF);
+            self.op(op::POP);
+            let handler = self.jump(op::TRY);
+            self.op(op::AWAIT);
+            self.op(op::END_TRY);
+            self.op1(op::INT, zigzag(2));
+            let ready = self.jump(op::JMP);
+            self.land(handler);
+            self.op1(op::NIP, 1);
+            self.op1(op::INT, zigzag(1));
+            self.land(ready);
+            self.land(other);
+        }
         self.jump_to(op::JMP, top);
         self.land(end);
         // `[value mode]`: 2 means that the generator must return.
@@ -2043,7 +2090,7 @@ impl Gen<'_> {
     fn array(&mut self, items: &[Option<Expr>]) -> PResult<()> {
         let plain = items
             .iter()
-            .take_while(|e| matches!(e, Some(e) if !matches!(e.ex, Ex::Spread(_))))
+            .take_while(|e| matches!(e, Some(e) if !matches!(e.ex, Ex::Spread(..))))
             .count()
             .min(64);
         for e in items[..plain].iter().flatten() {
@@ -2054,7 +2101,7 @@ impl Gen<'_> {
             match item {
                 None => self.op(op::ARRAY_HOLE),
                 Some(Expr {
-                    ex: Ex::Spread(inner),
+                    ex: Ex::Spread(inner, _),
                     pos,
                 }) => {
                     self.expr(inner)?;
@@ -2124,7 +2171,7 @@ impl Gen<'_> {
                 Prop::Method(name, info) => self.method(name, info, 4)?,
                 Prop::Get(name, info) => self.method(name, info, 5)?,
                 Prop::Set(name, info) => self.method(name, info, 6)?,
-                Prop::Spread(e) => {
+                Prop::Spread(e, _) => {
                     self.expr(e)?;
                     self.mark(e.pos);
                     self.op(op::COPY_PROPS);
@@ -2389,6 +2436,7 @@ impl Gen<'_> {
             self.n.home
         };
         self.get_static(home, u32::MAX - 1);
+        self.op(op::SUPER_BASE);
         match kind {
             LinkKind::Member(a) => self.push_const(Value::str(*a)),
             LinkKind::Index(e) => self.expr(e)?,
@@ -2622,14 +2670,14 @@ impl Gen<'_> {
 
     /// Pushes the arguments. Gives their number, or nothing if they are in one array.
     fn arguments(&mut self, args: &[Expr]) -> PResult<Option<u32>> {
-        if args.iter().all(|a| !matches!(a.ex, Ex::Spread(_))) && args.len() < 1000 {
+        if args.iter().all(|a| !matches!(a.ex, Ex::Spread(..))) && args.len() < 1000 {
             args.iter().try_for_each(|a| self.expr(a))?;
             return Ok(Some(args.len() as u32));
         }
         self.op1(op::NEW_ARRAY, 0);
         for a in args {
             match &a.ex {
-                Ex::Spread(inner) => {
+                Ex::Spread(inner, _) => {
                     self.expr(inner)?;
                     self.mark(a.pos);
                     self.op(op::ARRAY_SPREAD);
@@ -2787,13 +2835,20 @@ impl Gen<'_> {
                         links[i - 1].pos + 1
                     });
                     match n {
-                        Some(n) if i == 0 && is_eval && !link.optional => {
+                        n if i == 0 && is_eval && !link.optional => {
                             let at = self.scopes.len() as u32;
                             if let Some(c) = &self.chain {
                                 self.scopes.push(c.clone());
                             }
-                            self.op2(op::EVAL, n, if self.chain.is_some() { at + 1 } else { 0 });
-                            self.num(self.ast.ctx as u32);
+                            let o = if n.is_some() {
+                                op::EVAL
+                            } else {
+                                op::EVAL_SPREAD
+                            };
+                            let scope = if self.chain.is_some() { at + 1 } else { 0 };
+                            self.op2(o, n.unwrap_or(0), scope);
+                            let place = if self.in_params { ctx::IN_PARAMS } else { 0 };
+                            self.num((self.ast.ctx | place) as u32);
                         }
                         Some(n) => self.op1(op::CALL, n),
                         None => self.op(op::CALL_SPREAD),

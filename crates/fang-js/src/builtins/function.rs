@@ -15,7 +15,16 @@ pub(crate) const ASYNC_GENERATOR: NativeDef = ctor("AsyncGeneratorFunction", 1, 
     vm.make_function(a, true, true)
 });
 
-pub(crate) static THROWER: NativeDef = def("", 0, |vm, _| {
+pub(crate) static THROWER: NativeDef = def("", 0, |vm, a| {
+    // Old functions could tell who called them. Asking for it is no error there, but there
+    // is no answer.
+    if let Some(o) = a.this.as_obj()
+        && let Kind::Function { info, .. } = &vm.heap.obj(o).kind
+        && info.pre.kind == FnKind::Normal
+        && !(info.pre.strict || info.pre.is_async || info.pre.is_gen)
+    {
+        return Ok(Value::UNDEFINED);
+    }
     vm.type_error("'caller', 'callee' and 'arguments' cannot be used here")
 });
 
@@ -138,6 +147,12 @@ fn to_string(vm: &mut Vm, a: &Args) -> Res<Value> {
         Kind::Closure(c) => vm.heap.text(c.name).to_rust(),
         _ => String::new(),
     };
-    // `get [Symbol.species]` and similar names are allowed here.
+    // `get [Symbol.species]` and similar names are allowed here, others are left out.
+    let word = name.rsplit(' ').next().unwrap_or_default();
+    let ok = word.starts_with('[')
+        || word
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    let name = if ok { name } else { String::new() };
     Ok(vm.string(&format!("function {name}() {{ [native code] }}")))
 }

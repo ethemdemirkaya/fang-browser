@@ -31,6 +31,9 @@ enum How {
     Concat,
     /// 0 is `shortest`, 1 `longest` and 2 `strict`. With names, results are objects.
     Zip(u8, bool),
+    Chunks,
+    /// Whether one that is not full is given, too.
+    Windows(bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -79,6 +82,7 @@ pub(crate) const PROTO: &[Item] = &[
         "get constructor",
         "set constructor",
     ),
+    m("chunks", 1, |vm, a| groups(vm, a, How::Chunks)),
     m("drop", 1, |vm, a| limited(vm, a, How::Drop)),
     m("every", 1, |vm, a| search(vm, a, 0)),
     m("filter", 1, |vm, a| with_function(vm, a, How::Filter)),
@@ -95,6 +99,8 @@ pub(crate) const PROTO: &[Item] = &[
         })?;
         Ok(Value::UNDEFINED)
     }),
+    m("includes", 1, includes),
+    m("join", 1, join),
     m("map", 1, |vm, a| with_function(vm, a, How::Map)),
     m("reduce", 1, reduce),
     m("some", 1, |vm, a| search(vm, a, 1)),
@@ -109,6 +115,7 @@ pub(crate) const PROTO: &[Item] = &[
         })?;
         Ok(Value::obj(out))
     }),
+    m("windows", 1, |vm, a| groups(vm, a, How::Windows(false))),
     sym_m(|s| s.iterator, "[Symbol.iterator]", 0, |_, a| Ok(a.this)),
     odd_property(
         "",
@@ -150,16 +157,21 @@ fn odd_set(vm: &mut Vm, a: &Args, key: Key) -> Res<Value> {
     let Some(o) = o.as_obj() else {
         return Ok(Value::UNDEFINED);
     };
-    if o == vm.intr.iterator_proto {
+    let v = vm.arg(a, 0);
+    set_own(vm, o, vm.intr.iterator_proto, key, v)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `SetterThatIgnoresPrototypeProperties`
+pub(crate) fn set_own(vm: &mut Vm, o: ObjId, home: ObjId, key: Key, v: Value) -> Res<()> {
+    if o == home {
         return vm.type_error("cannot assign to read only property");
     }
-    let v = vm.arg(a, 0);
     if vm.has_own(o, key)? {
-        vm.put(o, key, v)?;
+        vm.put(o, key, v)
     } else {
-        vm.define(o, key, Desc::data(v, attr::ALL))?;
+        vm.define(o, key, Desc::data(v, attr::ALL))
     }
-    Ok(Value::UNDEFINED)
 }
 
 fn this_iter(vm: &mut Vm, a: &Args) -> Res<Value> {
@@ -228,13 +240,100 @@ fn limited(vm: &mut Vm, a: &Args, how: How) -> Res<Value> {
     let v = vm.arg(a, 0);
     let n = or_close(vm, iter, |vm| {
         let n = vm.to_number(v)?;
-        if n.is_nan() || n.trunc() < 0.0 {
-            return vm.range_error("the number must not be negative");
+        if n.is_nan() || n.trunc() < 0.0 || n.is_finite() && n > MAX_SAFE {
+            return vm.range_error("the number must be a positive integer");
         }
         Ok(n.trunc())
     })?;
     let next = next_of(vm, iter)?;
     Ok(helper(vm, how, iter, next, Value::UNDEFINED, n, Vec::new()))
+}
+
+const MAX_SAFE: f64 = 9007199254740991.0;
+
+/// `chunks` and `windows`
+fn groups(vm: &mut Vm, a: &Args, mut how: How) -> Res<Value> {
+    let iter = this_iter(vm, a)?;
+    let (size, mode) = (vm.arg(a, 0), vm.arg(a, 1));
+    let n = or_close(vm, iter, |vm| {
+        let n = match size.as_num() {
+            Some(n) if n.fract() == 0.0 => n,
+            _ => return vm.type_error("the size is not an integer"),
+        };
+        if !(1.0..=u32::MAX as f64).contains(&n) {
+            return vm.range_error("the size must be between 1 and 2 ** 32 - 1");
+        }
+        if let How::Windows(partial) = &mut how
+            && !mode.is_undefined()
+        {
+            let text = mode.as_str().map(|s| vm.heap.flat(s).to_rust());
+            *partial = match text.as_deref() {
+                Some("only-full") => false,
+                Some("allow-partial") => true,
+                _ => return vm.type_error("the mode must be 'only-full' or 'allow-partial'"),
+            };
+        }
+        Ok(n)
+    })?;
+    let next = next_of(vm, iter)?;
+    Ok(helper(vm, how, iter, next, Value::UNDEFINED, n, Vec::new()))
+}
+
+fn includes(vm: &mut Vm, a: &Args) -> Res<Value> {
+    let iter = this_iter(vm, a)?;
+    let (wanted, skip) = (vm.arg(a, 0), vm.arg(a, 1));
+    let mut skip = or_close(vm, iter, |vm| {
+        let n = match skip.as_num() {
+            _ if skip.is_undefined() => 0.0,
+            Some(n) if n.is_infinite() || n.fract() == 0.0 => n,
+            _ => return vm.type_error("the number of values to skip is not an integer"),
+        };
+        if n < 0.0 || n.is_finite() && n > MAX_SAFE {
+            return vm.range_error("the number of values to skip must not be negative");
+        }
+        Ok(n)
+    })?;
+    let next = next_of(vm, iter)?;
+    loop {
+        let v = vm.iter_next(iter, next)?;
+        if v.is_empty() {
+            return Ok(Value::FALSE);
+        }
+        if skip > 0.0 {
+            skip -= 1.0;
+        } else if vm.same_value_zero(v, wanted) {
+            vm.iter_return(iter)?;
+            return Ok(Value::TRUE);
+        }
+        vm.tick(1)?;
+    }
+}
+
+fn join(vm: &mut Vm, a: &Args) -> Res<Value> {
+    let iter = this_iter(vm, a)?;
+    let between = vm.arg(a, 0);
+    let between = or_close(vm, iter, |vm| {
+        if between.is_undefined() {
+            Ok(vm.heap.unit(44))
+        } else {
+            vm.to_string(between)
+        }
+    })?;
+    let next = next_of(vm, iter)?;
+    let mut out = crate::string::Buf::new();
+    let mut first = true;
+    vm.each_next(iter, next, |vm, v| {
+        if !first {
+            out.push(vm.heap.flat(between));
+        }
+        first = false;
+        if !v.is_nullish() {
+            let s = vm.to_string(v)?;
+            out.push(vm.heap.flat(s));
+        }
+        vm.reserve(out.len())
+    })?;
+    Ok(Value::str(vm.heap.string(out)))
 }
 
 /// `every`, `some` and `find`.
@@ -525,7 +624,7 @@ pub(crate) const HELPER_PROTO: &[Item] = &[
             _ => {}
         }
         let started = h.state != State::Start;
-        h.state = State::Running;
+        h.state = if started { State::Running } else { State::Done };
         let (how, iter, inner) = (h.how, h.iter, h.inner.0);
         let r = match how {
             How::Zip(..) => {
@@ -593,7 +692,7 @@ fn step(vm: &mut Vm, o: ObjId) -> Res<Value> {
         How::Drop => {
             while get(vm, o).count > 0.0 {
                 get(vm, o).count -= 1.0;
-                if vm.iter_next(iter, next)?.is_empty() {
+                if !vm.iter_skip(iter, next)? {
                     return Ok(Value::EMPTY);
                 }
                 vm.tick(1)?;
@@ -641,6 +740,41 @@ fn step(vm: &mut Vm, o: ObjId) -> Res<Value> {
             vm.tick(1)?;
         },
         How::Zip(mode, keyed) => zip_step(vm, o, mode, keyed),
+        // No size means that the last group was given.
+        How::Chunks | How::Windows(_) if get(vm, o).count == 0.0 => Ok(Value::EMPTY),
+        How::Chunks | How::Windows(_) => loop {
+            let v = vm.iter_next(iter, next)?;
+            let h = get(vm, o);
+            let size = h.count as usize;
+            let windows = how != How::Chunks;
+            if v.is_empty() {
+                if h.more.is_empty()
+                    || windows && h.more.len() == size
+                    || how == How::Windows(false)
+                {
+                    return Ok(v);
+                }
+                h.count = 0.0;
+                let rest = std::mem::take(&mut h.more);
+                return Ok(Value::obj(vm.array(rest)));
+            }
+            if windows && h.more.len() == size {
+                h.more.remove(0);
+            }
+            h.more.push(v);
+            let full = h.more.len() == size;
+            let more = h.more.len();
+            if full {
+                let items = if windows {
+                    h.more.clone()
+                } else {
+                    std::mem::take(&mut h.more)
+                };
+                return Ok(Value::obj(vm.array(items)));
+            }
+            vm.tick(1)?;
+            vm.reserve(more * 16)?;
+        },
     }
 }
 

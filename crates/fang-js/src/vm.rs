@@ -131,6 +131,8 @@ pub struct Vm {
     pub(crate) outcome: Outcome,
     pub(crate) jobs: VecDeque<Job>,
     pub(crate) modules: Vec<Module>,
+    /// Counts modules that had to wait.
+    pub(crate) module_order: u32,
     pub(crate) host: Box<dyn Host>,
     /// Anything the host wants to reach from native functions.
     pub data: Box<dyn Any>,
@@ -144,6 +146,8 @@ pub struct Vm {
     pub(crate) stress: bool,
     /// The last match, for `RegExp.$1` of old scripts.
     pub(crate) last_match: Option<Box<LastMatch>>,
+    /// What `RegExp.input` gives.
+    pub(crate) regexp_input: Value,
     /// Unhandled rejections are told to the host only after the jobs ran.
     pub(crate) rejected: Vec<ObjId>,
     /// Arrays that are being joined, so that cycles end.
@@ -180,6 +184,7 @@ impl Vm {
         self.rejected.iter().for_each(|&p| m.obj(p));
         self.joining.iter().for_each(|&p| m.obj(p));
         self.internal.iter().for_each(|e| m.value(e.1));
+        m.value(self.regexp_input);
         if let Some(l) = &self.last_match {
             m.str(l.0);
         }
@@ -718,7 +723,7 @@ impl Vm {
             f.pc = self.pc as u32;
         }
         let co = if code.has(code_flag::COROUTINE) {
-            self.new_coroutine(callee, info)?
+            self.new_coroutine(info)
         } else {
             ObjId::NONE
         };
@@ -778,8 +783,21 @@ impl Vm {
             return Ok(default(&self.intr));
         };
         let key = Key::Str(self.names.prototype);
-        let p = self.get(nt, key)?;
-        Ok(p.as_obj().unwrap_or_else(|| default(&self.intr)))
+        if let Some(p) = self.get(nt, key)?.as_obj() {
+            return Ok(p);
+        }
+        // Looking for the realm of the function fails for a proxy that was revoked.
+        let mut f = nt;
+        loop {
+            f = match &self.heap.obj(f).kind {
+                Kind::Proxy(p) if p.handler.is_none() => {
+                    return self.type_error("the proxy was revoked");
+                }
+                Kind::Proxy(p) => p.target,
+                Kind::Bound(b) => b.target,
+                _ => return Ok(default(&self.intr)),
+            };
+        }
     }
 
     /// Runs the frame on top until it returns.

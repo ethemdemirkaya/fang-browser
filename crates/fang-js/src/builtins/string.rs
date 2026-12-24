@@ -678,6 +678,7 @@ fn replace(vm: &mut Vm, a: &Args, all: bool) -> Res<Value> {
                 text: s,
                 from: at,
                 to: at + len,
+                matched: None,
                 groups: Vec::new(),
                 named: Value::UNDEFINED,
             };
@@ -702,6 +703,8 @@ pub(crate) struct Match {
     pub text: StrId,
     pub from: usize,
     pub to: usize,
+    /// The found text, if it is not the text between those places.
+    pub matched: Option<StrId>,
     /// Groups from 1 on.
     pub groups: Vec<Value>,
     pub named: Value,
@@ -733,7 +736,10 @@ pub(crate) fn substitute(vm: &mut Vm, out: &mut Buf, with: StrId, m: &Match) -> 
                 i += 2;
             }
             b'&' => {
-                out.push(vm.heap.flat(m.text).slice(m.from, m.to.min(len)));
+                match m.matched {
+                    Some(s) => append(vm, out, s)?,
+                    None => out.push(vm.heap.flat(m.text).slice(m.from, m.to.min(len))),
+                }
                 i += 2;
             }
             b'`' => {

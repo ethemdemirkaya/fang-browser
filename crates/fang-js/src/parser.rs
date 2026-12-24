@@ -48,6 +48,10 @@ struct Fun {
     in_params: bool,
     /// See `FuncAst::busy`.
     busy: bool,
+    /// The parameters of an arrow function follow the rules for `await` and `yield` of the
+    /// code around it.
+    outer_await: bool,
+    outer_yield: bool,
 }
 
 impl Fun {
@@ -70,6 +74,8 @@ impl Fun {
             block_funcs: Vec::new(),
             in_params: false,
             busy: false,
+            outer_await: false,
+            outer_yield: false,
         };
         f.push_scope(ScopeKind::Function);
         f
@@ -123,6 +129,10 @@ pub(crate) struct Parser<'a> {
     exported: Vec<(Atom, u32)>,
     /// Entries of the functions directly inside the one that is being read.
     asked: Vec<u32>,
+    /// The name of the function declaration that is about to be read.
+    declared: Atom,
+    /// `eval` in a place that has no `this` of its own.
+    own_this: bool,
 }
 
 /// Everything needed to come back to a place.
@@ -179,6 +189,8 @@ fn make<'a>(env: Env<'a>, script: &'a Rc<Script>, f: Fun) -> Parser<'a> {
         module: None,
         exported: Vec::new(),
         asked: Vec::new(),
+        declared: StrId::NONE,
+        own_this: false,
     }
 }
 
@@ -201,6 +213,7 @@ pub(crate) fn parse_script(
     if is_module {
         p.module = Some(Box::default());
     }
+    p.own_this = start.kind == FnKind::Eval && !outer_private(p.n.this);
     p.advance()?;
     let mut body = Vec::new();
     p.directives(&mut body, true)?;
@@ -252,15 +265,14 @@ pub(crate) fn parse_script(
 pub(crate) fn check_part(
     env: Env,
     script: &Rc<Script>,
-    kind: FnKind,
+    is_params: bool,
     is_async: bool,
     is_gen: bool,
 ) -> PResult<()> {
-    let mut f = Fun::new(FnKind::Normal, is_async, is_gen, false, ctx::NEW_TARGET);
-    f.kind = kind;
+    let f = Fun::new(FnKind::Normal, is_async, is_gen, false, ctx::NEW_TARGET);
     let mut p = make(env, script, f);
     p.advance()?;
-    if kind == FnKind::Arrow {
+    if is_params {
         p.params(T::Eof)?;
     } else {
         let mut body = Vec::new();
@@ -446,6 +458,15 @@ impl<'a> Parser<'a> {
 
     /// Checks that a word may be used as a name here.
     fn check_name(&self, tok: &Token) -> PResult<()> {
+        self.check_label(tok)?;
+        if tok.atom == self.n.arguments && self.f.ctx & ctx::NO_ARGUMENTS != 0 {
+            return error("arguments cannot be used here", tok.start);
+        }
+        Ok(())
+    }
+
+    /// The same for the name of a label, which may be `arguments` everywhere.
+    fn check_label(&self, tok: &Token) -> PResult<()> {
         let (a, n) = (tok.atom, &self.n);
         if tok.t != T::Ident {
             return error("a reserved word cannot be a name", tok.start);
@@ -467,16 +488,17 @@ impl<'a> Parser<'a> {
         {
             return error("a reserved word cannot be a name", tok.start);
         }
-        if a == n.kw_yield && self.f.is_gen {
+        let f = &self.f;
+        if a == n.kw_yield && (f.is_gen || f.in_params && f.outer_yield) {
             return error("yield cannot be a name here", tok.start);
         }
         if a == n.kw_await
-            && (self.f.is_async || self.script.is_module || self.f.ctx & ctx::NO_AWAIT != 0)
+            && (f.is_async
+                || self.script.is_module
+                || f.ctx & ctx::NO_AWAIT != 0
+                || f.in_params && f.outer_await)
         {
             return error("await cannot be a name here", tok.start);
-        }
-        if a == n.arguments && self.f.ctx & ctx::NO_ARGUMENTS != 0 {
-            return error("arguments cannot be used here", tok.start);
         }
         Ok(())
     }
@@ -570,7 +592,16 @@ impl<'a> Parser<'a> {
         let scope = self.f.scope(cur);
         if let Some(i) = scope.find(name) {
             let old = &mut scope.decls[i];
-            if sloppy && kind == DeclKind::Func && old.kind == DeclKind::Func && !at_top {
+            let plain = |f: &Option<Rc<FuncInfo>>| {
+                f.as_ref().is_some_and(|f| !f.pre.is_async && !f.pre.is_gen)
+            };
+            if sloppy
+                && kind == DeclKind::Func
+                && old.kind == DeclKind::Func
+                && !at_top
+                && plain(&old.func)
+                && plain(&decl.func)
+            {
                 old.func = decl.func;
                 return Ok(());
             }
@@ -659,9 +690,39 @@ impl<'a> Parser<'a> {
                 copies.push((block, name));
             }
         }
-        let own_this = !matches!(f.kind, FnKind::Arrow | FnKind::Eval);
+        let own_this = match f.kind {
+            FnKind::Arrow => false,
+            FnKind::Eval => self.own_this,
+            _ => true,
+        };
         let n = self.n;
         let hidden = [n.this, n.new_target, n.arguments];
+        let has_arguments = !matches!(
+            f.kind,
+            FnKind::Script
+                | FnKind::Module
+                | FnKind::Field
+                | FnKind::StaticBlock
+                | FnKind::Arrow
+                | FnKind::Eval
+        );
+        // `var arguments` in a body with a scope of its own starts with the object.
+        if has_arguments
+            && f.var_scope != 0
+            && f.scopes[0].find(n.arguments).is_none()
+            && let Some(i) = f.scopes[f.var_scope as usize].find(n.arguments)
+            && f.scopes[f.var_scope as usize].decls[i].kind == DeclKind::Var
+        {
+            f.scopes[0].add(Decl {
+                name: n.arguments,
+                kind: DeclKind::Hidden,
+                captured: false,
+                pos: 0,
+                early: false,
+                func: None,
+                private: 0,
+            });
+        }
         let mut free: FastMap<Atom, ()> = FastMap::default();
         let mut free_order = Vec::new();
         for r in &f.refs {
@@ -682,10 +743,6 @@ impl<'a> Parser<'a> {
             if found {
                 continue;
             }
-            let has_arguments = !matches!(
-                f.kind,
-                FnKind::Script | FnKind::Module | FnKind::Field | FnKind::StaticBlock
-            );
             if own_this && hidden.contains(&r.name) && (r.name != n.arguments || has_arguments) {
                 let d = Decl {
                     name: r.name,
@@ -730,6 +787,7 @@ impl<'a> Parser<'a> {
     /// the current token is the first of the parameters.
     fn function_rest(&mut self, name: Atom) -> PResult<FnParts> {
         let kind = self.f.kind;
+        let declared = std::mem::replace(&mut self.declared, StrId::NONE);
         let mut params = Vec::new();
         let mut simple = true;
         let mut value = None;
@@ -748,7 +806,9 @@ impl<'a> Parser<'a> {
             _ => {
                 if kind == FnKind::Arrow && self.tok.t != T::LParen {
                     let tok = self.tok;
+                    self.f.in_params = true;
                     let name = self.binding_name()?;
+                    self.f.in_params = false;
                     self.declare(name, DeclKind::Param, tok.start)?;
                     params.push(Param {
                         pat: Pat::Ident(name, tok.start),
@@ -789,6 +849,7 @@ impl<'a> Parser<'a> {
                     let was_strict = self.f.strict;
                     self.directives(&mut body, simple)?;
                     if self.f.strict && !was_strict {
+                        let name = if declared.is_none() { name } else { declared };
                         self.recheck(&params, name)?;
                     }
                     while self.tok.t != T::RBrace {
@@ -934,10 +995,23 @@ impl<'a> Parser<'a> {
             }
             None => {
                 let inherited = match kind {
-                    FnKind::Arrow => self.f.ctx,
+                    FnKind::Arrow => self.f.ctx & !ctx::NO_AWAIT,
                     _ => extra,
                 };
-                let f = Fun::new(kind, is_async, is_gen, self.f.strict, inherited);
+                let mut f = Fun::new(kind, is_async, is_gen, self.f.strict, inherited);
+                if kind == FnKind::Arrow {
+                    let o = &self.f;
+                    f.outer_await =
+                        o.is_async || o.ctx & ctx::NO_AWAIT != 0 || o.in_params && o.outer_await;
+                    f.outer_yield = o.is_gen || o.in_params && o.outer_yield;
+                    // Functions in the parameters were read as if they stood outside.
+                    if is_async || f.outer_await {
+                        let mut known = self.script.known.borrow_mut();
+                        for e in self.asked.iter().rev().skip(1).take_while(|&&e| e > entry) {
+                            known.remove(e);
+                        }
+                    }
+                }
                 let outer = std::mem::replace(&mut self.f, f);
                 let (cover, allow_in, asked) = (
                     self.cover.take(),
@@ -1074,6 +1148,7 @@ impl<'a> Parser<'a> {
             self.binding_name()?
         };
         // The function does not have a variable for its own name inside.
+        self.declared = name;
         let info = self.function(
             pos,
             StrId::NONE,
@@ -1082,6 +1157,7 @@ impl<'a> Parser<'a> {
             is_gen,
             ctx::NEW_TARGET,
         )?;
+        self.declared = StrId::NONE;
         info.name.set(if name == self.n.default_export {
             self.n.default
         } else {
@@ -1147,12 +1223,20 @@ impl<'a> Parser<'a> {
         if !name.is_none() {
             self.declare(name, DeclKind::Const, start)?;
         }
+        let refs = self.f.refs.len();
         let parent = if self.eat(T::Extends)? {
             Some(self.left_side()?)
         } else {
             None
         };
         self.check_cover()?;
+        // The private names of the class are not known in front of its body.
+        let around = self.f.scopes[scope as usize].parent;
+        for i in refs..self.f.refs.len() {
+            if self.is_private(self.f.refs[i].name) {
+                self.f.refs[i].scope = around;
+            }
+        }
         self.expect(T::LBrace)?;
         let allow_in = std::mem::replace(&mut self.allow_in, true);
         let mut ctor = None;
@@ -1575,6 +1659,20 @@ impl<'a> Parser<'a> {
         Ok(Some(e))
     }
 
+    /// The same for the whole left side, where the result of a call is allowed in old code.
+    /// Writing to it fails only when it runs.
+    fn to_left_side(&mut self, e: Expr, op: T) -> PResult<Pat> {
+        if let Ex::Chain(_, links) = &bare(&e).ex
+            && !self.f.strict
+            && !matches!(op, T::AndAndEq | T::OrOrEq | T::QQEq)
+            && matches!(links.last(), Some(l) if matches!(l.kind, LinkKind::Call(_)))
+            && !links.iter().any(|l| l.optional)
+        {
+            return Ok(Pat::Member(e));
+        }
+        self.to_target(e, op == T::Assign)
+    }
+
     /// Turns an expression into something that can be written to.
     fn to_target(&mut self, e: Expr, pattern: bool) -> PResult<Pat> {
         self.deeper()?;
@@ -1589,18 +1687,6 @@ impl<'a> Parser<'a> {
                 if links.iter().any(|l| l.optional)
                     || matches!(last, Some(LinkKind::Call(_)) | None)
                 {
-                    // Writing to the result of a call fails only when it runs. Old pages
-                    // depend on that.
-                    if !pattern
-                        && !self.f.strict
-                        && matches!(last, Some(LinkKind::Call(_)))
-                        && !links.iter().any(|l| l.optional)
-                    {
-                        return Ok(Pat::Member(Expr {
-                            pos,
-                            ex: Ex::Chain(base, links),
-                        }));
-                    }
                     return error("this cannot be assigned to", pos);
                 }
                 Ok(Pat::Member(Expr {
@@ -1635,11 +1721,10 @@ impl<'a> Parser<'a> {
                     match item {
                         None => out.push(None),
                         Some(Expr {
-                            ex: Ex::Spread(inner),
+                            ex: Ex::Spread(inner, comma),
                             pos,
                         }) => {
-                            // The parser marks a comma after it with an extra hole.
-                            if i + 1 != count || matches!(inner.ex, Ex::Assign(..)) {
+                            if i + 1 != count || comma || matches!(inner.ex, Ex::Assign(..)) {
                                 return error("the rest element must be the last one", pos);
                             }
                             rest = Some(Box::new(self.to_target(*inner, true)?));
@@ -1670,8 +1755,11 @@ impl<'a> Parser<'a> {
                             self.check_target_name(a, e.pos)?;
                             out.push((PropName::Name(a), Pat::Ident(a, e.pos), default));
                         }
-                        Prop::Spread(e) => {
-                            if i + 1 != count || matches!(e.ex, Ex::Object(..) | Ex::Array(..)) {
+                        Prop::Spread(e, comma) => {
+                            if i + 1 != count
+                                || comma
+                                || matches!(e.ex, Ex::Object(..) | Ex::Array(..))
+                            {
                                 return error("wrong rest element", e.pos);
                             }
                             rest = Some(Box::new(self.to_target(e, true)?));
@@ -1808,8 +1896,7 @@ impl<'a> Parser<'a> {
             self.cover = outer.or(self.cover);
             return Ok(left);
         }
-        let pattern = op == T::Assign;
-        let target = self.to_target(left, pattern)?;
+        let target = self.to_left_side(left, op)?;
         if matches!(target, Pat::Array(..) | Pat::Object(..)) {
             self.cover = None;
         }
@@ -2023,7 +2110,7 @@ impl<'a> Parser<'a> {
             let pos = self.tok.start;
             if self.eat(T::Ellipsis)? {
                 let e = self.assign_cover()?;
-                out.push(self.e(pos, Ex::Spread(Box::new(e))));
+                out.push(self.e(pos, Ex::Spread(Box::new(e), false)));
             } else {
                 out.push(self.assign_cover()?);
             }
@@ -2358,7 +2445,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.left_side()?
                 };
-                all.push(self.e(at, Ex::Spread(Box::new(e))));
+                all.push(self.e(at, Ex::Spread(Box::new(e), false)));
                 params_only = true;
                 break;
             }
@@ -2403,22 +2490,8 @@ impl<'a> Parser<'a> {
             }
             if self.eat(T::Ellipsis)? {
                 let e = self.assign_cover()?;
-                items.push(Some(self.e(at, Ex::Spread(Box::new(e)))));
-                if self.tok.t == T::Comma {
-                    // Fine in an array, but not in a pattern.
-                    let after = self.peek()?;
-                    if after.t == T::RBracket {
-                        self.advance()?;
-                        if self.tok.t == T::RBracket {
-                            self.advance()?;
-                            self.allow_in = allow_in;
-                            if self.tok.t == T::Assign {
-                                return error("no comma after the rest element", at);
-                            }
-                            return Ok(self.e(pos, Ex::Array(items)));
-                        }
-                    }
-                }
+                let comma = self.tok.t == T::Comma;
+                items.push(Some(self.e(at, Ex::Spread(Box::new(e), comma))));
             } else {
                 items.push(Some(self.assign_cover()?));
             }
@@ -2443,7 +2516,8 @@ impl<'a> Parser<'a> {
             self.deeper()?;
             let tok = self.tok;
             if self.eat(T::Ellipsis)? {
-                props.push(Prop::Spread(self.assign_cover()?));
+                let e = self.assign_cover()?;
+                props.push(Prop::Spread(e, self.tok.t == T::Comma));
                 if self.tok.t != T::RBrace {
                     self.expect(T::Comma)?;
                 }
@@ -2672,6 +2746,10 @@ impl<'a> Parser<'a> {
                 return self.unexpected();
             }
         }
+        if self.tok.t == T::Ident && self.peek()?.t == T::Colon {
+            self.deeper()?;
+            return Ok(Box::new(self.labeled(true)?));
+        }
         Ok(Box::new(self.statement()?))
     }
 
@@ -2752,7 +2830,7 @@ impl<'a> Parser<'a> {
                 let mut label = StrId::NONE;
                 if self.tok.t == T::Ident && !self.tok.newline {
                     let tok = self.tok;
-                    self.check_name(&tok)?;
+                    self.check_label(&tok)?;
                     label = tok.atom;
                     match self.f.labels.iter().rev().find(|l| l.0 == label) {
                         Some((_, is_loop)) if is_break || *is_loop => {}
@@ -2821,7 +2899,7 @@ impl<'a> Parser<'a> {
                     return self.unexpected();
                 }
                 if self.peek()?.t == T::Colon {
-                    return self.labeled();
+                    return self.labeled(false);
                 }
                 let e = self.expression()?;
                 self.semicolon()?;
@@ -2836,12 +2914,13 @@ impl<'a> Parser<'a> {
         Ok(Stmt { pos, st })
     }
 
-    fn labeled(&mut self) -> PResult<Stmt> {
+    /// `inside` means that it belongs to another statement and cannot be a function.
+    fn labeled(&mut self, inside: bool) -> PResult<Stmt> {
         let pos = self.tok.start;
         let mut names = Vec::new();
         while self.tok.t == T::Ident && self.peek()?.t == T::Colon {
             let tok = self.tok;
-            self.check_name(&tok)?;
+            self.check_label(&tok)?;
             if names.contains(&tok.atom) || self.f.labels.iter().any(|l| l.0 == tok.atom) {
                 return error("this label is already used", tok.start);
             }
@@ -2853,7 +2932,7 @@ impl<'a> Parser<'a> {
         let before = self.f.labels.len();
         self.f.labels.extend(names.iter().map(|&n| (n, is_loop)));
         let body = if self.tok.t == T::Function && !self.f.strict {
-            if self.peek()?.t == T::Star {
+            if inside || self.peek()?.t == T::Star {
                 return self.unexpected();
             }
             Box::new(self.function_decl(false)?)
@@ -2932,7 +3011,7 @@ impl<'a> Parser<'a> {
                 return self.unexpected();
             }
             if is_of || self.tok.t == T::In {
-                let pat = self.to_target(e, true)?;
+                let pat = self.to_left_side(e, T::Assign)?;
                 if matches!(pat, Pat::Array(..) | Pat::Object(..)) {
                     self.cover = None;
                 }
@@ -2960,6 +3039,10 @@ impl<'a> Parser<'a> {
             } else {
                 self.expression()?
             };
+            // The names exist while the value is worked out, but are not ready.
+            if let ForTarget::Declare(DeclKind::Let | DeclKind::Const, pat, _) = &target {
+                self.ready(pat);
+            }
             self.expect(T::RParen)?;
             let body = self.loop_body()?;
             St::ForEach {

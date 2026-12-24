@@ -241,8 +241,11 @@ pub(crate) const BUFFER: NativeDef = ctor("ArrayBuffer", 1, |vm, a| {
             max = Some(vm.to_index(v)?);
         }
     }
+    if max.is_some_and(|m| n > m) {
+        return vm.range_error("the buffer is too big");
+    }
     let p = vm.proto_for(a.new_target, |i| i.buffer_proto)?;
-    if max.is_some_and(|m| n > m || m > vm.limits.memory) {
+    if max.is_some_and(|m| m > vm.limits.memory) {
         return vm.range_error("the buffer is too big");
     }
     new_buffer(vm, p, n, max).map(Value::obj)
@@ -485,12 +488,12 @@ pub(crate) const VIEW_PROTO: &[Item] = &[
     }),
     getter("byteLength", "get byteLength", |vm, a| {
         let o = this_view(vm, a)?;
-        in_bounds(vm, o).map(|n| Value::num(n as f64))
+        Ok(Value::num(length(vm, o).unwrap_or(0) as f64))
     }),
     getter("byteOffset", "get byteOffset", |vm, a| {
         let o = this_view(vm, a)?;
-        in_bounds(vm, o)?;
-        Ok(Value::num(view(vm, o).offset as f64))
+        let at = length(vm, o).map_or(0, |_| view(vm, o).offset);
+        Ok(Value::num(at as f64))
     }),
     m("getBigInt64", 1, |vm, a| read(vm, a, Elem::Big64)),
     m("getBigUint64", 1, |vm, a| read(vm, a, Elem::BigU64)),

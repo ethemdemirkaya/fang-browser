@@ -225,7 +225,7 @@ fn store(vm: &mut Vm, o: ObjId, t: f64) -> Value {
 
 fn year_text(y: f64) -> String {
     if y < 0.0 {
-        format!("-{:06}", -y)
+        format!("-{:04}", -y)
     } else {
         format!("{y:04}")
     }
@@ -448,6 +448,9 @@ pub(crate) const PROTO: &[Item] = &[
 /// know. NaN if it is something else.
 fn parse(vm: &mut Vm, s: &str) -> f64 {
     let s = s.trim();
+    if s.starts_with("-000000") {
+        return f64::NAN;
+    }
     match parse_iso(s) {
         Some((t, true)) => clip(vm.to_utc(t)),
         Some((t, false)) => clip(t),

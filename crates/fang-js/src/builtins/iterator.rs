@@ -139,8 +139,9 @@ fn array_step(vm: &mut Vm, this: Value) -> Res<Value> {
         }
         return Ok(Value::EMPTY);
     }
-    if let Some(Iter::Array { at, .. }) = iter_mut(vm, o) {
-        *at += 1.0;
+    // Asking for the length may have used the iterator meanwhile.
+    if let Some(Iter::Array { at: place, .. }) = iter_mut(vm, o) {
+        *place = at + 1.0;
     }
     if what == 0 {
         return Ok(Value::num(at));
@@ -430,6 +431,19 @@ impl Vm {
         };
         let next = self.get(o, Key::Str(self.names.next))?;
         Ok((iter, next))
+    }
+
+    /// Goes one step without asking for the value. False at the end.
+    pub(crate) fn iter_skip(&mut self, iter: Value, next: Value) -> Res<bool> {
+        if next == self.intr.array_iter_next {
+            return Ok(!array_step(self, iter)?.is_empty());
+        }
+        let r = self.call(next, iter, &[])?;
+        let Some(o) = r.as_obj() else {
+            return self.type_error("the result of an iterator is not an object");
+        };
+        let done = self.get(o, Key::Str(self.names.done))?;
+        Ok(!self.to_bool(done))
     }
 
     /// The next value, or `EMPTY` at the end.

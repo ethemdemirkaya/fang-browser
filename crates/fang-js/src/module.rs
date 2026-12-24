@@ -16,8 +16,10 @@ use crate::vm::{Abrupt, Res, Vm};
 enum State {
     New,
     Linked,
-    /// Started, may still wait for something.
+    /// It runs, or one that it needs.
     Running,
+    /// Started, but waits for something.
+    Waiting,
     Done,
 }
 
@@ -40,7 +42,19 @@ pub(crate) struct Module {
     scope: Option<Rc<StaticScope>>,
     env: EnvId,
     co: ObjId,
+    /// For the end, if somebody asked for it.
     promise: ObjId,
+    error: Option<Value>,
+    /// The module of its cycle that was started first.
+    root: u32,
+    /// The first module on the way here that it needs in turn.
+    first: u32,
+    /// Its turn among the modules that wait.
+    order: Option<u32>,
+    /// How many modules it waits for.
+    pending: u32,
+    /// The modules that wait for it.
+    parents: Vec<u32>,
     namespace: ObjId,
     meta: ObjId,
     /// Sorted by name, made when first needed.
@@ -53,6 +67,9 @@ impl Module {
         m.env(self.env);
         for o in [self.co, self.promise, self.namespace, self.meta] {
             m.obj(o);
+        }
+        if let Some(e) = self.error {
+            m.value(e);
         }
         if let Some(s) = &self.scope {
             m.scope(s);
@@ -114,6 +131,12 @@ impl Vm {
             env: EnvId::NONE,
             co: ObjId::NONE,
             promise: ObjId::NONE,
+            error: None,
+            root: id,
+            first: 0,
+            order: None,
+            pending: 0,
+            parents: Vec::new(),
             namespace: ObjId::NONE,
             meta: ObjId::NONE,
             exports: None,
@@ -402,101 +425,214 @@ impl Vm {
     pub(crate) fn run_module(&mut self, m: u32) -> Res<ObjId> {
         self.load_deps(m)?;
         self.link(m)?;
-        let mut order = Vec::new();
-        self.run_order(m, &mut order, &mut Vec::new());
+        self.evaluate(m)
+    }
+
+    // Running follows the standard closely (`Evaluate` and what it uses), because the order
+    // in which modules with `await` run can be seen by scripts.
+
+    fn evaluate(&mut self, m: u32) -> Res<ObjId> {
+        let m = match self.module(m).state {
+            State::Waiting | State::Done => self.module(m).root,
+            _ => m,
+        };
+        if !self.module(m).promise.is_none() {
+            return Ok(self.module(m).promise);
+        }
         let done = promise::new(self);
-        let list = order.into_iter().map(|m| Value::int(m as i32)).collect();
-        self.run_list(list, 0, done)?;
+        self.modules[m as usize].promise = done;
+        let mut open = Vec::new();
+        match self.evaluate_inner(m, &mut open, 0) {
+            Ok(_) => {
+                if self.module(m).order.is_none() {
+                    promise::resolve(self, done, Value::UNDEFINED);
+                }
+            }
+            Err(Abrupt::Throw) => {
+                let e = self.take_exception();
+                for x in open {
+                    let x = &mut self.modules[x as usize];
+                    x.state = State::Done;
+                    x.error = Some(e);
+                }
+                promise::reject(self, done, e);
+            }
+            Err(stop) => return Err(stop),
+        }
         Ok(done)
     }
 
-    /// Modules come after the ones they need.
-    fn run_order(&self, m: u32, out: &mut Vec<u32>, seen: &mut Vec<u32>) {
-        // An explicit stack, because chains of modules can be long.
-        let mut stack = vec![(m, 0)];
-        seen.push(m);
-        while let Some((m, i)) = stack.pop() {
-            match self.module(m).deps.get(i) {
-                Some(&d) => {
-                    stack.push((m, i + 1));
-                    if !seen.contains(&d) {
-                        seen.push(d);
-                        stack.push((d, 0));
+    /// Runs a module after the ones it needs. `open` holds the modules that may still turn
+    /// out to be part of a cycle.
+    fn evaluate_inner(&mut self, m: u32, open: &mut Vec<u32>, mut index: u32) -> Res<u32> {
+        match self.module(m).state {
+            State::Waiting | State::Done => {
+                return match self.module(m).error {
+                    Some(e) => self.throw(e),
+                    None => Ok(index),
+                };
+            }
+            State::Running => return Ok(index),
+            _ => {}
+        }
+        if !self.native_stack.ok() {
+            return self.range_error("the modules need each other in a chain that is too long");
+        }
+        let start = index;
+        let x = &mut self.modules[m as usize];
+        x.state = State::Running;
+        x.first = start;
+        x.root = m;
+        index += 1;
+        open.push(m);
+        for i in 0..self.module(m).deps.len() {
+            let mut d = self.module(m).deps[i];
+            index = self.evaluate_inner(d, open, index)?;
+            if self.module(d).state == State::Running {
+                let first = self.module(d).first.min(self.module(m).first);
+                self.modules[m as usize].first = first;
+            } else {
+                d = self.module(d).root;
+                if let Some(e) = self.module(d).error {
+                    return self.throw(e);
+                }
+            }
+            if self.module(d).order.is_some() {
+                self.modules[m as usize].pending += 1;
+                self.modules[d as usize].parents.push(m);
+            }
+        }
+        if self.module(m).pending > 0 || self.module(m).ast.has_await {
+            self.module_order += 1;
+            self.modules[m as usize].order = Some(self.module_order);
+            if self.module(m).pending == 0 {
+                self.execute_async(m)?;
+            }
+        } else {
+            self.execute(m)?;
+        }
+        if self.module(m).first == start {
+            while let Some(x) = open.pop() {
+                let module = &mut self.modules[x as usize];
+                module.root = m;
+                module.state = if module.order.is_some() {
+                    State::Waiting
+                } else {
+                    State::Done
+                };
+                if x == m {
+                    break;
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// Runs a module that does not wait for anything.
+    fn execute(&mut self, m: u32) -> Res<()> {
+        let co = self.module(m).co;
+        let p = self.start_coroutine(co)?;
+        if promise::state(self, p) == promise::State::Rejected {
+            promise::mark_handled(self, p);
+            let e = promise::value(self, p);
+            return self.throw(e);
+        }
+        Ok(())
+    }
+
+    fn execute_async(&mut self, m: u32) -> Res<()> {
+        let co = self.module(m).co;
+        let p = self.start_coroutine(co)?;
+        let ends: [crate::vm::NativeFn; 2] = [
+            |vm, a| {
+                let m = vm.captured(a, 0).as_int().unwrap_or(0) as u32;
+                vm.module_ended(m)?;
+                Ok(Value::UNDEFINED)
+            },
+            |vm, a| {
+                let m = vm.captured(a, 0).as_int().unwrap_or(0) as u32;
+                let e = vm.arg(a, 0);
+                vm.module_failed(m, e);
+                Ok(Value::UNDEFINED)
+            },
+        ];
+        let [ok, err] =
+            ends.map(|f| Value::obj(self.closure("", 1, f, vec![Value::int(m as i32)])));
+        let cap = Cap::NONE;
+        promise::react(self, p, Reaction::Then { ok, err, cap });
+        Ok(())
+    }
+
+    /// A module that had to wait has ended. Runs the ones that waited for it.
+    fn module_ended(&mut self, m: u32) -> Res<()> {
+        if self.module(m).state == State::Done {
+            return Ok(());
+        }
+        self.module_done(m);
+        let mut ready = Vec::new();
+        let mut todo = vec![m];
+        while let Some(m) = todo.pop() {
+            for p in self.module(m).parents.clone() {
+                let root = self.module(p).root;
+                if ready.contains(&p) || self.module(root).error.is_some() {
+                    continue;
+                }
+                self.modules[p as usize].pending -= 1;
+                if self.module(p).pending == 0 {
+                    ready.push(p);
+                    if !self.module(p).ast.has_await {
+                        todo.push(p);
                     }
                 }
-                None => out.push(m),
             }
+        }
+        ready.sort_by_key(|&m| self.module(m).order);
+        for m in ready {
+            if self.module(m).state == State::Done {
+                continue;
+            }
+            if self.module(m).ast.has_await {
+                self.execute_async(m)?;
+                continue;
+            }
+            match self.execute(m) {
+                Ok(()) => self.module_done(m),
+                Err(Abrupt::Throw) => {
+                    let e = self.take_exception();
+                    self.module_failed(m, e);
+                }
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(())
+    }
+
+    fn module_done(&mut self, m: u32) {
+        let x = &mut self.modules[m as usize];
+        x.order = None;
+        x.state = State::Done;
+        let p = x.promise;
+        if !p.is_none() {
+            promise::resolve(self, p, Value::UNDEFINED);
         }
     }
 
-    /// Runs modules one after the other. Goes on later if one has to wait.
-    fn run_list(&mut self, list: Vec<Value>, from: usize, done: ObjId) -> Res<()> {
-        for i in from..list.len() {
-            let m = list[i].as_int().unwrap_or(0) as u32;
-            if self.module(m).state == State::Linked {
-                self.modules[m as usize].state = State::Running;
-                let co = self.module(m).co;
-                self.modules[m as usize].promise = self.start_coroutine(co)?;
-            }
-            let p = self.module(m).promise;
-            if p.is_none() {
+    fn module_failed(&mut self, m: u32, e: Value) {
+        let mut todo = vec![m];
+        while let Some(m) = todo.pop() {
+            let x = &mut self.modules[m as usize];
+            if x.state == State::Done {
                 continue;
             }
-            match promise::state(self, p) {
-                promise::State::Fulfilled => self.modules[m as usize].state = State::Done,
-                promise::State::Rejected => {
-                    promise::mark_handled(self, p);
-                    let e = promise::value(self, p);
-                    promise::reject(self, done, e);
-                    return Ok(());
-                }
-                promise::State::Pending => {
-                    let last = i + 1 == list.len();
-                    // A module that waits for itself through a cycle would never end.
-                    if last && self.module(m).state == State::Done {
-                        continue;
-                    }
-                    let mut data = vec![Value::obj(done), Value::int(i as i32 + 1)];
-                    data.extend(list);
-                    let go_on = self.closure(
-                        "",
-                        1,
-                        |vm, a| {
-                            let Kind::Closure(c) = &vm.heap.obj(a.callee).kind else {
-                                return Ok(Value::UNDEFINED);
-                            };
-                            let data = c.data.clone();
-                            if let (Some(done), Some(from)) = (data[0].as_obj(), data[1].as_int()) {
-                                vm.run_list(data[2..].to_vec(), from as usize, done)?;
-                            }
-                            Ok(Value::UNDEFINED)
-                        },
-                        data,
-                    );
-                    let fail = self.closure(
-                        "",
-                        1,
-                        |vm, a| {
-                            let e = vm.arg(a, 0);
-                            if let Some(p) = vm.captured(a, 0).as_obj() {
-                                promise::reject(vm, p, e);
-                            }
-                            Ok(Value::UNDEFINED)
-                        },
-                        vec![Value::obj(done)],
-                    );
-                    let r = Reaction::Then {
-                        ok: Value::obj(go_on),
-                        err: Value::obj(fail),
-                        cap: Cap::NONE,
-                    };
-                    promise::react(self, p, r);
-                    return Ok(());
-                }
+            x.error = Some(e);
+            x.state = State::Done;
+            x.order = None;
+            todo.extend(x.parents.iter().rev());
+            let p = x.promise;
+            if !p.is_none() {
+                promise::reject(self, p, e);
             }
         }
-        promise::resolve(self, done, Value::UNDEFINED);
-        Ok(())
     }
 
     pub(crate) fn import_meta(&mut self, script: &Rc<Script>) -> Res<Value> {
@@ -524,7 +660,8 @@ impl Vm {
         options: Value,
     ) -> Res<Value> {
         let p = promise::new(self);
-        let from = script.name.clone();
+        let base = script.base.borrow().clone();
+        let from = base.unwrap_or_else(|| script.name.clone());
         let r = self.import_now(&from, what, options, p);
         match r {
             Ok(()) => {}
@@ -561,23 +698,48 @@ impl Vm {
                 }
             }
         }
-        let handle = self.keep(Value::obj(p));
-        let kind_handle = self.keep(if kind.is_none() {
+        // Both must stay alive until the host is ready.
+        let kind_value = if kind.is_none() {
             Value::UNDEFINED
         } else {
             Value::str(kind)
-        });
-        debug_assert_eq!(kind_handle, handle + 1);
+        };
+        let pair = self.array(vec![Value::obj(p), kind_value]);
+        let handle = self.keep(Value::obj(pair));
         let loaded = self.load(&request, from, kind, Some(ImportId(handle)));
         if let Ok(None) = loaded {
             return Ok(());
         }
-        self.drop_kept(kind_handle);
         self.drop_kept(handle);
         if let Some(m) = loaded? {
-            self.finish_import_with(m, p)?;
+            // It never runs before the script that asks for it has ended.
+            let start = self.closure(
+                "",
+                0,
+                |vm, a| {
+                    let (m, p) = (vm.captured(a, 0).as_int(), vm.captured(a, 1).as_obj());
+                    if let (Some(m), Some(p)) = (m, p) {
+                        vm.import_ready(m as u32, p)?;
+                    }
+                    Ok(Value::UNDEFINED)
+                },
+                vec![Value::int(m as i32), Value::obj(p)],
+            );
+            self.queue_job(Value::obj(start), Vec::new());
         }
         Ok(())
+    }
+
+    /// Runs the module for an `import()`. Errors go to its promise.
+    fn import_ready(&mut self, m: u32, p: ObjId) -> Res<()> {
+        match self.finish_import_with(m, p) {
+            Err(Abrupt::Throw) => {
+                let e = self.take_exception();
+                promise::reject(self, p, e);
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     fn finish_import_with(&mut self, m: u32, p: ObjId) -> Res<()> {
@@ -626,13 +788,13 @@ impl Vm {
         name: &str,
         source: Result<&str, &str>,
     ) -> Res<()> {
-        let p = self.handles[id.0 as usize];
-        let kind = self.handles[id.0 as usize + 1]
-            .as_str()
-            .unwrap_or(StrId::NONE);
-        self.temp.push(p);
-        self.drop_kept(id.0 + 1);
+        let pair = self.handles[id.0 as usize];
+        self.temp.push(pair);
         self.drop_kept(id.0);
+        let items = pair.as_obj().and_then(|o| self.dense(o).cloned());
+        let items = items.unwrap_or_default();
+        let [p, kind] = items[..] else { return Ok(()) };
+        let kind = kind.as_str().unwrap_or(StrId::NONE);
         let Some(p) = p.as_obj() else { return Ok(()) };
         let r = match source {
             Ok(s) => {

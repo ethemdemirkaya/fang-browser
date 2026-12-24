@@ -67,6 +67,10 @@ impl Matcher {
                     while i < t.len() && !first.has(t.at(i) as u32) {
                         i += 1;
                     }
+                    if p.unicode() {
+                        // Not in the middle of a pair, whose parts are no characters.
+                        i = t.pair_start(i).max(self.start as usize);
+                    }
                     steps = steps.saturating_sub((i - self.start as usize) / 8);
                     self.start = i as u32;
                 }

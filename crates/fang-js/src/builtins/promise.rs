@@ -340,6 +340,19 @@ pub(crate) fn species(vm: &mut Vm, o: ObjId, default: ObjId) -> Res<Value> {
     if c.is_undefined() || c == default && vm.heap.obj(vm.intr.promise_ctor).has(flag::LAZY) {
         return Ok(default);
     }
+    species_by(vm, c, default)
+}
+
+/// The same for a `constructor` that was read already.
+pub(crate) fn species_of(vm: &mut Vm, c: Value, default: ObjId) -> Res<Value> {
+    let default = Value::obj(default);
+    if c.is_undefined() {
+        return Ok(default);
+    }
+    species_by(vm, c, default)
+}
+
+fn species_by(vm: &mut Vm, c: Value, default: Value) -> Res<Value> {
     let Some(c) = c.as_obj() else {
         return vm.type_error("constructor is not an object");
     };
@@ -534,6 +547,8 @@ pub(crate) const STATICS: &[Item] = &[
         let f = vm.arg(a, 0);
         let args: Vec<Value> = vm.args(a).iter().skip(1).copied().collect();
         match vm.call(f, Value::UNDEFINED, &args) {
+            // A promise of the same class is given as it is.
+            Ok(v) if is_promise(vm, v).is_some() => return resolve_with(vm, a.this, v),
             Ok(v) => cap.settle(vm, true, v)?,
             Err(Abrupt::Throw) => {
                 let e = vm.take_exception();

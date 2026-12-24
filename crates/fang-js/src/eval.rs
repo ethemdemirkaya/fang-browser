@@ -34,6 +34,7 @@ impl Vm {
         Rc::new(Script {
             name: name.into(),
             source: source.into(),
+            base: RefCell::default(),
             known: RefCell::default(),
             is_module,
             module: Cell::new(None),
@@ -86,8 +87,18 @@ impl Vm {
     pub(crate) fn run_script(&mut self, name: &str, source: &[u8]) -> Res<Value> {
         let script = self.new_script(name, source, false);
         let (info, out, _) = self.compile_script(&script, FnKind::Script, false, 0, None)?;
-        self.declare_globals(&out, false)?;
-        self.run_code(info, EnvId::NONE, Value::obj(self.global))
+        let env = self.top_env(&out, EnvId::NONE);
+        self.declare_globals(&out, false, env)?;
+        self.run_code(info, env, Value::obj(self.global))
+    }
+
+    /// The environment for the outermost scope of a script.
+    fn top_env(&mut self, out: &Output, around: EnvId) -> EnvId {
+        if out.top_vars == 0 {
+            return around;
+        }
+        let vars = vec![Value::EMPTY; out.top_vars as usize];
+        self.heap.env(around, vars.into())
     }
 
     fn run_code(&mut self, info: Rc<FuncInfo>, env: EnvId, this: Value) -> Res<Value> {
@@ -96,7 +107,7 @@ impl Vm {
     }
 
     /// `GlobalDeclarationInstantiation` and the same for `eval` in the global scope.
-    fn declare_globals(&mut self, out: &Output, is_eval: bool) -> Res<()> {
+    fn declare_globals(&mut self, out: &Output, is_eval: bool, env: EnvId) -> Res<()> {
         let g = &out.globals;
         let global = self.global;
         let taken = |vm: &mut Vm, name: StrId| {
@@ -153,7 +164,7 @@ impl Vm {
         };
         for &(name, f) in &g.funcs {
             let info = out.code.funcs[f as usize].clone();
-            let f = self.function(info, EnvId::NONE);
+            let f = self.function(info, env);
             let old = self.get_own(global, Key::Str(name))?;
             let d = if old.is_none_or(|p| p.attrs & attr::C != 0) {
                 Desc::data(Value::obj(f), attrs)
@@ -194,8 +205,9 @@ impl Vm {
         let source = to_wtf8(self.heap.flat(s));
         let script = self.new_script("eval", &source, false);
         let (info, out, _) = self.compile_script(&script, FnKind::Eval, false, 0, None)?;
-        self.declare_globals(&out, true)?;
-        self.run_code(info, EnvId::NONE, Value::obj(self.global))
+        let env = self.top_env(&out, EnvId::NONE);
+        self.declare_globals(&out, true, env)?;
+        self.run_code(info, env, Value::obj(self.global))
     }
 
     /// `eval(text)`, which sees the variables around it.
@@ -213,8 +225,17 @@ impl Vm {
         self.check_eval()?;
         let source = to_wtf8(self.heap.flat(s));
         let script = self.new_script("eval", &source, false);
+        // `import()` in the text starts from the same place.
+        if let Some(f) = self.frames.last() {
+            let around = &f.code.info.script;
+            let base = around.base.borrow().clone();
+            *script.base.borrow_mut() = Some(base.unwrap_or_else(|| around.name.clone()));
+        }
+        let in_params = rules & ctx::IN_PARAMS != 0;
+        let rules = rules & !ctx::IN_PARAMS;
         let (info, out, _) =
             self.compile_script(&script, FnKind::Eval, strict, rules, scope.clone())?;
+        let new_env = self.top_env(&out, env);
         // `var` and functions go to the nearest function or to the global object.
         let g = &out.globals;
         let (mut object, mut here) = (ObjId::NONE, env);
@@ -232,7 +253,8 @@ impl Vm {
                         let Some(i) = x.vars.iter().position(|v| v.name == name) else {
                             continue;
                         };
-                        if x.vars[i].kind.lexical()
+                        if in_params
+                            || x.vars[i].kind.lexical()
                             || x.vars[i].kind == crate::ast::DeclKind::Func && s_is_block(x)
                         {
                             let name = self.heap.text(name).to_rust();
@@ -248,7 +270,7 @@ impl Vm {
             s = x.parent.as_ref();
         }
         if object.is_none() && found.is_empty() {
-            self.declare_globals(&out, true)?;
+            self.declare_globals(&out, true, new_env)?;
         } else {
             for &name in &g.vars {
                 let key = Key::Str(name);
@@ -262,7 +284,7 @@ impl Vm {
             }
             for &(name, f) in &g.funcs {
                 let info = out.code.funcs[f as usize].clone();
-                let f = Value::obj(self.function(info, env));
+                let f = Value::obj(self.function(info, new_env));
                 if let Some(&(_, env, i)) = found.iter().find(|f| f.0 == name) {
                     self.heap.env_mut(env).vars[i] = f;
                 } else if !object.is_none() {
@@ -270,7 +292,7 @@ impl Vm {
                 }
             }
         }
-        self.run_code(info, env, Value::UNDEFINED)
+        self.run_code(info, new_env, Value::obj(self.global))
     }
 
     /// `new Function(a, b, body)` and its relatives.
@@ -295,10 +317,10 @@ impl Vm {
         };
         // Parameters and body must each be correct, so that a trick like `*/` in one of
         // them cannot change the meaning of the whole.
-        for (kind, text) in [(FnKind::Arrow, &params), (FnKind::Normal, &body)] {
+        for (is_params, text) in [(true, &params), (false, &body)] {
             let part = self.new_script("Function", text, false);
             let env = self.parser_env();
-            if let Err(e) = parser::check_part(env, &part, kind, is_async, is_gen) {
+            if let Err(e) = parser::check_part(env, &part, is_params, is_async, is_gen) {
                 return self.throw_syntax(&part, &e);
             }
         }

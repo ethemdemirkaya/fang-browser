@@ -11,6 +11,8 @@ use crate::value::*;
 /// A piece of source text that was given to the engine.
 pub(crate) struct Script {
     pub name: String,
+    /// For the text of an `eval`: the script it stands in.
+    pub base: RefCell<Option<String>>,
     /// UTF-8, but lone halves of UTF-16 pairs are allowed.
     pub source: Box<[u8]>,
     /// Functions that were read once but whose code was not made, by the place where their
@@ -71,6 +73,8 @@ pub(crate) mod ctx {
     pub const NO_AWAIT: u8 = 32;
     /// A constructor of a class with fields.
     pub const FIELDS: u8 = 64;
+    /// Only for `eval`: it stands in the parameters of a function.
+    pub const IN_PARAMS: u8 = 128;
 }
 
 /// What reading a function once tells about it.

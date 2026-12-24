@@ -319,6 +319,9 @@ pub(crate) const PROTO: &[Item] = &[
     m("sort", 1, |vm, a| {
         let f = compare_function(vm, a)?;
         let (o, n) = this(vm, a)?;
+        if n < 2.0 {
+            return Ok(Value::obj(o));
+        }
         let mut all = Vec::new();
         walk(vm, o, n, |vm, _, v| {
             vm.hold(v);
@@ -331,9 +334,11 @@ pub(crate) const PROTO: &[Item] = &[
             vm.put(o, Key::Index(i as u32), v)?;
         }
         let mut i = count as f64;
+        let is_proxy = matches!(vm.heap.obj(o).kind, Kind::Proxy(_));
         while i < n {
             let k = vm.index_key(i);
-            if vm.has(o, k)? {
+            // Only a proxy can see whether something that is not there gets deleted.
+            if is_proxy || vm.has_own(o, k)? {
                 remove(vm, o, k)?;
             }
             vm.tick(1)?;
@@ -349,8 +354,12 @@ pub(crate) const PROTO: &[Item] = &[
     }),
     m("toReversed", 0, |vm, a| {
         let (o, n) = this(vm, a)?;
-        let mut all = copy(vm, o, n)?;
-        all.reverse();
+        check_size(vm, n)?;
+        let mut all = Vec::with_capacity(n as usize);
+        for i in (0..n as u32).rev() {
+            all.push(get(vm, o, i as f64)?);
+            vm.tick(1)?;
+        }
         Ok(Value::obj(vm.array(all)))
     }),
     m("toSorted", 1, |vm, a| {
@@ -392,9 +401,11 @@ pub(crate) const PROTO: &[Item] = &[
         if vm.is_callable(f) {
             return vm.call(f, Value::obj(o), &[]);
         }
-        let key = vm.heap.key("toString");
-        let f = vm.get(vm.intr.object_proto, key)?;
-        vm.call(f, Value::obj(o), &[])
+        let a = Args {
+            this: Value::obj(o),
+            ..*a
+        };
+        object::to_string(vm, &a)
     }),
     m("unshift", 1, |vm, a| {
         let (o, n) = this(vm, a)?;
@@ -430,8 +441,16 @@ pub(crate) const PROTO: &[Item] = &[
         if i < 0.0 || i >= n {
             return vm.range_error("the index is outside the array");
         }
-        let mut all = copy(vm, o, n)?;
-        all[i as usize] = v;
+        check_size(vm, n)?;
+        let mut all = Vec::with_capacity(n as usize);
+        for k in 0..n as u32 {
+            all.push(if k as f64 == i {
+                v
+            } else {
+                get(vm, o, k as f64)?
+            });
+            vm.tick(1)?;
+        }
         Ok(Value::obj(vm.array(all)))
     }),
     Item::Known(Name::Sym(|s| s.iterator), |i| i.array_values, attr::HIDDEN),

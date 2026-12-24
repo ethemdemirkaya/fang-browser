@@ -72,6 +72,16 @@ impl<'a> Text<'a> {
         (first, 1)
     }
 
+    /// The place `i`, or the one before it if `i` is between the halves of a pair.
+    pub fn pair_start(self, i: usize) -> usize {
+        let second = self.get(i).is_some_and(|u| (0xDC00..0xE000).contains(&u));
+        if second && i > 0 && self.code_point(i - 1).1 == 2 {
+            i - 1
+        } else {
+            i
+        }
+    }
+
     pub fn slice(self, from: usize, to: usize) -> Text<'a> {
         match self {
             Text::Latin(b) => Text::Latin(&b[from..to]),

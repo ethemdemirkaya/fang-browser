@@ -522,7 +522,7 @@ pub(crate) fn is_array(vm: &mut Vm, v: Value) -> Res<bool> {
     }
 }
 
-fn to_string(vm: &mut Vm, a: &Args) -> Res<Value> {
+pub(crate) fn to_string(vm: &mut Vm, a: &Args) -> Res<Value> {
     if a.this.is_nullish() {
         return Ok(vm.string(if a.this.is_null() {
             "[object Null]"

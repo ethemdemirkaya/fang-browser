@@ -63,7 +63,7 @@ pub(crate) const fn ctor_of(n: usize) -> Spec {
     Spec {
         what: What::Func(CTORS[n]),
         proto: |i| i.typed_ctor,
-        items: STATICS[n],
+        items: if n == 1 { base64::STATICS } else { STATICS[n] },
     }
 }
 
@@ -71,7 +71,7 @@ pub(crate) const fn proto_of(n: usize) -> Spec {
     Spec {
         what: What::Plain,
         proto: |i| i.typed_proto,
-        items: PROTOS[n],
+        items: if n == 1 { base64::PROTO } else { PROTOS[n] },
     }
 }
 
@@ -268,7 +268,7 @@ fn species_of(vm: &mut Vm, o: ObjId) -> Res<Value> {
     if c == Value::obj(default) && vm.heap.obj(vm.intr.typed_ctor).has(flag::LAZY) {
         return Ok(c);
     }
-    promise::species(vm, o, default)
+    promise::species_of(vm, c, default)
 }
 
 /// `TypedArraySpeciesCreate`
@@ -644,7 +644,9 @@ pub(crate) const BASE_PROTO: &[Item] = &[
             let from = from as usize;
             let end = (to as usize).min(now);
             let count = end.saturating_sub(from);
-            if view(vm, o).kind == view(vm, new).kind {
+            if count == 0 {
+                // The array became smaller meanwhile.
+            } else if view(vm, o).kind == view(vm, new).kind {
                 copy_bytewise(vm, o, from, new, count);
             } else {
                 for i in 0..count {

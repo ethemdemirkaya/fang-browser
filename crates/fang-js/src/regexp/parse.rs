@@ -2,7 +2,7 @@
 
 use super::set::{MAX, Set};
 use super::*;
-use icu_properties::props::{GeneralCategory, GeneralCategoryGroup, Script};
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup, Script, WhiteSpace};
 use icu_properties::script::ScriptWithExtensions;
 use icu_properties::{CodePointMapData, CodePointSetData, PropertyParser};
 
@@ -657,6 +657,10 @@ impl Parser<'_> {
                 "Any" => Some(Set::from_ranges(vec![(0, MAX)])),
                 "Assigned" => category("Unassigned").map(|s| s.not()),
                 "ASCII" => Some(Set::from_ranges(vec![(0, 127)])),
+                // The only short name that ICU leaves out.
+                "space" => Some(of_ranges(
+                    CodePointSetData::new::<WhiteSpace>().iter_ranges(),
+                )),
                 _ => CodePointSetData::new_for_ecma262(text.as_bytes())
                     .map(|s| of_ranges(s.iter_ranges())),
             }),
@@ -797,7 +801,11 @@ impl Parser<'_> {
             if p.ignore {
                 Class {
                     ranges: c.set().closed(true).ranges().collect(),
-                    ..c
+                    strings: c
+                        .strings
+                        .iter()
+                        .map(|s| s.iter().map(|&c| fold::canonical(c, true)).collect())
+                        .collect(),
                 }
             } else {
                 c

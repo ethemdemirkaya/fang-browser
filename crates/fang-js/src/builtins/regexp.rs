@@ -114,14 +114,66 @@ fn texts(vm: &mut Vm, source: Value, flags: Value) -> Res<(StrId, StrId)> {
 
 /// One of the old properties like `RegExp.$1`.
 const fn old(name: &'static str, full: &'static str, f: crate::vm::NativeFn) -> Item {
+    Item::Get(Name::Text(name), def(full, 0, f), None)
+}
+
+const fn input(name: &'static str, get: &'static str, set: &'static str) -> Item {
     Item::Get(
         Name::Text(name),
-        def(full, 0, f),
-        Some(def("", 1, |_, _| Ok(Value::UNDEFINED))),
+        def(get, 0, |vm, a| {
+            check_old(vm, a)?;
+            if vm.regexp_input.is_undefined() {
+                return Ok(Value::str(vm.heap.empty));
+            }
+            Ok(vm.regexp_input)
+        }),
+        Some(def(set, 1, |vm, a| {
+            check_old(vm, a)?;
+            let v = vm.arg(a, 0);
+            let s = vm.to_string(v)?;
+            vm.regexp_input = Value::str(s);
+            Ok(Value::UNDEFINED)
+        })),
     )
 }
 
-fn last(vm: &mut Vm, n: usize) -> Res<Value> {
+/// Old properties work only on `RegExp` itself.
+fn check_old(vm: &mut Vm, a: &Args) -> Res<()> {
+    if a.this != Value::obj(vm.intr.regexp_ctor) {
+        return vm.type_error("this is not RegExp");
+    }
+    Ok(())
+}
+
+/// The text before or after the last match.
+fn around(vm: &mut Vm, a: &Args, after: bool) -> Res<Value> {
+    check_old(vm, a)?;
+    let found = vm
+        .last_match
+        .as_ref()
+        .and_then(|m| Some((m.0, m.1.first().copied().flatten()?)));
+    let Some((text, (from, to))) = found else {
+        return Ok(Value::str(vm.heap.empty));
+    };
+    let len = vm.heap.str_len(text) as u32;
+    if after {
+        part(vm, text, to, len)
+    } else {
+        part(vm, text, 0, from)
+    }
+}
+
+fn last_group(vm: &mut Vm, a: &Args) -> Res<Value> {
+    let n = vm.last_match.as_ref().map_or(0, |m| m.1.len() - 1);
+    if n == 0 {
+        check_old(vm, a)?;
+        return Ok(Value::str(vm.heap.empty));
+    }
+    last(vm, a, n)
+}
+
+fn last(vm: &mut Vm, a: &Args, n: usize) -> Res<Value> {
+    check_old(vm, a)?;
     let Some(m) = &vm.last_match else {
         return Ok(Value::str(vm.heap.empty));
     };
@@ -174,17 +226,29 @@ pub(crate) const STATICS: &[Item] = &[
         }
         give(vm, b)
     }),
-    old("$1", "get $1", |vm, _| last(vm, 1)),
-    old("$2", "get $2", |vm, _| last(vm, 2)),
-    old("$3", "get $3", |vm, _| last(vm, 3)),
-    old("$4", "get $4", |vm, _| last(vm, 4)),
-    old("$5", "get $5", |vm, _| last(vm, 5)),
-    old("$6", "get $6", |vm, _| last(vm, 6)),
-    old("$7", "get $7", |vm, _| last(vm, 7)),
-    old("$8", "get $8", |vm, _| last(vm, 8)),
-    old("$9", "get $9", |vm, _| last(vm, 9)),
-    old("lastMatch", "get lastMatch", |vm, _| last(vm, 0)),
-    old("$&", "get $&", |vm, _| last(vm, 0)),
+    old("$1", "get $1", |vm, a| last(vm, a, 1)),
+    old("$2", "get $2", |vm, a| last(vm, a, 2)),
+    old("$3", "get $3", |vm, a| last(vm, a, 3)),
+    old("$4", "get $4", |vm, a| last(vm, a, 4)),
+    old("$5", "get $5", |vm, a| last(vm, a, 5)),
+    old("$6", "get $6", |vm, a| last(vm, a, 6)),
+    old("$7", "get $7", |vm, a| last(vm, a, 7)),
+    old("$8", "get $8", |vm, a| last(vm, a, 8)),
+    old("$9", "get $9", |vm, a| last(vm, a, 9)),
+    old("lastMatch", "get lastMatch", |vm, a| last(vm, a, 0)),
+    old("$&", "get $&", |vm, a| last(vm, a, 0)),
+    old("lastParen", "get lastParen", last_group),
+    old("$+", "get $+", last_group),
+    old("leftContext", "get leftContext", |vm, a| {
+        around(vm, a, false)
+    }),
+    old("$`", "get $`", |vm, a| around(vm, a, false)),
+    old("rightContext", "get rightContext", |vm, a| {
+        around(vm, a, true)
+    }),
+    old("$'", "get $'", |vm, a| around(vm, a, true)),
+    input("input", "get input", "set input"),
+    input("$_", "get $_", "set $_"),
 ];
 
 fn part(vm: &mut Vm, s: StrId, from: u32, to: u32) -> Res<Value> {
@@ -234,7 +298,11 @@ fn exec_raw(vm: &mut Vm, r: ObjId, s: StrId) -> Res<Option<Vec<u32>>> {
     let from = if global || sticky { at } else { 0.0 };
     let mut found = None;
     if from <= vm.heap.str_len(s) as f64 {
-        found = run(vm, &p, s, from as usize, sticky)?;
+        let mut from = from as usize;
+        if p.unicode() {
+            from = vm.heap.flat(s).pair_start(from);
+        }
+        found = run(vm, &p, s, from, sticky)?;
     }
     match &found {
         Some(regs) => {
@@ -247,6 +315,7 @@ fn exec_raw(vm: &mut Vm, r: ObjId, s: StrId) -> Res<Option<Vec<u32>>> {
                 .map(|c| (c[0] != NONE && c[1] != NONE).then_some((c[0], c[1])))
                 .collect();
             vm.last_match = Some(Box::new((s, all)));
+            vm.regexp_input = Value::str(s);
         }
         None => {
             if global || sticky {
@@ -426,8 +495,12 @@ pub(crate) const PROTO: &[Item] = &[
     constructor(|i| i.regexp_ctor),
     Item::Known(Name::Text("exec"), |i| i.regexp_exec, attr::HIDDEN),
     m("compile", 2, |vm, a| {
-        if data(vm, a.this).is_none() {
-            return vm.type_error("this is not a regular expression");
+        let plain = a
+            .this
+            .as_obj()
+            .is_some_and(|o| vm.heap.proto(o) == vm.intr.regexp_proto);
+        if data(vm, a.this).is_none() || !plain {
+            return vm.type_error("this is not a plain regular expression");
         }
         let (v, f) = (vm.arg(a, 0), vm.arg(a, 1));
         let (source, flags) = match data(vm, v) {
@@ -725,6 +798,7 @@ fn replace(vm: &mut Vm, a: &Args) -> Res<Value> {
                 text: s,
                 from,
                 to: from + size,
+                matched: matched.as_str(),
                 groups,
                 named,
             };

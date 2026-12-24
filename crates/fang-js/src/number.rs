@@ -95,6 +95,9 @@ fn round(n: f64, count: i32) -> (String, i32) {
 }
 
 pub(crate) fn to_fixed(n: f64, places: i32) -> String {
+    if n.is_nan() || n.abs() >= 1e21 {
+        return to_string(n);
+    }
     if n < 0.0 {
         let s = to_fixed(-n, places);
         // -0.0000001 rounds to "-0.00", but -0 itself gives "0.00".
