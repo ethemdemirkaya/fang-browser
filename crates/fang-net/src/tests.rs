@@ -1,0 +1,352 @@
+//! Tests of the whole client against a small server on this computer.
+
+use crate::*;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Answers every request with the result of a function, and remembers what it saw.
+pub(crate) struct Server {
+    pub url: Url,
+    pub connections: Arc<AtomicUsize>,
+    pub seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    /// An empty answer closes the connection.
+    pub fn start(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = Self {
+            url: Url::parse(&url).unwrap(),
+            connections: Arc::default(),
+            seen: Arc::default(),
+        };
+        let (connections, seen) = (server.connections.clone(), server.seen.clone());
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                connections.fetch_add(1, Ordering::SeqCst);
+                let (seen, answer) = (seen.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    while let Some(request) = read_request(&mut stream) {
+                        let answer = answer(&request);
+                        seen.lock().unwrap().push(request);
+                        if answer.is_empty() || stream.write_all(answer.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        server
+    }
+
+    pub fn at(&self, path: &str) -> Url {
+        self.url.join(path).unwrap()
+    }
+
+    pub fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut request = Vec::new();
+    let mut byte = [0];
+    while !request.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).ok()?;
+        request.push(byte[0]);
+    }
+    let head = String::from_utf8(request).ok()?;
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .map_or(0, |length| length.parse().unwrap());
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).ok()?;
+    Some(head + &String::from_utf8(body).ok()?)
+}
+
+pub(crate) fn ok(headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+        body.len()
+    )
+}
+
+fn redirect(to: &str) -> String {
+    format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+}
+
+fn path(request: &str) -> &str {
+    request.split(' ').nth(1).unwrap()
+}
+
+#[test]
+fn follows_redirects() {
+    let server = Server::start(|request| match path(request) {
+        "/a?b=c" => redirect("/next"),
+        _ => ok("", "ok"),
+    });
+    let response = get(&server.at("/a?b=c#d")).unwrap();
+    assert_eq!((response.status, &response.body[..]), (200, &b"ok"[..]));
+    assert_eq!(
+        (response.url.path(), response.url.fragment()),
+        ("/next", Some("d"))
+    );
+    let seen = server.seen();
+    assert!(seen[0].starts_with("GET /a?b=c HTTP/1.1\r\n"));
+    let host = format!("Host: 127.0.0.1:{}\r\n", server.url.port().unwrap());
+    assert!(seen[0].contains(&host));
+    assert!(seen[0].contains("Sec-GPC: 1\r\n"));
+}
+
+#[test]
+fn refuses_redirects_out_of_the_web() {
+    for target in [
+        "file:///C:/secret",
+        "javascript:x",
+        "data:,x",
+        "http://a.test:25/",
+    ] {
+        let server = Server::start(move |_| redirect(target));
+        assert!(get(&server.url).is_err(), "{target}");
+    }
+    let server = Server::start(|_| redirect("/"));
+    assert_eq!(get(&server.url).unwrap_err(), Error::TooManyRedirects);
+}
+
+#[test]
+fn completes_typed_addresses() {
+    let check = |text, want| assert_eq!(parse_address(text).unwrap().as_str(), want);
+    check("example.com", "https://example.com/");
+    check(" http://a.b/c ", "http://a.b/c");
+    check("localhost:8080", "https://localhost:8080/");
+    assert!(parse_address("").is_err());
+}
+
+#[test]
+fn reuses_connections() {
+    let server = Server::start(|_| ok("", "ok"));
+    let client = Client::default();
+    let page = Request::page(server.url.clone());
+    for _ in 0..3 {
+        client.send(&page).unwrap();
+    }
+    assert_eq!((server.connections(), client.idle_connections()), (1, 1));
+    // Another top-level site must not share the connection.
+    let top = Url::parse("http://other.test/").unwrap();
+    let image = Request::resource(Kind::Image, server.at("/i"), &top);
+    client.send(&image).unwrap();
+    assert_eq!(server.connections(), 2);
+    client.close_idle();
+    assert_eq!(client.idle_connections(), 0);
+    client.send(&page).unwrap();
+    assert_eq!(server.connections(), 3);
+}
+
+#[test]
+fn closes_old_connections() {
+    let server = Server::start(|_| ok("", "ok"));
+    let client = Client::new(Config {
+        pool: PoolLimits {
+            idle_time: Duration::from_millis(20),
+            ..PoolLimits::default()
+        },
+        ..Config::default()
+    });
+    client.send(&Request::page(server.url.clone())).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(client.idle_connections(), 0);
+}
+
+#[test]
+fn survives_a_connection_that_closed_while_idle() {
+    // Every connection answers once, promises to stay open and then hangs up.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            read_request(&mut stream).unwrap();
+            stream.write_all(ok("", "ok").as_bytes()).unwrap();
+        }
+    });
+    let client = Client::default();
+    for _ in 0..5 {
+        let response = client.send(&Request::page(url.clone())).unwrap();
+        assert_eq!(response.body, b"ok");
+    }
+}
+
+#[test]
+fn limits_connections_per_origin() {
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (now, max) = (running.clone(), most.clone());
+    let server = Server::start(move |_| {
+        max.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(30));
+        now.fetch_sub(1, Ordering::SeqCst);
+        ok("", "ok")
+    });
+    let client = Client::default();
+    std::thread::scope(|scope| {
+        for _ in 0..20 {
+            scope.spawn(|| client.send(&Request::page(server.url.clone())).unwrap());
+        }
+    });
+    assert!(most.load(Ordering::SeqCst) <= 6);
+    assert!(server.connections() <= 6);
+}
+
+#[test]
+fn stops_from_another_thread() {
+    let server = Server::start(|request| {
+        if path(request) == "/slow" {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        ok("", "ok")
+    });
+    let client = Client::default();
+    let request = Request::page(server.at("/slow"));
+    let cancel = request.cancel.clone();
+    let start = Instant::now();
+    let result = std::thread::scope(|scope| {
+        let running = scope.spawn(|| client.send(&request));
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.cancel();
+        running.join().unwrap()
+    });
+    assert_eq!(result.unwrap_err(), Error::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(client.send(&request).unwrap_err(), Error::Cancelled);
+}
+
+#[test]
+fn gives_up_on_slow_servers() {
+    // One byte at a time would never trigger a plain read timeout.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        while stream.write_all(b"H").is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let mut request = Request::page(url);
+    request.timeout = Duration::from_millis(300);
+    let error = Client::default().send(&request).unwrap_err();
+    assert!(
+        matches!(error, Error::Timeout | Error::Protocol(_)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn explains_errors() {
+    let server = Server::start(|_| ok("", &"x".repeat(100)));
+    let client = Client::default();
+    let mut request = Request::page(server.url.clone());
+    request.max_body = Some(99);
+    assert_eq!(client.send(&request).unwrap_err(), Error::TooLarge(99));
+    // A server that speaks no TLS.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(ok("", "ok").as_bytes()).unwrap();
+        let _ = stream.read(&mut [0; 4096]);
+    });
+    let request = Request::page(Url::parse(&url).unwrap());
+    let error = client.send(&request).unwrap_err();
+    assert!(matches!(error, Error::Tls(_)), "{error:?}");
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let closed = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let error = client.send(&Request::page(closed)).unwrap_err();
+    assert!(
+        matches!(error, Error::Connect(_) | Error::Timeout),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn sends_forms_and_origins() {
+    let server = Server::start(|request| match path(request) {
+        "/form" => redirect("/done"),
+        "/keep" => "HTTP/1.1 307 X\r\nLocation: /done\r\nContent-Length: 0\r\n\r\n".into(),
+        _ => ok("", "ok"),
+    });
+    let client = Client::default();
+    let from = Url::parse("http://other.test/page?secret").unwrap();
+    for start in ["/form", "/keep"] {
+        let mut request = Request::link(server.at(start), &from);
+        request.method = "POST".into();
+        request.body = b"a=b".to_vec();
+        request.headers = vec![("Content-Type".into(), "text/plain".into())];
+        client.send(&request).unwrap();
+    }
+    let seen = server.seen();
+    assert!(seen[0].starts_with("POST /form") && seen[0].ends_with("\r\n\r\na=b"));
+    assert!(seen[0].contains("Origin: http://other.test\r\n"));
+    assert!(seen[0].contains("Referer: http://other.test/\r\n"));
+    assert!(seen[1].starts_with("GET /done") && !seen[1].contains("Content-"));
+    assert!(seen[3].starts_with("POST /done") && seen[3].ends_with("a=b"));
+}
+
+#[test]
+fn asks_the_guard_about_every_hop() {
+    struct Rules(Url);
+    impl Guard for Rules {
+        fn check(&self, request: &Request) -> Verdict {
+            match request.url.path() {
+                "/ad" => Verdict::Block,
+                "/old" => Verdict::Replace(self.0.clone()),
+                "/bad" => Verdict::Replace(Url::parse("file:///C:/x").unwrap()),
+                _ => Verdict::Allow,
+            }
+        }
+    }
+    let server = Server::start(|request| match path(request) {
+        "/go" => redirect("/ad"),
+        _ => ok("", path(request)),
+    });
+    let client = Client::new(Config {
+        guard: Some(Arc::new(Rules(server.at("/new")))),
+        ..Config::default()
+    });
+    let send = |path| client.send(&Request::page(server.at(path)));
+    assert_eq!(send("/go").unwrap_err(), Error::Blocked);
+    assert_eq!(send("/old").unwrap().body, b"/new");
+    assert_eq!(send("/bad").unwrap_err(), Error::Scheme("file".into()));
+    assert_eq!(server.seen().len(), 2);
+}
+
+/// Needs the internet: `cargo test -p fang-net -- --ignored`.
+#[test]
+#[ignore]
+fn explains_bad_certificates() {
+    use CertificateProblem as Problem;
+    for (host, want) in [
+        ("expired", Problem::Expired),
+        ("wrong.host", Problem::WrongHost),
+        ("self-signed", Problem::UnknownIssuer),
+        ("untrusted-root", Problem::UnknownIssuer),
+    ] {
+        let url = Url::parse(&format!("https://{host}.badssl.com/")).unwrap();
+        assert_eq!(get(&url).unwrap_err(), Error::Certificate(want), "{host}");
+    }
+    let url = Url::parse("https://no-such-host.invalid/").unwrap();
+    assert!(matches!(get(&url), Err(Error::Dns(_))));
+}

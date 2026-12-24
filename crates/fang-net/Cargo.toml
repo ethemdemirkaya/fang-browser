@@ -1,13 +1,15 @@
 [package]
 name = "fang-net"
-description = "URL loading over HTTP/1.1 and TLS"
+description = "URL loading over HTTP and TLS"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+brotli-decompressor = "6.4"
 flate2 = "1.1"
+psl = "2.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 url = "2.5"
 webpki-roots = "1"
