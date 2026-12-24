@@ -93,6 +93,13 @@ impl Fonts {
         }
     }
 
+    /// Opens all files now. A page process cannot open any later.
+    pub fn open_all(&self) {
+        for index in 0..FILES.len() {
+            self.face(index);
+        }
+    }
+
     fn face(&self, index: usize) -> Option<&FontRef<'static>> {
         self.faces[index]
             .get_or_init(|| open(&self.folder.join(FILES[index])))
