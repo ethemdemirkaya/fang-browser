@@ -127,7 +127,6 @@ pub(crate) struct Flow<'a> {
     pub doc: &'a Document,
     pub styles: &'a Styles,
     pub fonts: &'a Fonts,
-    #[allow(dead_code)] // TODO
     pub images: &'a dyn Images,
     pub page: Page,
     pub cx: Context<'a>,
@@ -187,7 +186,7 @@ fn bottom(items: &[Item]) -> f32 {
     items
         .iter()
         .map(|item| match item {
-            Item::Fill { rect, .. } => rect.y + rect.height,
+            Item::Fill { rect, .. } | Item::Image { rect, .. } => rect.y + rect.height,
             Item::Text { baseline, .. } => *baseline,
         })
         .fold(0.0, f32::max)
@@ -331,6 +330,10 @@ impl<'a> Flow<'a> {
         for item in &mut self.page.items[from.items..to.items] {
             match item {
                 Item::Fill { rect, .. } => shift(rect),
+                Item::Image { rect, clip, .. } => {
+                    shift(rect);
+                    shift(clip);
+                }
                 Item::Text { x, baseline, .. } => {
                     *x += dx;
                     *baseline += dy;
@@ -399,8 +402,29 @@ impl<'a> Flow<'a> {
         outer
     }
 
+    /// Makes an area lead to the address of `link`.
+    pub fn add_link(&mut self, area: Rect, link: Option<NodeId>) {
+        if let Some(href) = link
+            .and_then(|link| self.doc.element(link))
+            .and_then(|link| link.attr("href"))
+        {
+            self.page.links.push((area, href.into()));
+        }
+    }
+
+    /// Alternative text of a picture that cannot be shown.
+    pub fn alt(&self, elem: Elem<'a>) -> Option<&'a str> {
+        if elem.name != "img" {
+            return None;
+        }
+        self.doc.element(elem.id)?.attr("alt")
+    }
+
     /// Lays out what is inside a box that has no special layout of its own.
     pub fn children(&mut self, elem: Elem<'a>) {
+        if let Some(alt) = self.alt(elem) {
+            return self.text(alt, elem.style);
+        }
         if let Some((text, style)) = elem.text {
             return self.text(text, style);
         }
@@ -448,6 +472,7 @@ impl<'a> Flow<'a> {
     fn is_root(&self, elem: Elem<'a>) -> bool {
         !matches!(elem.style.display, Display::Block | Display::ListItem)
             || elem.overflow() != Overflow::Visible
+            || self.picture(elem).is_some()
     }
 
     /// Distance from the left edge of the containing block to a box of the given width.
@@ -587,9 +612,30 @@ impl<'a> Flow<'a> {
             return self.table(elem, x, y, width, height);
         }
         let style = elem.style;
-        let sides = sides(style, self.cx.width);
         let from = self.mark();
         let fills = self.reserve(style);
+        if let Some(picture) = self.picture(elem) {
+            let size = self.picture_size(elem, picture, Some(self.cx.width), Some(width));
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height: height.unwrap_or(size.1),
+            };
+            self.put_picture(elem, rect);
+            self.fill_boxes(fills, style, rect);
+            self.finish_box(elem, from, rect);
+            return Placed {
+                elem,
+                rect,
+                from,
+                to: self.mark(),
+                fills,
+                baseline: None,
+                last_baseline: None,
+            };
+        }
+        let sides = sides(style, self.cx.width);
         let min = self.css_height(style, style.min_height, along(sides));
         let max = self.css_height(style, style.max_height, along(sides));
         let own = self.css_height(style, style.height, along(sides));

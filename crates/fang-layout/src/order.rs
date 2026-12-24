@@ -18,6 +18,7 @@ pub(crate) struct Layer {
 pub(crate) fn crop(item: &mut Item, area: &Rect, fonts: &Fonts) {
     match item {
         Item::Fill { rect, .. } => *rect = rect.intersect(area),
+        Item::Image { clip, .. } => *clip = clip.intersect(area),
         Item::Text {
             x,
             baseline,
@@ -57,6 +58,7 @@ pub(crate) fn crop(item: &mut Item, area: &Rect, fonts: &Fonts) {
 fn is_visible(item: &Item) -> bool {
     match item {
         Item::Fill { rect, color } => color.a > 0 && rect.width > 0.0 && rect.height > 0.0,
+        Item::Image { clip, .. } => clip.width > 0.0 && clip.height > 0.0,
         Item::Text { text, color, .. } => color.a > 0 && !text.is_empty(),
     }
 }

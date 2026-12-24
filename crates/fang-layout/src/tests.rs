@@ -381,3 +381,91 @@ fn marks_lists_by_style() {
     assert_eq!(markers("<ol type=I start=1994><li>x"), ["MCMXCIV.", "x"]);
     assert_eq!(markers("<ol start=2147483647><li><li>").len(), 2);
 }
+
+struct Fixed(f32, f32);
+
+impl crate::Images for Fixed {
+    fn size(&self, _: fang_dom::NodeId) -> Option<(f32, f32)> {
+        Some((self.0, self.1))
+    }
+}
+
+/// The areas of all pictures. Every picture is 200 by 100 pixels, or unknown.
+fn pictures(html: &str, css: &str, known: bool) -> Vec<Rect> {
+    let doc = fang_html::parse(html);
+    let css = format!("body{{margin:0}} {css}");
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(&css, VIEW)], VIEW);
+    let images: &dyn crate::Images = if known {
+        &Fixed(200.0, 100.0)
+    } else {
+        &crate::NoImages
+    };
+    let page = crate::layout_with_images(&doc, &styles, &Fonts::new(), VIEW, images);
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Image { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sizes_pictures() {
+    let size = |attributes: &str, css: &str, known| {
+        let found = pictures(&format!("<img {attributes}>"), css, known);
+        found.first().map(|rect| (rect.width, rect.height))
+    };
+    assert_eq!(size("", "", true), Some((200.0, 100.0)));
+    assert_eq!(size("width=50", "", true), Some((50.0, 25.0)));
+    assert_eq!(size("height=50", "", true), Some((100.0, 50.0)));
+    assert_eq!(size("width=30 height=40", "", true), Some((30.0, 40.0)));
+    assert_eq!(size("", "img{width:50%}", true), Some((200.0, 100.0)));
+    assert_eq!(size("", "img{max-height:10px}", true), Some((20.0, 10.0)));
+    let css = "body{width:100px} img{max-width:100%; height:auto}";
+    assert_eq!(size("", css, true), Some((100.0, 50.0)));
+    // The attributes reserve the space until the picture arrives.
+    assert_eq!(
+        size("width=400 height=100", css, false),
+        Some((100.0, 25.0))
+    );
+    assert_eq!(size("", "", false), None);
+    let css = "img{padding:5px; border:1px solid}";
+    let found = pictures("<img>", css, true)[0];
+    assert_eq!((found.x, found.width), (6.0, 200.0));
+}
+
+#[test]
+fn places_pictures() {
+    let found = pictures("<img><img><img>", "body{line-height:0}", true);
+    assert_eq!((found[1].x, found[1].y), (200.0, 0.0));
+    assert_eq!((found[2].x, found[2].y), (0.0, 100.0));
+    let css = "img{display:block; margin:0 auto}";
+    assert_eq!(pictures("<img>", css, true)[0].x, 100.0);
+    // A table cell gets as wide as its picture, unless the picture may shrink.
+    let html = "<table style='width:100px'><td><img></table>";
+    assert_eq!(pictures(html, "", true)[0].width, 200.0);
+    let found = pictures(html, "img{max-width:100%}", true)[0].width;
+    assert!(found < 100.0, "{found}");
+    let hidden = pictures(
+        "<img>",
+        "body{overflow:hidden} img{visibility:hidden}",
+        true,
+    );
+    assert_eq!(hidden, []);
+    for css in [
+        "img{width:0;height:0}",
+        "img{aspect-ratio:1/0; width:1e30px}",
+    ] {
+        pictures("<img width=0 height=0><img width=9e99>", css, false);
+    }
+}
+
+#[test]
+fn shows_text_for_missing_pictures() {
+    let found = page("<a href=/x><img alt='a cat'></a>", "");
+    assert_eq!(texts(&found)[0].0, "a cat");
+    let found = page("<a href=/x><img width=10 height=10 alt=x></a>", "");
+    assert_eq!(texts(&found), []);
+    assert_eq!(found.links.len(), 1);
+}

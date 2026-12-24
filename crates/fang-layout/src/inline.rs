@@ -2,7 +2,7 @@
 
 use crate::flow::{Elem, Flow, Mark, across, fade, font, margins, sides};
 use crate::{Item, Rect};
-use fang_css::{Align, Edges, LineHeight, Overflow, Style, VerticalAlign};
+use fang_css::{Align, Display, Edges, LineHeight, Overflow, Style, VerticalAlign};
 use fang_dom::NodeId;
 
 /// Space between a list marker and the text.
@@ -121,15 +121,8 @@ impl<'a> Flow<'a> {
             }
             return self.end_line();
         }
-        if elem.name == "img" {
-            let doc = self.doc;
-            if let Some(alt) = doc.element(elem.id).and_then(|e| e.attr("alt")) {
-                self.text(alt, style);
-            }
-            return;
-        }
         let link = self.enter_link(elem);
-        if style.display == fang_css::Display::Inline {
+        if style.display == Display::Inline && self.picture(elem).is_none() {
             self.inline_element(elem);
         } else {
             self.atom(elem);
@@ -539,12 +532,7 @@ impl<'a> Flow<'a> {
         style: &Style,
         link: Option<NodeId>,
     ) {
-        if let Some(href) = link
-            .and_then(|link| self.doc.element(link))
-            .and_then(|link| link.attr("href"))
-        {
-            self.page.links.push((area, href.into()));
-        }
+        self.add_link(area, link);
         if style.underline && !style.hidden && area.width > 0.0 && !text.is_empty() {
             let thickness = (style.font_size / 16.0).max(1.0);
             self.page.items.push(Item::Fill {

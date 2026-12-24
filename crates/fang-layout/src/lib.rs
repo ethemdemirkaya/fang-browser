@@ -5,6 +5,7 @@
 //! example to center it in a table cell, its finished items are shifted.
 
 mod flow;
+mod image;
 mod inline;
 mod measure;
 mod order;
@@ -55,6 +56,13 @@ pub enum Item {
         text: Box<str>,
         font: Font,
         color: Color,
+    },
+    /// A picture, stretched to `rect`. Only the part inside `clip` is visible.
+    Image {
+        rect: Rect,
+        clip: Rect,
+        /// The `<img>` element.
+        node: NodeId,
     },
 }
 

@@ -61,6 +61,15 @@ impl<'a> Flow<'a> {
         if let Some(found) = self.measured.get(&key) {
             return *found;
         }
+        if let Some(picture) = self.picture(elem) {
+            let (width, _) = self.picture_size(elem, picture, None, None);
+            // A picture with a relative size can become as small as needed.
+            let flexible = elem.style.width.is_relative() || elem.style.max_width.is_relative();
+            return Widths {
+                min: if flexible { 0.0 } else { width },
+                max: width,
+            };
+        }
         let sides = across(sides(elem.style, 0.0));
         let widths = match elem.style.display {
             // The columns already include the edges of the table.
@@ -94,6 +103,9 @@ impl<'a> Flow<'a> {
                 }
             }
         };
+        if style.max_width.is_relative() && self.picture(elem).is_some() {
+            widths.min = 0.0;
+        }
         if let Some(max) = fixed(style.max_width) {
             widths.min = widths.min.min(max);
             widths.max = widths.max.min(max);
@@ -109,6 +121,9 @@ impl<'a> Flow<'a> {
         if let Some((text, style)) = elem.text {
             return self.measure_text(text, style, meter);
         }
+        if let Some(alt) = self.alt(elem) {
+            return self.measure_text(alt, elem.style, meter);
+        }
         for kid in self.kids(elem) {
             self.measure_kid(kid, meter);
         }
@@ -123,19 +138,13 @@ impl<'a> Flow<'a> {
             return meter.end_line();
         }
         let margin = across(margins(style, 0.0));
-        if elem.name == "img" {
-            let doc = self.doc;
-            if let Some(alt) = doc.element(elem.id).and_then(|e| e.attr("alt")) {
-                self.measure_text(alt, style, meter);
-            }
-            return;
-        }
-        if style.display == Display::Inline {
+        if style.display == Display::Inline && self.picture(elem).is_none() {
             let extra = (margin + across(sides(style, 0.0))) / 2.0;
             meter.add(extra);
             self.measure(elem, meter);
             meter.add(extra);
         } else if style.display.is_inline() {
+            // Boxes and pictures between words.
             let widths = self.outer_widths(elem).add(margin);
             meter.cut();
             meter.line += widths.max + std::mem::take(&mut meter.space);
@@ -203,6 +212,9 @@ impl<'a> Flow<'a> {
     pub fn used_width(&mut self, elem: Elem<'a>, free: f32, shrink: bool) -> f32 {
         let style = elem.style;
         let base = self.cx.width;
+        if let Some(picture) = self.picture(elem) {
+            return self.picture_size(elem, picture, Some(base), None).0;
+        }
         let sides = across(sides(style, base));
         let table = matches!(style.display, Display::Table | Display::InlineTable);
         let mut width = match self.css_width(elem, style.width, base, free) {

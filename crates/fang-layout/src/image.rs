@@ -1,0 +1,116 @@
+//! Pictures: boxes with a size of their own instead of content.
+
+use crate::Rect;
+use crate::flow::{Elem, Flow, across, along, sides};
+use crate::measure::border_box;
+use fang_css::Size;
+
+/// What is known about a picture before it is drawn.
+#[derive(Clone, Copy)]
+pub(crate) struct Picture {
+    size: (f32, f32),
+    /// Width divided by height.
+    ratio: Option<f32>,
+}
+
+impl<'a> Flow<'a> {
+    /// The picture of an `<img>`. `None` if nothing is known about its size; then the
+    /// alternative text is shown.
+    pub fn picture(&self, elem: Elem<'a>) -> Option<Picture> {
+        if elem.name != "img" {
+            return None;
+        }
+        let style = elem.style;
+        let ratio = |(width, height): (f32, f32)| {
+            let ratio = width / height;
+            (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+        };
+        let own = style.rare().aspect_ratio;
+        let natural = self
+            .images
+            .size(elem.id)
+            .filter(|(width, height)| width.is_finite() && height.is_finite());
+        if let Some(size) = natural {
+            return Some(Picture {
+                size,
+                ratio: ratio(size).or(own),
+            });
+        }
+        // The attributes keep the right shape free until the picture is loaded.
+        let element = self.doc.element(elem.id)?;
+        let attribute = |name| element.attr(name)?.trim().parse::<f32>().ok();
+        let shape = attribute("width").zip(attribute("height"));
+        let sized = style.width != Size::Auto || style.height != Size::Auto;
+        (sized || shape.is_some()).then(|| Picture {
+            size: (0.0, 0.0),
+            ratio: own.or_else(|| ratio(shape?)),
+        })
+    }
+
+    /// Width and height of the border box. `width` is set if it was already decided.
+    /// Percentages count only when `base`, the width of the container, is known.
+    pub fn picture_size(
+        &self,
+        elem: Elem<'a>,
+        picture: Picture,
+        base: Option<f32>,
+        width: Option<f32>,
+    ) -> (f32, f32) {
+        let style = elem.style;
+        let sides = sides(style, base.unwrap_or(0.0));
+        let (sides_x, sides_y) = (across(sides), along(sides));
+        let limit = |size: Size| {
+            let size = match base {
+                Some(base) => size.resolve(base)?,
+                None => size.px()?,
+            };
+            Some(border_box(style, size, sides_x) - sides_x)
+        };
+        let forced = width.map(|width| (width - sides_x).max(0.0));
+        let width = forced.or_else(|| limit(style.width));
+        let height = self.css_height(style, style.height, sides_y);
+        let ratio = picture.ratio;
+        let (mut w, mut h) = match (width, height) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, ratio.map_or(picture.size.1, |ratio| w / ratio)),
+            (None, Some(h)) => (ratio.map_or(picture.size.0, |ratio| h * ratio), h),
+            (None, None) => picture.size,
+        };
+        // Limits on one side keep the shape if the other side is free.
+        if forced.is_none() {
+            let limited = w
+                .min(limit(style.max_width).unwrap_or(f32::INFINITY))
+                .max(limit(style.min_width).unwrap_or(0.0));
+            if limited != w && height.is_none() {
+                h = ratio.map_or(h, |ratio| limited / ratio);
+            }
+            w = limited;
+        }
+        let max = self.css_height(style, style.max_height, sides_y);
+        let min = self.css_height(style, style.min_height, sides_y);
+        let limited = h.min(max.unwrap_or(f32::INFINITY)).max(min.unwrap_or(0.0));
+        if limited != h && width.is_none() {
+            w = ratio.map_or(w, |ratio| (limited * ratio).min(w.max(1.0)));
+        }
+        (w + sides_x, limited + sides_y)
+    }
+
+    /// Adds the picture itself and makes it clickable.
+    pub fn put_picture(&mut self, elem: Elem<'a>, border: Rect) {
+        let sides = sides(elem.style, self.cx.width);
+        let rect = Rect {
+            x: border.x + sides.left,
+            y: border.y + sides.top,
+            width: (border.width - across(sides)).max(0.0),
+            height: (border.height - along(sides)).max(0.0),
+        };
+        if !elem.style.hidden {
+            self.page.items.push(crate::Item::Image {
+                rect,
+                clip: rect,
+                node: elem.id,
+            });
+        }
+        self.add_link(border, self.link);
+    }
+}

@@ -36,6 +36,8 @@ pub fn paint(page: &Page, fonts: &Fonts, scroll: f32, scale: f32, canvas: &mut C
                     canvas.fill(rect, *color);
                 }
             }
+            // Pictures are not decoded yet.
+            Item::Image { .. } => {}
             Item::Text {
                 x,
                 baseline,
