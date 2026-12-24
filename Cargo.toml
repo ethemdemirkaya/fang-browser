@@ -13,6 +13,7 @@ fang-css = { path = "crates/fang-css" }
 fang-dom = { path = "crates/fang-dom" }
 fang-html = { path = "crates/fang-html" }
 fang-image = { path = "crates/fang-image" }
+fang-js = { path = "crates/fang-js" }
 fang-layout = { path = "crates/fang-layout" }
 fang-net = { path = "crates/fang-net" }
 fang-paint = { path = "crates/fang-paint" }
@@ -32,4 +33,7 @@ strip = true
 [profile.dev.package.fang-dom]
 opt-level = 2
 [profile.dev.package.fang-html]
+opt-level = 2
+# So do the JavaScript tests, and they collect garbage at every step.
+[profile.dev.package.fang-js]
 opt-level = 2

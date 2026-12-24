@@ -1,0 +1,12 @@
+[package]
+name = "fang-js"
+description = "JavaScript engine: parser, bytecode, interpreter, garbage collector and built-ins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Only for the Unicode tables. Both are already in the program through the URL parser.
+icu_normalizer = "2"
+icu_properties = "2"
