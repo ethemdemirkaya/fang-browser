@@ -7,7 +7,7 @@ Hangi Brave bileşeninin hangi maddeye bağlandığı [KAPSAMA.md](KAPSAMA.md) d
 - **A**: Aynısı yapılabilir.
 - **B**: Yapılır ama Brave'in sunucusu yerine başka bir servis ya da kullanıcının kendi hesabı/sunucusu gerekir.
 - **C**: Kısmi olabilir ya da önce denenmesi gerekir.
-- **D**: Brave'in şirket altyapısına bağlı. Birebir kopyalanamaz; yanında ne yapılacağı yazar.
+- **D**: Olmayacak. Brave'in şirket altyapısına bağlı ya da proje kararıyla çıkarıldı.
 
 **Faz** sütunu [PLAN.md](PLAN.md) içindeki fazdır.
 
@@ -145,19 +145,21 @@ Hangi Brave bileşeninin hangi maddeye bağlandığı [KAPSAMA.md](KAPSAMA.md) d
 | NTP-06 | Hoş geldin ekranı ve yenilikler | İlk açılış, tarayıcıdan içe aktarma, "yenilikler" | A | 7 |
 
 ## 9. Yapay zeka (AIC)
+**Fang'de olmayacak.** Leo ve benzeri yapay zeka özellikleri proje kararıyla çıkarıldı. Liste, Brave ile karşılaştırma için duruyor.
+
 | No | Özellik | Ayrıntı | Durum | Faz |
 |---|---|---|---|---|
-| AIC-01 | Sohbet | Yan panel ve tam sayfa, geçmiş, geçici sohbet, dışa aktarma, başlık | B | 8 |
-| AIC-02 | Model seçimi | Kendi API anahtarın (OpenAI uyumlu servisler) ya da yerel Ollama | B | 8 |
-| AIC-03 | Sayfayla konuşma | Sayfa, PDF, video metni, seçim, birden çok sekme | B | 8 |
-| AIC-04 | Yazma araçları | Özetle, açıkla, yeniden yaz, kısalt, uzat, ton değiştir, sosyal medya metni | B | 8 |
-| AIC-05 | Dosya ve resim ekleme, matematik, grafik | Sohbette gösterim | B | 8 |
-| AIC-06 | Kişiselleştirme ve hafıza | Ad, ton, tercihler; yerelde durur, silinebilir | B | 8 |
-| AIC-07 | Beceriler / akıllı kipler | Kayıtlı istemler, `/` ile çağırma | B | 8 |
-| AIC-08 | Sekme düzenleme | Konuya göre gruplama ve odak önerisi | B | 8 |
-| AIC-09 | Ajan modu | Ayrı profilde sayfa üzerinde işlem; her adım izinli | B | 9 |
-| AIC-10 | Web arama ve kod çalıştırma | Yalıtılmış sayfada | B | 9 |
-| AIC-11 | Yerel yapay zeka | Geçmişte anlama göre arama, cihazda konuşma tanıma; model yalnızca istenince iner | A | 9 |
+| AIC-01 | Sohbet | Yan panel ve tam sayfa, geçmiş, geçici sohbet, dışa aktarma, başlık | D | - |
+| AIC-02 | Model seçimi | Kendi API anahtarın (OpenAI uyumlu servisler) ya da yerel Ollama | D | - |
+| AIC-03 | Sayfayla konuşma | Sayfa, PDF, video metni, seçim, birden çok sekme | D | - |
+| AIC-04 | Yazma araçları | Özetle, açıkla, yeniden yaz, kısalt, uzat, ton değiştir, sosyal medya metni | D | - |
+| AIC-05 | Dosya ve resim ekleme, matematik, grafik | Sohbette gösterim | D | - |
+| AIC-06 | Kişiselleştirme ve hafıza | Ad, ton, tercihler; yerelde durur, silinebilir | D | - |
+| AIC-07 | Beceriler / akıllı kipler | Kayıtlı istemler, `/` ile çağırma | D | - |
+| AIC-08 | Sekme düzenleme | Konuya göre gruplama ve odak önerisi | D | - |
+| AIC-09 | Ajan modu | Ayrı profilde sayfa üzerinde işlem; her adım izinli | D | - |
+| AIC-10 | Web arama ve kod çalıştırma | Yalıtılmış sayfada | D | - |
+| AIC-11 | Yerel yapay zeka | Geçmişte anlama göre arama, cihazda konuşma tanıma; model yalnızca istenince iner | D | - |
 | AIC-12 | Leo Premium | Brave aboneliği; yerine kendi anahtarın | D | - |
 
 ## 10. Cüzdan ve Web3 (WAL)
@@ -186,7 +188,7 @@ Varsayılan kapalı, ayrı modül. Bağımsız güvenlik incelemesi olmadan ger�
 | SRV-01 | Rewards ve BAT kazanma | Brave'in reklam ağı ve ödeme ortaklarıyla çalışır; konmayacak | D | - |
 | SRV-02 | İçerik üreticisine bahşiş | Yerine üreticinin yayımladığı adrese cüzdandan doğrudan gönderim | B | 10 |
 | SRV-03 | Brave Ads, arama reklamı, yakalama testi | Konmayacak | D | - |
-| SRV-04 | VPN | Brave VPN aboneliği yerine kendi WireGuard dosyan (`boringtun`), bölge listesi, tepsi simgesi | B | 8 |
+| SRV-04 | VPN | **Olmayacak** (proje kararı) | D | - |
 | SRV-05 | E-posta takma adı | Brave hesabı yerine SimpleLogin, addy.io, DuckDuckGo hesabı | B | 8 |
 | SRV-06 | Brave hesabı ve Premium | Hesap zorunluluğu olmayacak | D | - |
 | SRV-07 | Brave Origin | Ücretli sade sürüm; Fang zaten sade gelir, her modül kapatılabilir | A | 7 |

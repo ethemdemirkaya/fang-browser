@@ -7,7 +7,7 @@ Rust ile yazılmış, Brave'in özelliklerini hedefleyen, az RAM kullanan Window
 
 ## 1. Kurallar
 1. **Az RAM birinci kuraldır.** RAM bütçesini aşan özellik ana dala girmez.
-2. Telemetri yok, zorunlu hesap yok, reklam yok.
+2. Telemetri yok, zorunlu hesap yok, reklam yok, yapay zeka yok, VPN yok.
 3. Kullanılmayan modül belleğe yüklenmez.
 4. Her özellik testiyle birlikte gelir.
 5. Brave adı, logosu ve metinleri kullanılmaz. Alınan MPL-2.0 kod varsa lisans notu korunur.
@@ -77,7 +77,7 @@ crates/
   fang-store     geçmiş, yer imi, ayar, izin
   fang-vault     şifre ve gizli veri
   fang-ext       eklentiler
-  fang-ai / -tor / -vpn / -sync / -wallet   isteğe bağlı, istenince yüklenir
+  fang-tor / -sync / -wallet   isteğe bağlı, istenince yüklenir
 tools/membench    RAM ölçümü
 tools/wpt         uyumluluk testleri
 ```
@@ -95,7 +95,7 @@ Lisans: MPL-2.0. `adblock` kütüphanesiyle aynıdır.
 | 5 | Gizlilik, izinler, şifreler | Parmak izi test sayfaları, kasa testleri |
 | 6 | Dikey/ağaç sekme, grup, bölünmüş görünüm, kapsayıcı, profil | Tamamı klavyeyle kullanılabiliyor |
 | 7 | Eklenti, okuyucu, oynatma listesi, ekran görüntüsü, yeni sekme, haber | Seçilen eklentiler denendi |
-| 8 | Yapay zeka, Tor, VPN, e-posta takma adı, çeviri | Tor sızıntı testi temiz |
+| 8 | Tor, e-posta takma adı, çeviri | Tor sızıntı testi temiz |
 | 9 | Eşitleme, imzalı güncelleme, kurulum, ilkeler | Temiz Windows'ta kurulum |
 | 10 | Cüzdan | Yalnızca test ağları; bağımsız inceleme olmadan ana ağ kapalı |
 
