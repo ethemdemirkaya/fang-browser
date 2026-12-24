@@ -1,5 +1,8 @@
+use crate::font::{Family, Lang, weight_number};
 use crate::grid::{Area, Line, Track, Tracks, areas, track_list};
 use crate::value::{Color, Size, Units, length, number};
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// How a box takes part in layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,18 +76,51 @@ impl Display {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Family {
-    Sans,
-    Serif,
-    Mono,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Align {
+    /// The side where lines begin.
+    Start,
     Left,
     Center,
     Right,
+    End,
+}
+
+/// How an inline element takes part in the ordering of mixed directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bidi {
+    Normal,
+    Embed,
+    Override,
+    Isolate,
+    IsolateOverride,
+    /// Isolated, with the direction of its first letter.
+    Plaintext,
+}
+
+/// `text-transform`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    Unchanged,
+    Upper,
+    Lower,
+    Capitalize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordBreak {
+    Normal,
+    BreakAll,
+    KeepAll,
+}
+
+/// Whether a word that is too long for a line may be cut anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverflowWrap {
+    Normal,
+    BreakWord,
+    /// Like `BreakWord`, and the box may also get narrower than its words.
+    Anywhere,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,9 +270,20 @@ pub struct Style {
     pub background: Color,
     pub font_size: f32,
     pub family: Family,
-    pub bold: bool,
+    /// From 1 to 1000, where 400 is normal and 700 is bold.
+    pub weight: u16,
+    pub lang: Lang,
     pub italic: bool,
+    /// Text runs from right to left.
+    pub rtl: bool,
+    pub bidi: Bidi,
     pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+    /// Colour of these lines.
+    pub line_color: Color,
+    /// Overflowing lines end with an ellipsis.
+    pub ellipsis: bool,
     pub hidden: bool,
     pub white_space: WhiteSpace,
     pub align: Align,
@@ -268,8 +315,29 @@ pub struct Style {
     pub border_spacing: (f32, f32),
     pub caption_bottom: bool,
     pub table_fixed: bool,
+    text: Option<Arc<TextStyle>>,
     rare: Option<Box<Rare>>,
 }
+
+/// Inherited values that few pages set. Parents and children share them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStyle {
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub indent: Size,
+    pub case: Case,
+    pub word_break: WordBreak,
+    pub overflow_wrap: OverflowWrap,
+}
+
+static PLAIN: TextStyle = TextStyle {
+    letter_spacing: 0.0,
+    word_spacing: 0.0,
+    indent: Size::ZERO,
+    case: Case::Unchanged,
+    word_break: WordBreak::Normal,
+    overflow_wrap: OverflowWrap::Normal,
+};
 
 /// Values that few elements set. They are stored apart to keep `Style` small.
 #[derive(Clone, Debug, PartialEq)]
@@ -351,12 +419,19 @@ impl Style {
             background: Color::TRANSPARENT,
             font_size: 16.0,
             family: Family::Serif,
-            bold: false,
+            weight: 400,
+            lang: Lang::NONE,
             italic: false,
+            rtl: false,
+            bidi: Bidi::Normal,
             underline: false,
+            overline: false,
+            line_through: false,
+            line_color: Color::BLACK,
+            ellipsis: false,
             hidden: false,
             white_space: WhiteSpace::Normal,
-            align: Align::Left,
+            align: Align::Start,
             align_blocks: false,
             list_style: ListStyle::Disc,
             line_height: LineHeight::Normal,
@@ -381,6 +456,7 @@ impl Style {
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
             table_fixed: false,
+            text: None,
             rare: None,
         }
     }
@@ -388,6 +464,15 @@ impl Style {
     /// Flex, grid and positioning values, or their defaults.
     pub fn rare(&self) -> &Rare {
         self.rare.as_deref().unwrap_or(&COMMON)
+    }
+
+    /// Spacing, line breaking and similar values.
+    pub fn text(&self) -> &TextStyle {
+        self.text.as_deref().unwrap_or(&PLAIN)
+    }
+
+    fn text_mut(&mut self) -> &mut TextStyle {
+        Arc::make_mut(self.text.get_or_insert_with(|| Arc::new(PLAIN.clone())))
     }
 
     pub fn is_positioned(&self) -> bool {
@@ -400,15 +485,20 @@ impl Style {
     }
 
     /// Style of a child before any rule applies: inherited values are kept.
-    /// Underline and opacity are not inherited in CSS but do affect descendants.
+    /// Lines through text and opacity are not inherited in CSS but do affect descendants.
     fn child(&self) -> Self {
         Self {
             color: self.color,
             font_size: self.font_size,
             family: self.family,
-            bold: self.bold,
+            weight: self.weight,
+            lang: self.lang,
             italic: self.italic,
+            rtl: self.rtl,
             underline: self.underline,
+            overline: self.overline,
+            line_through: self.line_through,
+            line_color: self.line_color,
             hidden: self.hidden,
             white_space: self.white_space,
             align: self.align,
@@ -419,6 +509,7 @@ impl Style {
             border_collapse: self.border_collapse,
             border_spacing: self.border_spacing,
             caption_bottom: self.caption_bottom,
+            text: self.text.clone(),
             ..Self::initial()
         }
     }
@@ -437,8 +528,9 @@ pub(crate) struct Draft {
     pub content: Content,
     /// Sides with a visible `border-style`. The others get no width in the end.
     lines: Edges<bool>,
-    /// This element asked for an underline itself.
-    underlined: bool,
+    /// The element asked for these lines itself: under, over and through the text.
+    own_lines: [bool; 3],
+    line_color: Option<Color>,
     /// The background is only meant to be seen through a picture.
     masked: bool,
 }
@@ -453,7 +545,10 @@ fn initial(name: &str) -> &'static str {
         "overflow" | "overflow-x" | "overflow-y" | "visibility" => "visible",
         "font-size" => "medium",
         "font-family" => "serif",
-        "text-align" => "left",
+        "text-align" => "start",
+        "direction" => "ltr",
+        "text-overflow" => "clip",
+        "text-indent" => "0",
         "vertical-align" => "baseline",
         "box-sizing" => "content-box",
         "border-collapse" => "separate",
@@ -471,9 +566,11 @@ fn initial(name: &str) -> &'static str {
         | "border-style"
         | "text-decoration"
         | "text-decoration-line"
+        | "text-transform"
         | "content" => "none",
         "font-weight" | "font-style" | "line-height" | "white-space" | "justify-content"
-        | "align-content" => "normal",
+        | "align-content" | "letter-spacing" | "word-spacing" | "word-break" | "overflow-wrap"
+        | "unicode-bidi" => "normal",
         "align-items" | "justify-items" => "stretch",
         "flex-direction" => "row",
         "flex-wrap" => "nowrap",
@@ -499,6 +596,13 @@ fn is_inherited(name: &str) -> bool {
                 | "border-collapse"
                 | "border-spacing"
                 | "caption-side"
+                | "direction"
+                | "letter-spacing"
+                | "overflow-wrap"
+                | "text-indent"
+                | "text-transform"
+                | "word-break"
+                | "word-spacing"
         )
 }
 
@@ -512,7 +616,8 @@ impl Draft {
             },
             content: Content::None,
             lines: Edges::all(false),
-            underlined: false,
+            own_lines: [false; 3],
+            line_color: None,
             masked: false,
         }
     }
@@ -538,12 +643,18 @@ impl Draft {
             || style.is_absolute()
             || style.float != Float::None
         {
-            // An underline does not continue into these boxes.
-            style.underline = self.underlined;
+            // Lines do not continue into these boxes.
+            [style.underline, style.overline, style.line_through] = self.own_lines;
+        }
+        if self.own_lines.contains(&true) {
+            style.line_color = self.line_color.unwrap_or(style.color);
+        }
+        if style.text.as_deref() == Some(&PLAIN) {
+            style.text = None;
         }
         if style.align_blocks && style.display == Display::Table {
             // <center> moves the table, not the text in its cells.
-            (style.align, style.align_blocks) = (Align::Left, false);
+            (style.align, style.align_blocks) = (Align::Start, false);
         }
         self.style
     }
@@ -563,12 +674,12 @@ impl Draft {
             "background" | "background-color" => style.background = parent.background,
             "font-size" => style.font_size = parent.font_size,
             "font-family" => style.family = parent.family,
-            "font-weight" => style.bold = parent.bold,
+            "font-weight" => style.weight = parent.weight,
             "font-style" => style.italic = parent.italic,
             "font" => {
                 style.font_size = parent.font_size;
                 style.family = parent.family;
-                style.bold = parent.bold;
+                style.weight = parent.weight;
                 style.italic = parent.italic;
                 style.line_height = parent.line_height;
             }
@@ -577,7 +688,18 @@ impl Draft {
                 style.align = parent.align;
                 style.align_blocks = parent.align_blocks;
             }
-            "text-decoration" | "text-decoration-line" => style.underline = parent.underline,
+            "text-decoration" | "text-decoration-line" => {
+                self.own_lines = [parent.underline, parent.overline, parent.line_through];
+            }
+            "direction" => style.rtl = parent.rtl,
+            "unicode-bidi" => style.bidi = parent.bidi,
+            "text-overflow" => style.ellipsis = parent.ellipsis,
+            "letter-spacing" => style.text_mut().letter_spacing = parent.text().letter_spacing,
+            "word-spacing" => style.text_mut().word_spacing = parent.text().word_spacing,
+            "text-indent" => style.text_mut().indent = parent.text().indent,
+            "text-transform" => style.text_mut().case = parent.text().case,
+            "word-break" => style.text_mut().word_break = parent.text().word_break,
+            "overflow-wrap" => style.text_mut().overflow_wrap = parent.text().overflow_wrap,
             "visibility" => style.hidden = parent.hidden,
             "white-space" => style.white_space = parent.white_space,
             "vertical-align" => style.vertical_align = parent.vertical_align,
@@ -605,6 +727,7 @@ impl Draft {
             em: self.style.font_size,
             ..units
         };
+        let name = &*physical(name, self.style.rtl);
         if name == "content" {
             // Strings keep their case.
             self.content = Content::Value(value.into());
@@ -659,12 +782,10 @@ impl Draft {
                     style.font_size = size;
                 }
             }
-            "font-family" => style.font_family(value),
-            "font-weight" => match value {
-                "bold" | "bolder" => style.bold = true,
-                "normal" | "lighter" => style.bold = false,
-                _ => style.bold = number(value).map_or(style.bold, |weight| weight >= 600.0),
-            },
+            "font-family" => style.family = Family::parse(value).unwrap_or(style.family),
+            "font-weight" => {
+                style.weight = font_weight(value, parent.weight).unwrap_or(style.weight);
+            }
             "font-style" => {
                 style.italic = value.starts_with("italic") || value.starts_with("oblique")
             }
@@ -673,15 +794,79 @@ impl Draft {
             "text-align" => {
                 style.align = match value {
                     "center" | "-webkit-center" => Align::Center,
-                    "right" | "end" | "-webkit-right" => Align::Right,
-                    "left" | "start" | "justify" | "-webkit-left" => Align::Left,
+                    "right" | "-webkit-right" => Align::Right,
+                    "left" | "-webkit-left" => Align::Left,
+                    "start" | "justify" => Align::Start,
+                    "end" => Align::End,
                     _ => return true,
                 };
                 style.align_blocks = value.starts_with('-');
             }
             "text-decoration" | "text-decoration-line" => {
-                self.underlined = value.contains("underline");
-                style.underline = parent.underline || self.underlined;
+                let words = words(value);
+                let lines = ["underline", "overline", "line-through"];
+                self.own_lines = lines.map(|line| words.contains(&line));
+                style.underline = parent.underline || self.own_lines[0];
+                style.overline = parent.overline || self.own_lines[1];
+                style.line_through = parent.line_through || self.own_lines[2];
+                self.line_color = words.into_iter().find_map(Color::parse);
+            }
+            "text-decoration-color" => self.line_color = Color::parse(value),
+            "lang" => style.lang = Lang::parse(value),
+            "direction" => style.rtl = value == "rtl",
+            "unicode-bidi" => {
+                style.bidi = match value {
+                    "embed" => Bidi::Embed,
+                    "bidi-override" => Bidi::Override,
+                    "isolate" | "-webkit-isolate" => Bidi::Isolate,
+                    "isolate-override" => Bidi::IsolateOverride,
+                    "plaintext" => Bidi::Plaintext,
+                    _ => Bidi::Normal,
+                }
+            }
+            "text-overflow" => style.ellipsis = value.contains("ellipsis"),
+            "letter-spacing" => {
+                if let Some(px) = spacing(value, units) {
+                    style.text_mut().letter_spacing = px;
+                }
+            }
+            "word-spacing" => {
+                if let Some(px) = spacing(value, units) {
+                    style.text_mut().word_spacing = px;
+                }
+            }
+            "text-indent" => {
+                // Words such as "hanging" are not supported.
+                if let Some(size) = length(value, units) {
+                    style.text_mut().indent = size;
+                }
+            }
+            "text-transform" => {
+                style.text_mut().case = match value {
+                    "uppercase" => Case::Upper,
+                    "lowercase" => Case::Lower,
+                    "capitalize" => Case::Capitalize,
+                    _ => Case::Unchanged,
+                }
+            }
+            "word-break" => {
+                let text = style.text_mut();
+                text.word_break = match value {
+                    "break-all" => WordBreak::BreakAll,
+                    "keep-all" => WordBreak::KeepAll,
+                    _ => WordBreak::Normal,
+                };
+                // An old name for `overflow-wrap`.
+                if value == "break-word" {
+                    text.overflow_wrap = OverflowWrap::Anywhere;
+                }
+            }
+            "overflow-wrap" => {
+                style.text_mut().overflow_wrap = match value {
+                    "anywhere" => OverflowWrap::Anywhere,
+                    "break-word" => OverflowWrap::BreakWord,
+                    _ => OverflowWrap::Normal,
+                }
             }
             "white-space" => {
                 style.white_space = match value {
@@ -758,6 +943,16 @@ impl Draft {
             "none" => Size::Auto,
             _ => positive(value).unwrap_or(old),
         };
+        let (start, end) = if style.rtl {
+            ("right", "left")
+        } else {
+            ("left", "right")
+        };
+        let value = match value {
+            "inline-start" => start,
+            "inline-end" => end,
+            _ => value,
+        };
         match name {
             "display" => style.display = Display::parse(value).unwrap_or(style.display),
             "box-sizing" => style.border_box = value == "border-box",
@@ -770,10 +965,14 @@ impl Draft {
             "margin" => box_sides(&mut style.margin, value, |word| size(word, units)),
             "padding" => box_sides(&mut style.padding, value, |word| length(word, units)),
             "margin-block" | "margin-inline" => {
-                axis(&mut style.margin, name, value, |word| size(word, units));
+                axis(&mut style.margin, name, style.rtl, value, |word| {
+                    size(word, units)
+                });
             }
             "padding-block" | "padding-inline" => {
-                axis(&mut style.padding, name, value, |word| length(word, units));
+                axis(&mut style.padding, name, style.rtl, value, |word| {
+                    length(word, units)
+                });
             }
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
                 set(style.margin.side(&name[7..]), size(value, units));
@@ -783,16 +982,16 @@ impl Draft {
             }
             "float" => {
                 style.float = match value {
-                    "left" | "inline-start" => Float::Left,
-                    "right" | "inline-end" => Float::Right,
+                    "left" => Float::Left,
+                    "right" => Float::Right,
                     "none" => Float::None,
                     _ => style.float,
                 }
             }
             "clear" => {
                 style.clear = match value {
-                    "left" | "inline-start" => Clear::Left,
-                    "right" | "inline-end" => Clear::Right,
+                    "left" => Clear::Left,
+                    "right" => Clear::Right,
                     "both" => Clear::Both,
                     "none" => Clear::None,
                     _ => style.clear,
@@ -826,7 +1025,8 @@ impl Draft {
             }
             "inset" => box_sides(&mut self.rare().inset, value, |word| size(word, units)),
             "inset-block" | "inset-inline" => {
-                axis(&mut self.rare().inset, name, value, |word| {
+                let rtl = style.rtl;
+                axis(&mut self.rare().inset, name, rtl, value, |word| {
                     size(word, units)
                 });
             }
@@ -1036,22 +1236,6 @@ impl Draft {
 }
 
 impl Style {
-    fn font_family(&mut self, value: &str) {
-        for name in value.split(',') {
-            let name = name.trim().trim_matches(['"', '\'']);
-            self.family = match name {
-                "serif" | "times" | "times new roman" | "georgia" => Family::Serif,
-                "monospace" | "ui-monospace" | "consolas" | "courier" | "courier new" => {
-                    Family::Mono
-                }
-                "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "arial"
-                | "helvetica" | "segoe ui" | "verdana" | "tahoma" => Family::Sans,
-                _ => continue,
-            };
-            return;
-        }
-    }
-
     fn set_line_height(&mut self, value: &str, units: Units) {
         if value == "normal" {
             self.line_height = LineHeight::Normal;
@@ -1069,19 +1253,18 @@ impl Style {
     /// `font: [style] [weight] size[/line-height] family`
     fn font(&mut self, value: &str, parent: &Self, units: Units) {
         let mut rest = value;
-        (self.bold, self.italic) = (false, false);
+        (self.weight, self.italic) = (400, false);
         while let Some((word, tail)) = rest.split_once(char::is_whitespace) {
             let (size, line) = word.split_once('/').unwrap_or((word, "normal"));
             if let Some(size) = font_size(size, parent.font_size, units) {
                 self.font_size = size;
                 self.set_line_height(line, Units { em: size, ..units });
-                self.font_family(tail);
+                self.family = Family::parse(tail).unwrap_or(self.family);
                 return;
             }
             match word {
                 "italic" | "oblique" => self.italic = true,
-                "bold" => self.bold = true,
-                _ => self.bold |= number(word).is_some_and(|weight| weight >= 600.0),
+                _ => self.weight = font_weight(word, parent.weight).unwrap_or(self.weight),
             }
             rest = tail.trim_start();
         }
@@ -1101,6 +1284,50 @@ fn size(text: &str, units: Units) -> Option<Size> {
         "max-content" | "-webkit-max-content" => Some(Size::MaxContent),
         "fit-content" | "-moz-fit-content" | "-webkit-fit-content" => Some(Size::FitContent),
         _ => length(text, units),
+    }
+}
+
+fn font_weight(text: &str, parent: u16) -> Option<u16> {
+    Some(match text {
+        "normal" => 400,
+        "bold" => 700,
+        "bolder" => match parent {
+            0..350 => 400,
+            350..550 => 700,
+            _ => parent.max(900),
+        },
+        "lighter" => match parent {
+            0..550 => parent.min(100),
+            550..750 => 400,
+            _ => 700,
+        },
+        _ => return weight_number(text),
+    })
+}
+
+/// A value of `letter-spacing` or `word-spacing`.
+fn spacing(text: &str, units: Units) -> Option<f32> {
+    match text {
+        "normal" => Some(0.0),
+        _ => length(text, units)?.px().filter(|px| px.is_finite()),
+    }
+}
+
+/// Turns a name such as `margin-inline-start` into that of a real side.
+fn physical(name: &str, rtl: bool) -> Cow<'_, str> {
+    if !name.contains("-inline-") {
+        return name.into();
+    }
+    let (start, end) = if rtl {
+        ("-right", "-left")
+    } else {
+        ("-left", "-right")
+    };
+    let name = name.replace("-inline-start", start);
+    let name = name.replace("-inline-end", end);
+    match name.strip_prefix("inset-") {
+        Some(side @ ("left" | "right")) => side.to_owned().into(),
+        _ => name.into(),
     }
 }
 
@@ -1241,14 +1468,22 @@ fn box_sides<T: Copy>(edges: &mut Edges<T>, text: &str, parse: impl Fn(&str) -> 
 }
 
 /// Sets the two sides of a property such as `margin-inline`.
-fn axis<T: Copy>(edges: &mut Edges<T>, name: &str, text: &str, parse: impl Fn(&str) -> Option<T>) {
+fn axis<T: Copy>(
+    edges: &mut Edges<T>,
+    name: &str,
+    rtl: bool,
+    text: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) {
     let values: Option<Vec<T>> = words(text).into_iter().map(parse).collect();
     let (start, end) = match values.as_deref() {
         Some([both]) => (*both, *both),
         Some([start, end]) => (*start, *end),
         _ => return,
     };
-    if name.ends_with("inline") {
+    if name.ends_with("inline") && rtl {
+        (edges.left, edges.right) = (end, start);
+    } else if name.ends_with("inline") {
         (edges.left, edges.right) = (start, end);
     } else {
         (edges.top, edges.bottom) = (start, end);

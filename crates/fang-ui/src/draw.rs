@@ -29,16 +29,8 @@ pub const HOVER: Color = Color {
     ..Color::WHITE
 };
 
-const fn font(size: f32) -> Font {
-    Font {
-        family: Family::Sans,
-        bold: false,
-        italic: false,
-        size,
-    }
-}
-const SMALL: Font = font(12.0);
-const NORMAL: Font = font(14.0);
+const SMALL: Font = Font::new(Family::System, 12.0);
+const NORMAL: Font = Font::new(Family::System, 14.0);
 
 /// Draws in logical pixels.
 pub struct Pen<'a, 'b> {
@@ -79,12 +71,8 @@ impl Pen<'_, '_> {
 
     pub fn text(&mut self, x: f32, baseline: f32, text: &str, font: Font, color: Color) {
         let s = self.scale;
-        let font = Font {
-            size: font.size * s,
-            ..font
-        };
         self.canvas
-            .text(self.fonts, x * s, baseline * s, text, font, color);
+            .text(self.fonts, x * s, baseline * s, text, font.scaled(s), color);
     }
 
     pub fn flat(&mut self, flat: &fang_paint::Flat, (x, y): (f32, f32)) {
@@ -152,12 +140,7 @@ pub fn fit<'a>(fonts: &Fonts, font: Font, text: &'a str, width: f32) -> std::bor
     if fonts.width(font, text) <= width {
         return text.into();
     }
-    let mut left = width - fonts.advance(font, '…');
-    let end = text.char_indices().find(|(_, char)| {
-        left -= fonts.advance(font, *char);
-        left < 0.0
-    });
-    let end = end.map_or(text.len(), |(at, _)| at);
+    let (end, _) = fonts.fit(font, text, width - fonts.advance(font, '…'));
     format!("{}…", text[..end].trim_end()).into()
 }
 
@@ -398,15 +381,15 @@ pub fn text_offset(fonts: &Fonts, area: Rect, field: &TextField, focused: bool, 
         0.0
     };
     let mut left = x - area.x + scroll;
-    let text = field.text();
-    for (at, char) in text.char_indices() {
-        let advance = fonts.advance(NORMAL, char);
+    let mut at = 0;
+    for (end, advance) in fonts.clusters(NORMAL, field.text()) {
         if left < advance / 2.0 {
-            return at;
+            break;
         }
         left -= advance;
+        at = end;
     }
-    text.len()
+    at
 }
 
 /// Draws the text of a field with selection and cursor. `area` is 32 high.
@@ -421,12 +404,12 @@ pub fn draw_field(pen: &mut Pen, area: Rect, field: &TextField, focused: bool) {
     // Scrolled text must not run over the edge: skip characters left of the start.
     let mut x = area.x - text_scroll(pen.fonts, field, area.width);
     let mut from = 0;
-    for (at, char) in text.char_indices() {
+    for (end, advance) in pen.fonts.clusters(NORMAL, text) {
         if x >= area.x - 0.01 {
             break;
         }
-        x += pen.fonts.advance(NORMAL, char);
-        from = at + char.len_utf8();
+        x += advance;
+        from = end;
     }
     let selection = field.selection();
     let end = area.x + area.width + 4.0;
@@ -438,12 +421,7 @@ pub fn draw_field(pen: &mut Pen, area: Rect, field: &TextField, focused: bool) {
         );
         pen.fill(rect(left, area.y + 6.0, right - left, 20.0), SELECTION);
     }
-    let mut room = end - x;
-    let visible = text[from..].char_indices().find(|(_, char)| {
-        room -= pen.fonts.advance(NORMAL, *char);
-        room < 0.0
-    });
-    let to = visible.map_or(text.len(), |(at, _)| from + at);
+    let to = from + pen.fonts.fit(NORMAL, &text[from..], end - x).0;
     pen.text(x, baseline, &text[from..to], NORMAL, TEXT);
     let cursor = place(pen, field.cursor());
     pen.fill(rect(cursor, area.y + 7.0, 1.0, 18.0), TEXT);

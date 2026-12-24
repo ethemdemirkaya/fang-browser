@@ -6,7 +6,7 @@ use fang_css::Color;
 use fang_dom::NodeId;
 use fang_image::Image;
 use fang_layout::{Item, Page, Rect};
-use fang_text::{Font, Fonts};
+use fang_text::{Font, Fonts, Pixels, bidi};
 pub use flat::Flat;
 use std::sync::Arc;
 
@@ -90,11 +90,14 @@ pub fn paint(
             } => {
                 let y = baseline - scroll;
                 if y > -font.size && y < view + 2.0 * font.size {
-                    let font = Font {
-                        size: font.size * scale,
-                        ..*font
-                    };
-                    canvas.text(fonts, x * scale, y * scale, text, font, *color);
+                    canvas.run(
+                        fonts,
+                        x * scale,
+                        y * scale,
+                        text,
+                        font.scaled(scale),
+                        *color,
+                    );
                 }
             }
         }
@@ -342,30 +345,74 @@ impl Canvas<'_> {
         }
     }
 
+    /// Draws text of any direction, starting at the left.
     pub fn text(&mut self, fonts: &Fonts, x: f32, y: f32, text: &str, font: Font, color: Color) {
         let mut pen = x;
-        let baseline = y.round() as i64;
-        for char in text.chars() {
-            if pen > self.width as f32 {
-                break;
-            }
-            fonts.draw(font, char, |mask| {
-                let left = pen.round() as i64 + i64::from(mask.left);
-                let top = baseline + i64::from(mask.top);
-                for (at, coverage) in mask.coverage.iter().enumerate() {
-                    let px = left + (at % mask.width) as i64;
-                    let py = top + (at / mask.width) as i64;
-                    let inside = (0..self.width as i64).contains(&px)
-                        && (0..self.height as i64).contains(&py);
-                    if inside && *coverage > 0 {
-                        let index = py as usize * self.width + px as usize;
-                        blend(&mut self.pixels[index], color, *coverage);
-                    }
-                }
-            });
-            pen += fonts.advance(font, char);
+        for (part, rtl) in bidi::runs(text) {
+            let font = Font { rtl, ..font };
+            self.run(fonts, pen, y, part, font, color);
+            pen += fonts.width(font, part);
         }
     }
+
+    /// Draws text that has a single direction.
+    fn run(&mut self, fonts: &Fonts, x: f32, y: f32, text: &str, font: Font, color: Color) {
+        let table = contrast(color);
+        let area = 0.0..self.width as f32;
+        fonts.draw(font, text, (x, y), color, area, |left, top, bitmap| {
+            let (width, height) = (self.width as i64, self.height as i64);
+            let (left, top) = (i64::from(left), i64::from(top));
+            let bytes = match &bitmap.pixels {
+                Pixels::Mask(_) => 1,
+                Pixels::Color(_) => 4,
+            };
+            let (Pixels::Mask(data) | Pixels::Color(data)) = &bitmap.pixels;
+            // Columns of the glyph that are inside the canvas.
+            let from = (-left).clamp(0, bitmap.width as i64) as usize;
+            let to = (width - left).clamp(from as i64, bitmap.width as i64) as usize;
+            for (row, line) in data.chunks_exact(bitmap.width * bytes).enumerate() {
+                let y = top + row as i64;
+                if !(0..height).contains(&y) || from == to {
+                    continue;
+                }
+                let start = (y * width + left + from as i64) as usize;
+                let pixels = &mut self.pixels[start..][..to - from];
+                let line = &line[from * bytes..to * bytes];
+                if bytes == 1 {
+                    for (pixel, coverage) in pixels.iter_mut().zip(line) {
+                        if *coverage > 0 {
+                            blend(pixel, color, table[usize::from(*coverage)]);
+                        }
+                    }
+                } else {
+                    for (pixel, [r, g, b, a]) in pixels.iter_mut().zip(line.as_chunks().0) {
+                        let over = |shift: u32, new: u8| {
+                            let old = (*pixel >> shift) & 0xff;
+                            let new = u32::from(new) + (old * (255 - u32::from(*a)) + 127) / 255;
+                            new.min(255) << shift
+                        };
+                        *pixel = over(16, *r) | over(8, *g) | over(0, *b);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// How strongly a partly covered pixel is painted. Equal steps of colour values are not equal
+/// steps for the eye, so bright text needs more than dark text. The formulas and numbers are
+/// those of DirectWrite, for a gamma of 1.8 and a contrast of 1.
+fn contrast(color: Color) -> [u8; 256] {
+    let (r, g, b) = (f32::from(color.r), f32::from(color.g), f32::from(color.b));
+    let light = (0.3 * r + 0.59 * g + 0.11 * b) / 255.0;
+    let contrast = (3.0 - 4.0 * light).clamp(0.0, 1.0);
+    std::array::from_fn(|at| {
+        let alpha = at as f32 / 255.0;
+        let alpha = alpha * (contrast + 1.0) / (alpha * contrast + 1.0);
+        let bend = (0.1469 * light - 0.8911) * alpha + 1.4644 * light - 0.3234;
+        let alpha = alpha + alpha * (1.0 - alpha) * bend;
+        (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
+    })
 }
 
 #[cfg(test)]
@@ -568,12 +615,7 @@ mod tests {
             x,
             baseline,
             text: "Wğ".into(),
-            font: Font {
-                family: Family::Sans,
-                bold: false,
-                italic: false,
-                size: 30.0,
-            },
+            font: Font::new(Family::Sans, 30.0),
             color: Color::BLACK,
         };
         let huge = 1e30;

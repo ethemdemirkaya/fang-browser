@@ -20,8 +20,8 @@ button { display: inline-block; text-align: center }
 body { margin: 8px }
 p, dl, blockquote, figure, pre, ul, ol, menu { margin-top: 1em; margin-bottom: 1em }
 blockquote, figure { margin-left: 40px; margin-right: 40px }
-dd { margin-left: 40px }
-ul, ol, menu { padding-left: 40px }
+dd { margin-inline-start: 40px }
+ul, ol, menu { padding-inline-start: 40px }
 ul { list-style-type: disc }
 ol { list-style-type: decimal }
 ul ul, ol ul { list-style-type: circle }
@@ -45,4 +45,7 @@ nobr { white-space: nowrap }
 center { text-align: -webkit-center }
 a:link { color: #0000ee; text-decoration: underline }
 u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+bdi { unicode-bidi: isolate }
+bdo { unicode-bidi: bidi-override }
 hr { margin: .5em auto; border-top: 1px solid gray }

@@ -23,10 +23,8 @@ pub struct Notice<'a> {
 
 fn font(size: f32, bold: bool) -> Font {
     Font {
-        family: Family::Sans,
-        bold,
-        italic: false,
-        size,
+        weight: if bold { 700 } else { 400 },
+        ..Font::new(Family::System, size)
     }
 }
 
@@ -39,13 +37,15 @@ fn wrap(fonts: &Fonts, font: Font, text: &str, width: f32) -> Vec<String> {
             lines.push(std::mem::take(&mut line));
             used = 0.0;
         }
-        for char in word.chars() {
-            let advance = fonts.width(font, char.encode_utf8(&mut [0; 4]));
-            if !line.is_empty() && used + advance > width && char != ' ' {
+        let mut start = 0;
+        for (end, advance) in fonts.clusters(font, word) {
+            let part = &word[start..end];
+            if !line.is_empty() && used + advance > width && part != " " {
                 lines.push(std::mem::take(&mut line));
                 used = 0.0;
             }
-            line.push(char);
+            line.push_str(part);
+            start = end;
             used += advance;
         }
     }

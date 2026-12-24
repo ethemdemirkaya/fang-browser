@@ -3,7 +3,10 @@
 
 use crate::parser::{Declaration, Property};
 use crate::value::Color;
-use fang_dom::{Document, Element, NodeId};
+use fang_dom::{Document, Element, NodeData, NodeId};
+
+/// Nodes that are searched for the first letter of a text.
+const MAX_SEARCH: usize = 1000;
 
 #[derive(Default)]
 struct Hints(Vec<Declaration>);
@@ -75,14 +78,61 @@ fn table_border(table: &Element) -> Option<String> {
     Some(dimension(value).unwrap_or_else(|| "1px".into())).filter(|width| width != "0px")
 }
 
+/// Direction of the first letter inside an element, for `dir=auto`.
+fn text_direction(doc: &Document, id: NodeId) -> &'static str {
+    // Hebrew, Arabic and their neighbours.
+    let is_rtl = |c: char| {
+        matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
+            | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+    };
+    let mut open = vec![id];
+    for _ in 0..MAX_SEARCH {
+        let Some(id) = open.pop() else {
+            break;
+        };
+        match doc.data(id) {
+            NodeData::Text(text) => {
+                if let Some(first) = text.chars().find(|c| c.is_alphabetic()) {
+                    return if is_rtl(first) { "rtl" } else { "ltr" };
+                }
+            }
+            NodeData::Element(element) if !matches!(&*element.name, "script" | "style") => {
+                let start = open.len();
+                open.extend(doc.children(id));
+                open[start..].reverse();
+            }
+            _ => {}
+        }
+    }
+    "ltr"
+}
+
 pub(crate) fn hints(doc: &Document, id: NodeId, element: &Element) -> Vec<Declaration> {
     let mut out = Hints::default();
     // Most elements have no attributes at all, but cells depend on their table.
     let cell = matches!(&*element.name, "td" | "th");
-    if element.attrs.is_empty() && !cell {
+    let attr = |name| element.attr(name);
+    let auto = &*element.name == "bdi" && attr("dir").is_none();
+    if element.attrs.is_empty() && !cell && !auto {
         return out.0;
     }
-    let attr = |name| element.attr(name);
+    if let Some(lang) = attr("lang").or_else(|| attr("xml:lang")) {
+        out.add("lang", lang);
+    }
+    let direction = match attr("dir").map(str::to_ascii_lowercase).as_deref() {
+        Some("ltr") => Some("ltr"),
+        Some("rtl") => Some("rtl"),
+        dir if auto || dir == Some("auto") => Some(text_direction(doc, id)),
+        _ => None,
+    };
+    if let Some(direction) = direction {
+        out.add("direction", direction);
+        let kind = match &*element.name {
+            "bdo" => "isolate-override",
+            _ => "isolate",
+        };
+        out.add("unicode-bidi", kind);
+    }
     match &*element.name {
         "body" => {
             out.color("background-color", attr("bgcolor"));

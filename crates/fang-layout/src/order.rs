@@ -30,27 +30,31 @@ pub(crate) fn crop(item: &mut Item, area: &Rect, fonts: &Fonts) {
             let bottom = area.y + area.height;
             // Lines are kept or dropped as a whole, whichever is closer to the truth.
             let middle = *baseline - metrics.ascent * 0.35;
-            let mut left = *x;
-            let (mut start, mut end) = (0, 0);
-            if (area.y..bottom).contains(&middle) {
-                let mut pen = *x;
-                for (at, char) in text.char_indices() {
-                    let next = pen + fonts.advance(*font, char);
-                    if next <= area.x {
-                        start = at + char.len_utf8();
-                        left = next;
+            if !(area.y..bottom).contains(&middle) {
+                *text = "".into();
+                return;
+            }
+            let clusters = fonts.clusters(*font, text);
+            let total: f32 = clusters.iter().map(|cluster| cluster.1).sum();
+            if *x >= area.x && *x + total <= area.x + area.width + 0.5 {
+                return;
+            }
+            let (mut start, mut end, mut left) = (None, 0, *x);
+            let (mut at, mut pen) = (0, if font.rtl { *x + total } else { *x });
+            for (next, width) in clusters {
+                let from = if font.rtl { pen - width } else { pen };
+                if from + width > area.x && from + width <= area.x + area.width + 0.5 {
+                    if start.is_none() || font.rtl {
+                        left = from;
                     }
-                    if next > area.x + area.width + 0.5 {
-                        break;
-                    }
-                    end = at + char.len_utf8();
-                    pen = next;
+                    start.get_or_insert(at);
+                    end = next;
                 }
+                at = next;
+                pen = if font.rtl { from } else { from + width };
             }
-            if start > 0 || end < text.len() {
-                *text = text.get(start..end).unwrap_or("").into();
-                *x = left;
-            }
+            *text = text[start.unwrap_or(end)..end].into();
+            *x = left;
         }
     }
 }

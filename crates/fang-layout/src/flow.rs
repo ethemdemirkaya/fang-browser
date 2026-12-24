@@ -224,11 +224,18 @@ fn canvas(doc: &Document, styles: &Styles) -> Color {
 }
 
 pub(crate) fn font(style: &Style) -> Font {
+    let text = style.text();
+    // The cast keeps huge values inside the range.
+    let spacing = |px: f32| (px * 64.0).round() as i16;
     Font {
-        family: style.family,
-        bold: style.bold,
-        italic: style.italic,
         size: style.font_size,
+        family: style.family,
+        weight: style.weight,
+        lang: style.lang,
+        letter_spacing: spacing(text.letter_spacing),
+        word_spacing: spacing(text.word_spacing),
+        italic: style.italic,
+        rtl: false,
     }
 }
 
@@ -236,6 +243,17 @@ pub(crate) fn fade(color: Color, opacity: f32) -> Color {
     Color {
         a: (f32::from(color.a) * opacity).round() as u8,
         ..color
+    }
+}
+
+/// The part of the free space that goes to the left of a line.
+pub(crate) fn align(block: &Style) -> f32 {
+    match block.align {
+        Align::Left => 0.0,
+        Align::Center => 0.5,
+        Align::Right => 1.0,
+        Align::Start => f32::from(u8::from(block.rtl)),
+        Align::End => f32::from(u8::from(!block.rtl)),
     }
 }
 
@@ -523,11 +541,7 @@ impl<'a> Flow<'a> {
                 (Size::Auto, _) => rest,
                 (_, Size::Auto) => 0.0,
                 _ if !block.align_blocks => 0.0,
-                _ => match block.align {
-                    Align::Left => 0.0,
-                    Align::Center => rest / 2.0,
-                    Align::Right => rest,
-                },
+                _ => rest * align(block),
             }
     }
 

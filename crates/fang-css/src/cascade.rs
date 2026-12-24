@@ -167,13 +167,13 @@ impl<'a> Cascade<'a> {
             Some(Rc::new(Vars::extend(inherited.clone(), own)))
         };
         let mut draft = Draft::new(parent);
-        // Font size first, because "em" in other properties depends on it.
-        for font in [true, false] {
+        // "em" depends on the font size, and sides such as "inline-start" on the direction.
+        for first in [true, false] {
             for d in ordered() {
                 let Property::Known(name) = d.property else {
                     continue;
                 };
-                if matches!(name, "font" | "font-size") != font {
+                if matches!(name, "font" | "font-size" | "direction") != first {
                     continue;
                 }
                 if d.value.contains("var(") {
@@ -416,7 +416,7 @@ pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Sty
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Align, Color, Family, Float, LineHeight, Size, VerticalAlign};
+    use crate::{Align, Bidi, Case, Color, Float, Lang, LineHeight, Size, VerticalAlign};
 
     const VIEW: Viewport = Viewport {
         width: 1000.0,
@@ -472,8 +472,9 @@ mod tests {
              background:url(x y.png) #eee; border-left:none}",
             "p",
         );
-        assert!(found.bold && found.italic);
-        assert_eq!((found.font_size, found.family), (20.0, Family::Sans));
+        assert!(found.weight == 700 && found.italic);
+        assert_eq!(found.font_size, 20.0);
+        assert_eq!(&*found.family.names(), "arial,serif");
         assert_eq!(found.line_height, LineHeight::Times(1.5));
         assert_eq!((found.border.top, found.border.left), (2.0, 0.0));
         assert_eq!(found.border_color.top, Some(Color::rgb(0x010203)));
@@ -527,7 +528,7 @@ mod tests {
 
         let font = style("<font color=#00f size=+2 face=Arial>x", "", "font");
         assert_eq!((font.color, font.font_size), (Color::rgb(0xff), 24.0));
-        assert_eq!(font.family, Family::Sans);
+        assert_eq!(&*font.family.names(), "arial");
         assert_eq!(style("<img align=left>", "", "img").float, Float::Left);
         style("<font size=99999999999 color=ğ><td colspan=x>", "", "font");
     }
@@ -536,7 +537,7 @@ mod tests {
     fn center_moves_tables_but_not_their_text() {
         let html = "<center><p><table><td>x";
         assert!(style(html, "", "p").align_blocks);
-        assert_eq!(style(html, "", "td").align, Align::Left);
+        assert_eq!(style(html, "", "td").align, Align::Start);
     }
 
     #[test]
@@ -575,12 +576,59 @@ mod tests {
     }
 
     #[test]
+    fn reads_text_properties() {
+        let css = "div{letter-spacing:.1em; font-size:20px; text-transform:uppercase; \
+                   text-decoration:underline red; text-indent:10%} \
+                   p{word-spacing:3px; font-weight:bolder; text-decoration:line-through} \
+                   i{letter-spacing:normal; text-transform:none; text-indent:0; \
+                   word-spacing:0}";
+        let html = "<div>x<p>y<i>z";
+        let found = style(html, css, "p");
+        let text = found.text();
+        assert_eq!((text.letter_spacing, text.word_spacing), (2.0, 3.0));
+        assert_eq!((text.case, text.indent), (Case::Upper, Size::Percent(0.1)));
+        assert!(found.underline && found.line_through && !found.overline);
+        assert_eq!((found.weight, found.line_color), (700, Color::BLACK));
+        assert_eq!(style(html, css, "div").line_color, Color::rgb(0xff0000));
+        // Values that change nothing take no memory.
+        assert_eq!(style(html, css, "i").text(), Style::initial().text());
+
+        let weight = |css| style("<b>x", css, "b").weight;
+        assert_eq!((weight(""), weight("b{font-weight:350}")), (700, 350));
+        assert_eq!(weight("b{font-weight:5000} b{font-weight:lighter}"), 100);
+    }
+
+    #[test]
+    fn follows_the_direction() {
+        let html = "<html lang=ar><div dir=rtl><p style='margin-inline:1px 2px; \
+                    padding-inline-start:3px; float:inline-start; border-inline-end:4px solid'>";
+        let found = style(html, "", "p");
+        assert!(found.rtl);
+        assert_eq!(found.lang, Lang::parse("ar"));
+        let margin = (found.margin.left, found.margin.right);
+        assert_eq!(margin, (Size::Px(2.0), Size::Px(1.0)));
+        assert_eq!(found.padding.right, Size::Px(3.0));
+        assert_eq!((found.border.left, found.border.right), (4.0, 0.0));
+        assert_eq!(found.float, Float::Right);
+        // The order of the declarations does not matter.
+        let css = "ul{padding-inline-start:5px; direction:rtl}";
+        assert_eq!(style("<ul>", css, "ul").padding.right, Size::Px(5.0));
+
+        let auto = |html| style(html, "", "bdi").rtl;
+        assert!(auto("<bdi>1. <script>a</script><b>שלום</b> a"));
+        assert!(!auto("<bdi>a שלום") && !auto("<bdi>") && !auto("<bdi dir=ltr>שלום"));
+        let bdo = style("<bdo dir=rtl>x", "", "bdo");
+        assert_eq!((bdo.bidi, bdo.rtl), (Bidi::IsolateOverride, true));
+    }
+
+    #[test]
     fn survives_hostile_values() {
         for css in [
             "p{width:calc(1px/0); line-height:nan; opacity:inf; z-index:1e99; order:-1e99}",
             "p{flex:nan inf 1px; grid-area:1/2/3/4/5; grid-template:'a' / ; aspect-ratio:0/0}",
             "p{margin:1px 2px 3px 4px 5px; border:ğ; font:; content:'\\}",
             "p{grid-template-columns:repeat(9999999,repeat(9999,1px)); inset:; gap:}",
+            "p{font-weight:nan; font-family:,,; letter-spacing:inf; text-indent:1e99px}",
             "p::before{content:\\} p::after{content:'\\ffffffff",
         ] {
             let found = style("<p>x", css, "p");

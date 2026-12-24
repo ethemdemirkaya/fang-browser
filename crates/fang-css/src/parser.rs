@@ -1,3 +1,4 @@
+use crate::font::{FontFace, add_face};
 use crate::selector::Selector;
 use crate::value::{Size, Units, Viewport, length};
 use std::rc::Rc;
@@ -18,6 +19,14 @@ const PROPERTIES: &[&str] = &[
     "border-bottom-width",
     "border-collapse",
     "border-color",
+    "border-inline-end",
+    "border-inline-end-color",
+    "border-inline-end-style",
+    "border-inline-end-width",
+    "border-inline-start",
+    "border-inline-start-color",
+    "border-inline-start-style",
+    "border-inline-start-width",
     "border-left",
     "border-left-color",
     "border-left-style",
@@ -40,6 +49,7 @@ const PROPERTIES: &[&str] = &[
     "color",
     "column-gap",
     "content",
+    "direction",
     "display",
     "flex",
     "flex-basis",
@@ -74,10 +84,13 @@ const PROPERTIES: &[&str] = &[
     "inset",
     "inset-block",
     "inset-inline",
+    "inset-inline-end",
+    "inset-inline-start",
     "justify-content",
     "justify-items",
     "justify-self",
     "left",
+    "letter-spacing",
     "line-height",
     "list-style",
     "list-style-type",
@@ -85,6 +98,8 @@ const PROPERTIES: &[&str] = &[
     "margin-block",
     "margin-bottom",
     "margin-inline",
+    "margin-inline-end",
+    "margin-inline-start",
     "margin-left",
     "margin-right",
     "margin-top",
@@ -96,12 +111,15 @@ const PROPERTIES: &[&str] = &[
     "opacity",
     "order",
     "overflow",
+    "overflow-wrap",
     "overflow-x",
     "overflow-y",
     "padding",
     "padding-block",
     "padding-bottom",
     "padding-inline",
+    "padding-inline-end",
+    "padding-inline-start",
     "padding-left",
     "padding-right",
     "padding-top",
@@ -114,17 +132,24 @@ const PROPERTIES: &[&str] = &[
     "table-layout",
     "text-align",
     "text-decoration",
+    "text-decoration-color",
     "text-decoration-line",
+    "text-indent",
+    "text-overflow",
+    "text-transform",
     "top",
+    "unicode-bidi",
     "vertical-align",
     "visibility",
     "white-space",
     "width",
+    "word-break",
+    "word-spacing",
     "z-index",
 ];
 
-/// Other names for known properties. Text always runs left to right and top to bottom for
-/// now, so the logical sides are fixed.
+/// Other names for known properties. Text always runs from top to bottom, so the sides of
+/// the block axis are fixed.
 const ALIASES: &[(&str, &str)] = &[
     ("-webkit-mask-image", "mask-image"),
     ("block-size", "height"),
@@ -134,20 +159,15 @@ const ALIASES: &[(&str, &str)] = &[
     ("inline-size", "width"),
     ("inset-block-end", "bottom"),
     ("inset-block-start", "top"),
-    ("inset-inline-end", "right"),
-    ("inset-inline-start", "left"),
     ("margin-block-end", "margin-bottom"),
     ("margin-block-start", "margin-top"),
-    ("margin-inline-end", "margin-right"),
-    ("margin-inline-start", "margin-left"),
     ("max-block-size", "max-height"),
     ("max-inline-size", "max-width"),
     ("min-block-size", "min-height"),
     ("min-inline-size", "min-width"),
     ("padding-block-end", "padding-bottom"),
     ("padding-block-start", "padding-top"),
-    ("padding-inline-end", "padding-right"),
-    ("padding-inline-start", "padding-left"),
+    ("word-wrap", "overflow-wrap"),
 ];
 
 /// `@media` nesting deeper than this is ignored.
@@ -193,6 +213,7 @@ pub(crate) struct Rule {
 #[derive(Debug, Default)]
 pub struct Stylesheet {
     pub(crate) rules: Vec<Rule>,
+    faces: Vec<FontFace>,
 }
 
 impl Stylesheet {
@@ -201,6 +222,11 @@ impl Stylesheet {
         let mut sheet = Self::default();
         sheet.rules(&css, viewport, 0);
         sheet
+    }
+
+    /// Fonts that the sheet defines with `@font-face`.
+    pub fn faces(&self) -> &[FontFace] {
+        &self.faces
     }
 
     fn rules(&mut self, mut css: &str, viewport: Viewport, nesting: usize) {
@@ -226,10 +252,14 @@ impl Stylesheet {
             css = body.get(close + 1..).unwrap_or("");
             if let Some(rule) = prelude.strip_prefix('@') {
                 let (name, query) = rule.split_at(
-                    rule.find(|c: char| !c.is_ascii_alphabetic())
+                    rule.find(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
                         .unwrap_or(rule.len()),
                 );
                 let applies = match name.to_ascii_lowercase().as_str() {
+                    "font-face" => {
+                        add_face(&mut self.faces, block);
+                        false
+                    }
                     "media" => query.split(',').any(|query| media(query, viewport)),
                     "supports" => supports(query, 0),
                     // The order of layers is ignored: later rules win.
@@ -485,6 +515,9 @@ mod tests {
             count("@import 'x'; @font-face { font-family: x } a{color:red}"),
             1
         );
+        let faces = |css: &str| Stylesheet::parse(css, VIEW).faces().len();
+        let rule = "@font-face { font-family: x; src: url(y) }";
+        assert_eq!(faces(&format!("{rule} @media print {{ {rule} }}")), 1);
     }
 
     #[test]

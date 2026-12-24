@@ -35,19 +35,17 @@ pub enum Type {
 
 impl Type {
     fn font(self) -> Font {
-        let (size, bold) = match self {
-            Self::Small => (12.0, false),
-            Self::Normal => (14.0, false),
-            Self::Heading => (14.0, true),
-            Self::Title => (20.0, true),
-            Self::Number => (26.0, true),
-            Self::Clock => (52.0, false),
+        let (size, weight) = match self {
+            Self::Small => (12.0, 400),
+            Self::Normal => (14.0, 400),
+            Self::Heading => (14.0, 700),
+            Self::Title => (20.0, 700),
+            Self::Number => (26.0, 700),
+            Self::Clock => (52.0, 400),
         };
         Font {
-            family: Family::Sans,
-            bold,
-            italic: false,
-            size,
+            weight,
+            ..Font::new(Family::System, size)
         }
     }
 }
@@ -56,7 +54,7 @@ impl Type {
     fn marked(self, bold: bool) -> Font {
         let font = self.font();
         Font {
-            bold: font.bold || bold,
+            weight: if bold { 700 } else { font.weight },
             ..font
         }
     }

@@ -1,8 +1,8 @@
 //! Lines of text and of boxes that sit between words.
 
-use crate::flow::{Elem, Flow, Mark, across, fade, font, margins, sides};
+use crate::flow::{Elem, Flow, Mark, across, align, fade, font, margins, sides};
 use crate::{Item, Rect};
-use fang_css::{Align, Display, Edges, LineHeight, Overflow, Style, VerticalAlign};
+use fang_css::{Display, Edges, LineHeight, Overflow, Style, VerticalAlign};
 use fang_dom::NodeId;
 
 /// Space between a list marker and the text.
@@ -323,8 +323,8 @@ impl<'a> Flow<'a> {
     fn long_word(&mut self, word: &'a str, style: &'a Style) {
         let font = font(style);
         let (mut start, mut width) = (0, 0.0);
-        for (at, char) in word.char_indices() {
-            let advance = self.fonts.advance(font, char);
+        let mut at = 0;
+        for (end, advance) in self.fonts.clusters(font, word) {
             let used = self.cx.line.width + width;
             if used > 0.0 && used + advance > self.line_space().1 + SLACK {
                 self.push(Part::Text(&word[start..at]), width, style);
@@ -332,6 +332,7 @@ impl<'a> Flow<'a> {
                 (start, width) = (at, 0.0);
             }
             width += advance;
+            at = end;
         }
         self.push(Part::Text(&word[start..]), width, style);
     }
@@ -496,12 +497,7 @@ impl<'a> Flow<'a> {
 
         let (left, room) = self.line_space();
         let free = (room - line.width).max(0.0);
-        let start = left
-            + match block.align {
-                Align::Left => 0.0,
-                Align::Center => free / 2.0,
-                Align::Right => free,
-            };
+        let start = left + free * align(block);
         let top = self.cx.y;
         let baseline = top + above;
         self.cx.baseline.get_or_insert(baseline);

@@ -1,19 +1,81 @@
-//! Fonts installed with Windows. Files are memory mapped, so only the used parts
-//! take up RAM, and that memory can be dropped by the system at any time.
+//! Fonts and text: finding fonts, choosing one for every letter, shaping words into
+//! glyphs, breaking and ordering text, and drawing glyphs.
 
-use ab_glyph::{Font as _, FontRef, Glyph, GlyphId, point};
-use fang_css::Family;
-use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
+pub mod bidi;
+mod color;
+mod face;
+mod installed;
+pub mod lines;
+mod raster;
+mod shape;
+mod stack;
+#[cfg(all(test, windows))]
+mod tests;
+mod web;
 
-/// A font choice with its size in pixels per em.
+use fang_css::{Color, Family, Lang};
+use raster::Glyphs;
+pub use raster::{Bitmap, Pixels};
+use shape::{Shaper, next_word};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+pub use web::{WebFonts, unpack};
+
+/// Letters of this size and above are placed on whole pixels. Nobody sees the difference.
+const LARGE: f32 = 32.0;
+
+/// How a text looks. Kept small, because every text on a page has one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Font {
-    pub family: Family,
-    pub bold: bool,
-    pub italic: bool,
+    /// Pixels per em.
     pub size: f32,
+    pub family: Family,
+    /// From 1 to 1000, where 400 is normal and 700 is bold.
+    pub weight: u16,
+    pub lang: Lang,
+    /// Extra space after every letter and every space, in 1/64 pixels.
+    pub letter_spacing: i16,
+    pub word_spacing: i16,
+    pub italic: bool,
+    /// The text runs from right to left.
+    pub rtl: bool,
+}
+
+impl Font {
+    pub const fn new(family: Family, size: f32) -> Self {
+        Self {
+            size,
+            family,
+            weight: 400,
+            lang: Lang::NONE,
+            letter_spacing: 0,
+            word_spacing: 0,
+            italic: false,
+            rtl: false,
+        }
+    }
+
+    /// The same font with everything larger.
+    pub fn scaled(self, scale: f32) -> Self {
+        let scaled = |space: i16| (f32::from(space) * scale).round() as i16;
+        Self {
+            size: self.size * scale,
+            letter_spacing: scaled(self.letter_spacing),
+            word_spacing: scaled(self.word_spacing),
+            ..self
+        }
+    }
+
+    /// Extra width in em if the word is a space.
+    fn word_space(&self, word: &str) -> f32 {
+        if self.word_spacing != 0 && matches!(word, " " | "\u{a0}") {
+            f32::from(self.word_spacing) / 64.0 / self.size.max(1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,47 +86,17 @@ pub struct Metrics {
     pub height: f32,
 }
 
-/// Coverage mask of one glyph, placed relative to the pen position on the baseline.
-#[derive(Debug, PartialEq)]
-pub struct Bitmap {
-    pub left: i32,
-    pub top: i32,
-    pub width: usize,
-    pub coverage: Vec<u8>,
+struct Engine {
+    shaper: Shaper,
+    glyphs: Glyphs,
 }
 
-const FILES: [&str; 14] = [
-    "segoeui.ttf",
-    "segoeuib.ttf",
-    "segoeuii.ttf",
-    "segoeuiz.ttf",
-    "times.ttf",
-    "timesbd.ttf",
-    "timesi.ttf",
-    "timesbi.ttf",
-    "consola.ttf",
-    "consolab.ttf",
-    "consolai.ttf",
-    "consolaz.ttf",
-    // Used when the wanted font lacks a character.
-    "seguisym.ttf",
-    "arial.ttf",
-];
-const FALLBACK: [usize; 3] = [0, 12, 13];
-const MAX_CACHED_GLYPHS: usize = 2048;
-
-type Face = Option<FontRef<'static>>;
-/// Face that has the character, its glyph, and its advance in em.
-type Shape = (usize, GlyphId, f32);
-/// Face, glyph and size in 1/64 pixels.
-type GlyphKey = (usize, u16, u32);
-
+/// Measures and draws text. Font files and the list of fonts are opened when they are
+/// needed for the first time.
+#[derive(Clone)]
 pub struct Fonts {
-    folder: PathBuf,
-    faces: [OnceCell<Face>; FILES.len()],
-    /// By wanted face and character.
-    chars: RefCell<HashMap<(usize, char), Shape>>,
-    glyphs: RefCell<HashMap<GlyphKey, Bitmap>>,
+    engine: Rc<RefCell<Engine>>,
+    web: Option<Arc<WebFonts>>,
 }
 
 impl Default for Fonts {
@@ -73,189 +105,129 @@ impl Default for Fonts {
     }
 }
 
-fn open(path: &std::path::Path) -> Face {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: system fonts are protected files that are not changed while mapped.
-    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
-    // Each font is opened once and used until the program ends.
-    let bytes: &'static [u8] = Box::leak(Box::new(map));
-    FontRef::try_from_slice(bytes).ok()
-}
-
 impl Fonts {
     pub fn new() -> Self {
-        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         Self {
-            folder: PathBuf::from(windows).join("Fonts"),
-            faces: Default::default(),
-            chars: RefCell::default(),
-            glyphs: RefCell::default(),
+            engine: Rc::new(RefCell::new(Engine {
+                shaper: Shaper::new(),
+                glyphs: Glyphs::default(),
+            })),
+            web: None,
         }
     }
 
-    /// Opens all files now. A page process cannot open any later.
+    /// Opens the most used files now. A page process cannot open any later.
     pub fn open_all(&self) {
-        for index in 0..FILES.len() {
-            self.face(index);
+        self.engine.borrow_mut().shaper.installed.open_all();
+    }
+
+    /// The same fonts together with those of a page.
+    pub fn with(&self, web: &Arc<WebFonts>) -> Self {
+        Self {
+            engine: self.engine.clone(),
+            web: Some(web.clone()),
         }
-    }
-
-    fn face(&self, index: usize) -> Option<&FontRef<'static>> {
-        self.faces[index]
-            .get_or_init(|| open(&self.folder.join(FILES[index])))
-            .as_ref()
-    }
-
-    fn index(font: Font) -> usize {
-        let family = match font.family {
-            Family::Sans => 0,
-            Family::Serif => 4,
-            Family::Mono => 8,
-        };
-        family + usize::from(font.bold) + 2 * usize::from(font.italic)
-    }
-
-    fn lookup(&self, font: Font, char: char) -> Shape {
-        let wanted = Self::index(font);
-        *self
-            .chars
-            .borrow_mut()
-            .entry((wanted, char))
-            .or_insert_with(|| {
-                let (index, glyph) = std::iter::once(wanted)
-                    .chain(FALLBACK)
-                    .filter_map(|index| Some((index, self.face(index)?.glyph_id(char))))
-                    .find(|(_, glyph)| glyph.0 != 0)
-                    .unwrap_or((wanted, GlyphId(0)));
-                let advance = self.face(index).map_or(0.5, |face| {
-                    face.h_advance_unscaled(glyph) / face.units_per_em().unwrap_or(1000.0)
-                });
-                (index, glyph, advance)
-            })
-    }
-
-    pub fn advance(&self, font: Font, char: char) -> f32 {
-        if is_invisible(char) {
-            return 0.0;
-        }
-        self.lookup(font, char).2 * font.size
     }
 
     pub fn width(&self, font: Font, text: &str) -> f32 {
-        text.chars().map(|char| self.advance(font, char)).sum()
+        let shaper = &mut self.engine.borrow_mut().shaper;
+        shaper.width(font, text, self.web.as_ref())
+    }
+
+    /// Width of a single letter.
+    pub fn advance(&self, font: Font, char: char) -> f32 {
+        self.width(font, char.encode_utf8(&mut [0; 4]))
+    }
+
+    /// The parts of a text that must not be cut, with the position of their end and their
+    /// width, in the order of the text.
+    pub fn clusters(&self, font: Font, text: &str) -> Vec<(usize, f32)> {
+        let shaper = &mut self.engine.borrow_mut().shaper;
+        shaper.clusters(font, text, self.web.as_ref())
+    }
+
+    /// Length and width of the beginning of `text` that fits into `room`.
+    pub fn fit(&self, font: Font, text: &str, room: f32) -> (usize, f32) {
+        let mut fits = (0, 0.0);
+        for (end, width) in self.clusters(font, text) {
+            if fits.1 + width > room {
+                break;
+            }
+            fits = (end, fits.1 + width);
+        }
+        fits
     }
 
     pub fn metrics(&self, font: Font) -> Metrics {
-        let (ascent, descent, gap) = self
-            .face(Self::index(font))
-            .and_then(|face| {
-                let em = face.units_per_em()?;
-                Some((
-                    face.ascent_unscaled() / em,
-                    -face.descent_unscaled() / em,
-                    face.line_gap_unscaled() / em,
-                ))
-            })
-            .unwrap_or((0.8, 0.2, 0.0));
+        let shaper = &mut self.engine.borrow_mut().shaper;
+        let (ascent, descent, gap) = shaper.line(font, self.web.as_ref());
+        // Whole pixels, like other browsers, so that lines have the same distance.
+        let ascent = (ascent * font.size).round();
+        let descent = (descent * font.size).round();
         Metrics {
-            ascent: ascent * font.size,
-            descent: descent * font.size,
-            height: (ascent + descent + gap) * font.size,
+            ascent,
+            descent,
+            height: ascent + descent + (gap * font.size).round(),
         }
     }
 
-    /// Calls `draw` with the mask of `char`. Characters without a shape are skipped.
-    pub fn draw(&self, font: Font, char: char, draw: impl FnOnce(&Bitmap)) {
-        if char.is_whitespace() || is_invisible(char) {
-            return;
-        }
-        let (index, glyph, _) = self.lookup(font, char);
-        let key = (index, glyph.0, (font.size * 64.0) as u32);
-        let mut glyphs = self.glyphs.borrow_mut();
-        if glyphs.len() >= MAX_CACHED_GLYPHS && !glyphs.contains_key(&key) {
-            glyphs.clear();
-        }
-        draw(
-            glyphs
-                .entry(key)
-                .or_insert_with(|| self.render(index, glyph, font.size)),
-        );
-    }
-
-    fn render(&self, index: usize, id: GlyphId, size: f32) -> Bitmap {
-        let outlined = self.face(index).and_then(|face| {
-            // The library scales by ascent + descent, CSS by em.
-            let scale = size * face.height_unscaled() / face.units_per_em()?;
-            face.outline_glyph(Glyph {
-                id,
-                scale: scale.into(),
-                position: point(0.0, 0.0),
-            })
-        });
-        let Some(outlined) = outlined else {
-            return Bitmap {
-                left: 0,
-                top: 0,
-                width: 0,
-                coverage: Vec::new(),
-            };
-        };
-        let bounds = outlined.px_bounds();
-        let (width, height) = (bounds.width() as usize, bounds.height() as usize);
-        let mut coverage = vec![0; width * height];
-        outlined.draw(|x, y, amount| {
-            if let Some(pixel) = coverage.get_mut(y as usize * width + x as usize) {
-                *pixel = (amount.clamp(0.0, 1.0) * 255.0) as u8;
+    /// Draws text that starts at `x`, with the baseline at `y`. Calls `paint` with the place
+    /// and the pixels of each glyph. Words outside `area` are left out.
+    pub fn draw(
+        &self,
+        font: Font,
+        text: &str,
+        (x, y): (f32, f32),
+        color: Color,
+        area: Range<f32>,
+        mut paint: impl FnMut(i32, i32, &Bitmap),
+    ) {
+        let engine = &mut *self.engine.borrow_mut();
+        let web = self.web.as_ref();
+        let stack = engine.shaper.style(font, web);
+        let mut rest = text;
+        let mut pen = x;
+        // Letters may stick out of their place.
+        let area = area.start - font.size..area.end + font.size;
+        while let Some(word) = next_word(&mut rest, font.rtl) {
+            let from = pen;
+            pen += engine.shaper.word_width(font, stack, word, web) * font.size;
+            if from > area.end {
+                break;
             }
-        });
-        Bitmap {
-            left: bounds.min.x as i32,
-            top: bounds.min.y as i32,
-            width,
-            coverage,
+            if pen < area.start || word == " " {
+                continue;
+            }
+            engine.shaper.shape(font, stack, word, web);
+            let shaped = &engine.shaper.shaped;
+            let mut pen = from;
+            for run in &shaped.runs {
+                for glyph in &shaped.glyphs[run.glyphs.clone()] {
+                    let (left, shift) = place(pen + glyph.dx * font.size, font.size);
+                    let top = (y - glyph.dy * font.size).round() as i32;
+                    let bitmap = engine
+                        .glyphs
+                        .get(&run.face, glyph.id, font.size, shift, color);
+                    if bitmap.width > 0 && area.contains(&pen) {
+                        paint(
+                            left.saturating_add(bitmap.left),
+                            top.saturating_add(bitmap.top),
+                            bitmap,
+                        );
+                    }
+                    pen += glyph.advance * font.size;
+                }
+            }
         }
     }
 }
 
-/// Soft hyphen, zero width characters, and direction marks.
-fn is_invisible(char: char) -> bool {
-    char.is_control()
-        || matches!(char, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{feff}')
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-
-    const FONT: Font = Font {
-        family: Family::Sans,
-        bold: false,
-        italic: false,
-        size: 16.0,
-    };
-
-    #[test]
-    fn measures_text() {
-        let fonts = Fonts::new();
-        let width = fonts.width(FONT, "Hello");
-        assert!((20.0..60.0).contains(&width), "{width}");
-        let double = fonts.width(Font { size: 32.0, ..FONT }, "Hello");
-        assert!((double - 2.0 * width).abs() < 0.01);
-        assert_eq!(fonts.width(FONT, "\u{ad}\u{200b}"), 0.0);
-        let metrics = fonts.metrics(FONT);
-        assert!(metrics.ascent > 10.0 && metrics.height < 30.0);
+/// Whole pixel and quarters of a pixel. Without the quarters, the space between small
+/// letters would look uneven.
+fn place(x: f32, size: f32) -> (i32, u8) {
+    if size >= LARGE {
+        return (x.round() as i32, 0);
     }
-
-    #[test]
-    fn draws_turkish_letters() {
-        let fonts = Fonts::new();
-        for char in "ğĞıİşŞçÇöÖüÜ".chars() {
-            assert_ne!(fonts.lookup(FONT, char).1.0, 0, "{char}");
-            fonts.draw(FONT, char, |mask| {
-                assert!(mask.coverage.iter().any(|c| *c > 128), "{char}");
-                assert!(mask.top < 0);
-            });
-        }
-        fonts.draw(FONT, ' ', |_| panic!("space has no shape"));
-    }
+    let quarters = (x * 4.0).round() as i64;
+    (quarters.div_euclid(4) as i32, quarters.rem_euclid(4) as u8)
 }

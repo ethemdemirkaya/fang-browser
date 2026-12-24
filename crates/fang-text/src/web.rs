@@ -1,0 +1,203 @@
+//! Fonts that a page brings along. They are only asked for when a character on the page
+//! needs them, and the text is shown in another font until they arrive.
+
+use crate::face::{Source, unique};
+use crate::installed::{Installed, distance};
+use fang_css::{FontFace, FontSource};
+use read_fonts::model::Blob;
+use std::error::Error;
+use std::io::Read;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Largest font after decompression. Fonts with all Chinese characters are close to this.
+const MAX_SIZE: usize = 12 << 20;
+/// All fonts of one page together.
+const MAX_PAGE: usize = 24 << 20;
+
+enum State {
+    /// No character needed it yet.
+    Idle,
+    Wanted,
+    Loading,
+    Ready(Source),
+    Failed,
+}
+
+struct Slot {
+    state: State,
+    /// Position in the list of sources that is tried now.
+    source: usize,
+}
+
+#[derive(Default)]
+struct Slots {
+    list: Vec<Slot>,
+    /// Bytes of the fonts that are ready.
+    size: usize,
+}
+
+/// The `@font-face` rules of a page and the fonts that were loaded for them.
+pub struct WebFonts {
+    rules: Vec<FontFace>,
+    slots: Mutex<Slots>,
+    /// Changes with every new font.
+    stamp: AtomicU32,
+}
+
+impl WebFonts {
+    /// The addresses in the rules must be complete.
+    pub fn new(rules: Vec<FontFace>) -> Self {
+        let slot = |_: &FontFace| Slot {
+            state: State::Idle,
+            source: 0,
+        };
+        let list = rules.iter().map(slot).collect();
+        Self {
+            rules,
+            slots: Mutex::new(Slots { list, size: 0 }),
+            stamp: AtomicU32::new(unique()),
+        }
+    }
+
+    pub fn rules(&self) -> &[FontFace] {
+        &self.rules
+    }
+
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The fonts to download now, as the number of the rule and the address. Each one is
+    /// returned only once.
+    pub fn wanted(&self) -> Vec<(usize, Box<str>)> {
+        let mut wanted = Vec::new();
+        for (rule, slot) in self.slots().list.iter_mut().enumerate() {
+            if matches!(slot.state, State::Wanted)
+                && let Some(FontSource::Url(url)) = self.rules[rule].sources.get(slot.source)
+            {
+                slot.state = State::Loading;
+                wanted.push((rule, url.clone()));
+            }
+        }
+        wanted
+    }
+
+    /// Takes the result of a download, unpacked by [`unpack`]. After a failure the next
+    /// source of the rule is tried. Returns whether the page has to be laid out again.
+    pub fn add(&self, rule: usize, data: Option<Vec<u8>>) -> bool {
+        let mut slots = self.slots();
+        let room = MAX_PAGE - slots.size;
+        let size = data.as_ref().map_or(0, Vec::len);
+        let source = data
+            .filter(|data| data.len() <= room)
+            .and_then(|data| Source::new(Blob::Shared(Arc::new(data)), 0));
+        let Some(slot) = slots.list.get_mut(rule) else {
+            return false;
+        };
+        match source {
+            Some(source) => {
+                slot.state = State::Ready(source);
+                slots.size += size;
+                self.stamp.store(unique(), Ordering::Relaxed);
+            }
+            None => {
+                slot.source += 1;
+                slot.state = State::Idle;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn stamp(&self) -> u32 {
+        self.stamp.load(Ordering::Relaxed)
+    }
+
+    /// The rules for a family in the style that fits best. There are several if each one is
+    /// for other characters.
+    pub(crate) fn family(&self, family: &str, weight: u16, italic: bool) -> Vec<usize> {
+        let same = |rule: &&FontFace| &*rule.family == family;
+        let far = |rule: &FontFace| distance(rule.weight, rule.italic, weight, italic);
+        let best = self.rules.iter().filter(same).map(far).min();
+        // Later rules win.
+        (0..self.rules.len())
+            .rev()
+            .filter(|at| same(&&self.rules[*at]) && Some(far(&self.rules[*at])) == best)
+            .collect()
+    }
+
+    /// The font of a rule. If it is not there yet, it is asked for.
+    pub(crate) fn font(&self, rule: usize, installed: &mut Installed) -> Option<Source> {
+        let slots = &mut *self.slots();
+        let slot = &mut slots.list[rule];
+        while matches!(slot.state, State::Idle) {
+            slot.state = match self.rules[rule].sources.get(slot.source) {
+                Some(FontSource::Url(_)) => State::Wanted,
+                Some(FontSource::Local(name)) => match installed.full_name(name) {
+                    Some(source) => State::Ready(source),
+                    None => {
+                        slot.source += 1;
+                        State::Idle
+                    }
+                },
+                None => State::Failed,
+            };
+        }
+        match &slot.state {
+            State::Ready(source) => Some(source.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Turns a downloaded font file into one that can be used. Compressed files grow, but not
+/// beyond a limit.
+pub fn unpack(file: Vec<u8>) -> Option<Vec<u8>> {
+    let font = match file.get(..4)? {
+        b"wOF2" => {
+            // The sizes come from the file, so nothing is reserved for them.
+            let mut brotli = |data: &[u8], size: usize| {
+                let reader = brotli_decompressor::Decompressor::new(data, 4096);
+                read(reader, size)
+            };
+            wuff::decompress_woff2_with_custom_brotli(&file, &mut brotli).ok()?
+        }
+        b"wOFF" => {
+            if woff_size(&file)? > MAX_SIZE {
+                return None;
+            }
+            let mut inflate =
+                |data: &[u8], size: usize| read(flate2::read::ZlibDecoder::new(data), size);
+            wuff::decompress_woff1_with_custom_z(&file, &mut inflate).ok()?
+        }
+        _ => file,
+    };
+    (font.len() <= MAX_SIZE).then_some(font)
+}
+
+/// Size of all tables together, before and after decompression, whichever is larger.
+fn woff_size(file: &[u8]) -> Option<usize> {
+    let count = u16::from_be_bytes(file.get(12..14)?.try_into().ok()?);
+    let tables = file.get(44..)?.as_chunks::<20>().0;
+    let number = |table: &[u8; 20], at: usize| {
+        u32::from_be_bytes([table[at], table[at + 1], table[at + 2], table[at + 3]]) as usize
+    };
+    let sizes = tables.iter().take(usize::from(count));
+    Some(
+        sizes
+            .map(|table| number(table, 8).max(number(table, 12)))
+            .sum(),
+    )
+}
+
+fn read(reader: impl Read, size: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut data = Vec::new();
+    reader
+        .take(size.min(MAX_SIZE) as u64)
+        .read_to_end(&mut data)?;
+    if data.len() == size {
+        Ok(data)
+    } else {
+        Err("wrong size".into())
+    }
+}
