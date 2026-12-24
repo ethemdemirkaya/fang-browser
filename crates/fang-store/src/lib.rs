@@ -26,7 +26,7 @@ mod settings;
 mod sites;
 mod suggest;
 
-pub use bookmarks::{Bookmark, OTHER, TOOLBAR};
+pub use bookmarks::{Bookmark, Folder, OTHER, TOOLBAR};
 pub use downloads::{Download, DownloadState, NewDownload};
 pub use fold::fold;
 pub use history::Visit;

@@ -11,6 +11,8 @@ pub struct Visit {
     pub url: String,
     pub title: String,
     pub time: Time,
+    /// The time that clocks here showed, in milliseconds as if it were UTC.
+    pub local: Time,
 }
 
 /// The text that a page or bookmark is searched in.
@@ -75,7 +77,9 @@ impl Store {
         let [a, b, c, d, e, f] = words(search);
         const { assert!(WORDS == 6, "the query below has a place for every word") };
         let mut query = self.db.prepare(
-            "SELECT visits.id, url, title, time FROM visits JOIN pages ON pages.id = page
+            "SELECT visits.id, url, title, time,
+                unixepoch(time / 1000, 'unixepoch', 'localtime') * 1000
+             FROM visits JOIN pages ON pages.id = page
              WHERE time >= :start AND time < :end
                 AND instr(search, :a) AND instr(search, :b) AND instr(search, :c)
                 AND instr(search, :d) AND instr(search, :e) AND instr(search, :f)
@@ -92,10 +96,20 @@ impl Store {
                     url: row.get(1)?,
                     title: row.get(2)?,
                     time: row.get(3)?,
+                    local: row.get(4)?,
                 })
             },
         )?;
         Ok(visits.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The time that clocks here show at `time`, like [`Visit::local`].
+    pub fn local_time(&self, time: Time) -> Result<Time> {
+        Ok(self.db.query_row(
+            "SELECT unixepoch(?1 / 1000, 'unixepoch', 'localtime') * 1000",
+            [time],
+            |row| row.get(0),
+        )?)
     }
 
     /// Deletes a single visit from the list.

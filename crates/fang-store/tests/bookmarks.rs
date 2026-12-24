@@ -85,3 +85,31 @@ fn exports_and_imports_bookmarks() {
 
     assert_eq!(copy.import_bookmarks("not a bookmark file").unwrap(), 0);
 }
+
+#[test]
+fn lists_folders_and_finds_bookmarks() {
+    let mut store = Store::private().unwrap();
+    let outer = store.add_bookmark(TOOLBAR, "Dış", None, 1).unwrap();
+    let last = store.add_bookmark(TOOLBAR, "Son", None, 1).unwrap();
+    let inner = store.add_bookmark(outer, "İç", None, 1).unwrap();
+    let url = "https://a.example/";
+    let page = store.add_bookmark(inner, "Işık", Some(url), 2).unwrap();
+    let folders: Vec<_> = store
+        .folders()
+        .unwrap()
+        .into_iter()
+        .map(|folder| (folder.id, folder.depth))
+        .collect();
+    let want = [(TOOLBAR, 0), (outer, 1), (inner, 2), (last, 1), (OTHER, 0)];
+    assert_eq!(folders, want);
+
+    let (bookmark, folder) = store.bookmark(page).unwrap().unwrap();
+    assert_eq!((bookmark.title.as_str(), folder), ("Işık", inner));
+    assert_eq!(store.bookmark(TOOLBAR).unwrap(), None);
+    assert_eq!(store.bookmark(999).unwrap(), None);
+
+    let find = |text: &str| store.search_bookmarks(text, 10).unwrap();
+    assert_eq!(find("ISIK a.ex"), [bookmark]);
+    assert_eq!(find("").len(), 1);
+    assert!(find("iç").is_empty());
+}

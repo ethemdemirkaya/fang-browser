@@ -241,3 +241,18 @@ fn profile_folder_takes_only_plain_names() {
         assert!(path.ends_with("Fang/İş 2"));
     }
 }
+
+#[test]
+fn tells_the_local_time_of_visits() {
+    let dir = TempDir::new();
+    let mut store = open(&dir);
+    let time = 1_800_000_000_000;
+    store
+        .add_visit("https://a.example/", "", time, false)
+        .unwrap();
+    let visit = store.history("", ALL, 0, 1).unwrap().remove(0);
+    assert_eq!(visit.local, store.local_time(time).unwrap());
+    // No place is more than 14 hours away from UTC, and all are whole quarters.
+    assert!((visit.local - time).abs() <= 14 * 3_600_000);
+    assert_eq!((visit.local - time) % 900_000, 0);
+}

@@ -1,8 +1,8 @@
-use crate::fold::fold_address;
+use crate::fold::{fold_address, words};
 use crate::history::search_text;
 use crate::netscape::{self, Item};
 use crate::{Error, Result, Store, Time, clean_title, clean_url, now};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row, named_params};
 
 /// The folder shown under the address bar. The two top folders always exist and have no title,
 /// because the interface names them in its own language.
@@ -17,6 +17,24 @@ pub struct Bookmark {
     /// `None` for a folder.
     pub url: Option<String>,
     pub added: Time,
+}
+
+/// A folder in the tree of all folders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    pub id: i64,
+    pub title: String,
+    /// 0 for the two top folders.
+    pub depth: u32,
+}
+
+fn read(row: &Row) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        url: row.get(2)?,
+        added: row.get(3)?,
+    })
 }
 
 impl Store {
@@ -37,14 +55,7 @@ impl Store {
         let mut query = self.db.prepare(
             "SELECT id, title, url, added FROM bookmarks WHERE parent = ?1 ORDER BY position, id",
         )?;
-        let rows = query.query_map([folder], |row| {
-            Ok(Bookmark {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                url: row.get(2)?,
-                added: row.get(3)?,
-            })
-        })?;
+        let rows = query.query_map([folder], read)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -58,6 +69,57 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// One bookmark and the folder it is in. `None` if it is gone, or one of the top folders.
+    pub fn bookmark(&self, id: i64) -> Result<Option<(Bookmark, i64)>> {
+        let found = self.db.query_row(
+            "SELECT id, title, url, added, parent FROM bookmarks WHERE id = ?1 AND parent NOTNULL",
+            [id],
+            |row| Ok((read(row)?, row.get(4)?)),
+        );
+        Ok(found.optional()?)
+    }
+
+    /// Bookmarks from all folders that contain all words of `search`.
+    pub fn search_bookmarks(&self, search: &str, limit: u32) -> Result<Vec<Bookmark>> {
+        let [a, b, c, d, e, f] = words(search);
+        let mut query = self.db.prepare(
+            "SELECT id, title, url, added FROM bookmarks
+             WHERE url NOTNULL
+                AND instr(search, :a) AND instr(search, :b) AND instr(search, :c)
+                AND instr(search, :d) AND instr(search, :e) AND instr(search, :f)
+             ORDER BY added DESC, id DESC LIMIT :limit",
+        )?;
+        let rows = query.query_map(
+            named_params! {
+                ":a": a, ":b": b, ":c": c, ":d": d, ":e": e, ":f": f, ":limit": limit,
+            },
+            read,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// All folders, each one before the folders in it.
+    pub fn folders(&self) -> Result<Vec<Folder>> {
+        // SQLite takes the deepest waiting row first, so this walks the tree branch by branch.
+        let mut query = self.db.prepare(
+            "WITH RECURSIVE tree (id, title, depth, position) AS (
+                SELECT id, title, 0, position FROM bookmarks WHERE parent IS NULL
+                UNION ALL
+                SELECT b.id, b.title, depth + 1, b.position
+                FROM tree JOIN bookmarks b ON b.parent = tree.id WHERE b.url IS NULL
+                ORDER BY 3 DESC, 4, 1
+             ) SELECT id, title, depth FROM tree",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok(Folder {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                depth: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Changes title and address. The address of a folder cannot be set.

@@ -62,6 +62,15 @@ pub mod keys {
         CLEAR_ON_EXIT: bool = "history.clear_on_exit", false;
         /// Open the tabs of the last time at the start.
         RESTORE_SESSION: bool = "session.restore", true;
+        /// Set while tabs are brought back after a crash. Still set at the next start, it means
+        /// that one of them probably causes the crash.
+        RECOVERING: bool = "session.recovering", false;
+        /// When to show the bookmark bar: `always`, `new_tab` or `never`.
+        BOOKMARK_BAR: String = "bookmarks.bar", "new_tab".into();
+        /// Ask before several tabs are closed at once.
+        WARN_CLOSE: bool = "tabs.warn_close", true;
+        /// Closing the last tab closes the window; otherwise a new tab takes its place.
+        LAST_TAB_CLOSES: bool = "tabs.last_closes_window", true;
         /// Empty for the new tab page.
         HOME_PAGE: String = "home.page", String::new();
         /// Empty for the Downloads folder of Windows.
