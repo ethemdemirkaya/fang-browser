@@ -59,6 +59,8 @@ enum AttrTest {
     Suffix(Box<str>),
     Contains(Box<str>),
     Dash(Box<str>),
+    /// Large and small letters are the same.
+    Folded(Box<AttrTest>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -322,7 +324,18 @@ impl Compound {
                     }
                 }
                 '[' => {
-                    let end = text.find(']')?;
+                    let mut quote = None;
+                    // Names of fields such as "user[mail]" have brackets too.
+                    let end = text.find(|char| match quote {
+                        Some(open) => {
+                            quote = quote.filter(|_| char != open);
+                            false
+                        }
+                        None => {
+                            quote = Some(char).filter(|char| matches!(char, '"' | '\''));
+                            char == ']'
+                        }
+                    })?;
                     out.parts.push(attribute(&text[1..end])?);
                     *text = &text[end + 1..];
                 }
@@ -419,10 +432,34 @@ fn attribute(text: &str) -> Option<Part> {
             .all(is_name)
             .then(|| Part::Attr(key.to_ascii_lowercase().into(), AttrTest::Exists));
     };
-    let value: Box<str> = right.trim().trim_matches(['"', '\'']).into();
+    let right = right.trim();
+    let quote = right
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '"' | '\''));
+    let (value, flag) = match quote {
+        Some(quote) => right[1..].rsplit_once(quote)?,
+        None => right.split_once(' ').unwrap_or((right, "")),
+    };
+    let flag = flag.trim();
     let left = left.trim();
     let key = left.trim_end_matches(['~', '^', '$', '*', '|']);
-    let test = match &left[key.len()..] {
+    let sign = &left[key.len()..];
+    let key = key.trim().to_ascii_lowercase();
+    let fold = match flag {
+        // HTML does not care how the types of its elements are written.
+        "" => key == "type",
+        _ => flag.eq_ignore_ascii_case("i"),
+    };
+    if !fold && !matches!(flag, "" | "s" | "S") {
+        return None;
+    }
+    let value: Box<str> = if fold {
+        value.to_ascii_lowercase().into()
+    } else {
+        value.into()
+    };
+    let test = match sign {
         "" => AttrTest::Equals(value),
         "~" => AttrTest::Word(value),
         "^" => AttrTest::Prefix(value),
@@ -431,13 +468,22 @@ fn attribute(text: &str) -> Option<Part> {
         "|" => AttrTest::Dash(value),
         _ => return None,
     };
-    Some(Part::Attr(key.trim().to_ascii_lowercase().into(), test))
+    let test = if fold {
+        AttrTest::Folded(Box::new(test))
+    } else {
+        test
+    };
+    Some(Part::Attr(key.into(), test))
 }
 
 impl AttrTest {
     fn matches(&self, value: &str) -> bool {
         match self {
             Self::Exists => true,
+            Self::Folded(test) => match &**test {
+                Self::Equals(want) => value.eq_ignore_ascii_case(want),
+                test => test.matches(&value.to_ascii_lowercase()),
+            },
             Self::Equals(want) => value == &**want,
             Self::Word(want) => value.split_ascii_whitespace().any(|word| word == &**want),
             Self::Prefix(want) => !want.is_empty() && value.starts_with(&**want),
@@ -690,6 +736,10 @@ mod tests {
             ("a:only-child", 2),
             ("p:empty", 0),
             ("html p + p > a", 1),
+            ("[lang='EN-us' i]", 1),
+            ("[href$=PDF i]", 1),
+            ("[href$=PDF]", 0),
+            ("p:not([a='x]y'])", 3),
         ] {
             assert_eq!(count(selector), expected, "{selector}");
         }
@@ -711,6 +761,8 @@ mod tests {
             "> p",
             ".",
             "a[b",
+            "a[b='c]",
+            "a[b=c x]",
             "p,a",
             "p!",
         ] {

@@ -364,7 +364,12 @@ impl<'a> Flow<'a> {
                 text: Some((self.changed(elem.id, kind, text), style)),
             })
         };
-        out.extend(generated(self.styles.before(elem.id), Kind::Before));
+        let mut before = self.styles.before(elem.id);
+        if elem.name == "summary" && elem.style.list_style == ListStyle::None {
+            // Many pages take the triangle away and draw their own.
+            before = before.filter(|(_, text)| !matches!(*text, "▸ " | "▾ "));
+        }
+        out.extend(generated(before, Kind::Before));
         let doc = self.doc;
         let closed = elem.name == "details"
             && (doc.element(elem.id)).is_some_and(|details| details.attr("open").is_none());
@@ -382,6 +387,8 @@ impl<'a> Flow<'a> {
                     let kid = self.elem(id);
                     match kid.style.display {
                         Display::None => {}
+                        // Styles of the page cannot bring it back.
+                        _ if closed && kid.name != "summary" => {}
                         Display::Contents => self.collect_kids(kid, out),
                         _ => out.push(kid),
                     }

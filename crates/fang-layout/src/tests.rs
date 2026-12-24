@@ -489,7 +489,8 @@ fn controls(html: &str, css: &str) -> (Vec<Rect>, Page, Vec<(String, Rect)>) {
     let doc = fang_html::parse(html);
     let css = format!(
         "body{{margin:0; font-size:8px; line-height:10px}} \
-         input,select,textarea{{display:inline-block}} button{{padding:0}} {css}"
+         input,button{{margin:0; border:0; padding:0; box-sizing:content-box; \
+         font:8px/10px serif}} {css}"
     );
     let styles = fang_css::compute(&doc, &[Stylesheet::parse(&css, VIEW)], VIEW);
     let page = layout_with_images(&doc, &styles, &Fonts::new(), VIEW, &Controls);
@@ -564,10 +565,11 @@ fn knows_what_can_be_clicked() {
 
 #[test]
 fn hides_the_text_of_closed_details() {
-    let html = "<details><summary>a</summary>b<p>c</details><details open>d</details>";
+    let html =
+        "<details><summary>a</summary>b<p>c</details><details open><summary></summary>d</details>";
     let found = page(html, "");
     let all: Vec<_> = texts(&found).iter().map(|t| t.0).collect();
-    assert_eq!(all, ["a", "d"]);
+    assert_eq!(all, ["▸ ", "a", "▾", "d"]);
 }
 
 const FLOATS: &str = "b{float:left; width:100px; height:30px; background:red} \
@@ -909,10 +911,11 @@ fn scrolling_boxes_make_room_for_everything() {
 
 #[test]
 fn closed_details_show_only_the_summary() {
-    let html = "<details><summary>a</summary><p>b</p></details>";
-    assert_eq!(texts(&page(html, "")).len(), 1);
+    let html = "<style>p { display: block }</style><details><summary>a</summary><p>b</p></details>";
+    let count = |html: &str| texts(&page(html, "summary{list-style:none}")).len();
+    assert_eq!(count(html), 1);
     let html = html.replace("<details>", "<details open>");
-    assert_eq!(texts(&page(&html, "")).len(), 2);
+    assert_eq!(count(&html), 2);
 }
 
 /// All lines as they appear, with one string per line.
