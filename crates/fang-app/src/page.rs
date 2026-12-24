@@ -968,7 +968,6 @@ impl Loaded {
 
     /// Whether the person entered something that would be lost with the page. It is also `true`
     /// as long as the page has not told. Tabs with it should not be unloaded.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_input(&self) -> bool {
         self.status.filled || self.used.is_some()
     }

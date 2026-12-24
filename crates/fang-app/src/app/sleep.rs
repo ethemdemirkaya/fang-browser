@@ -61,11 +61,14 @@ fn site_of(url: &Url) -> Option<&str> {
 
 impl App {
     /// Whether the page of a tab may leave the memory. Everything that keeps a tab awake
-    /// belongs here: later also typed text, sound, calls and downloads.
+    /// belongs here: later also sound, calls and downloads.
     fn may_sleep(&self, tab: &Tab) -> bool {
         tab.hidden_since.is_some()
             && tab.has_page()
             && tab.request.is_none()
+            // What was typed would be lost, and the answer to a form would need it once more.
+            && !tab.loaded.as_ref().is_some_and(|page| page.has_input())
+            && !tab.would_send()
             && !tab.url().is_some_and(|url| self.keeps_awake(url))
     }
 

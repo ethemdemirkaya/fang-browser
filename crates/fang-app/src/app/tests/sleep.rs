@@ -1,7 +1,11 @@
 //! Tabs that go to sleep, and when they do not.
 
+use super::shields::{alone, block_more, site_with_ads};
 use super::*;
+use crate::page::Problem;
 use crate::tabs::Tab;
+use crate::test::serve_all;
+use fang_shields::Https;
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -275,4 +279,128 @@ fn the_settings_show_live_numbers() {
     clock.pass(&mut browser.app, 400);
     assert!(browser.app.motion.has_card());
     browser.picture("sleep-card.png");
+}
+
+#[test]
+fn entered_text_and_sent_forms_stay_awake() {
+    let site = serve_all(|asked| {
+        let html = "200 OK\r\nContent-Type: text/html";
+        let form = "<style>* { margin: 0 } input, button { display: block; height: 30px }</style>\
+            <form method=post action=/sent><input name=a><button>Go</button></form>";
+        (html.into(), format!("<title>{}</title>{form}", asked.path))
+    });
+    let dir = TempDir::new();
+    let mut browser = Browser::with_tabs(&dir, &site, &["/typed", "/sent-soon", "/c"]);
+    let top = browser.app.top();
+    browser.click(browser.tab(0), Button::Left);
+    browser.click((20.0, top + 15.0), Button::Left);
+    browser.type_text("x");
+    browser.click(browser.tab(1), Button::Left);
+    browser.click((10.0, top + 45.0), Button::Left);
+    assert_eq!(browser.address(), format!("{site}/sent"));
+    browser.click(browser.tab(2), Button::Left);
+    browser.wait(600 * MINUTE);
+    assert_eq!(browser.states(), "ppp");
+    assert_eq!(browser.app.next_sleep(), None);
+
+    // Without the text it is a tab like all others.
+    browser.click(browser.tab(0), Button::Left);
+    browser.press(ModifiersState::empty(), "Backspace");
+    browser.click(browser.tab(2), Button::Left);
+    browser.wait(31 * MINUTE);
+    assert_eq!(browser.states(), "zpp");
+}
+
+#[test]
+fn a_sleeping_site_is_not_forgotten() {
+    if !alone() {
+        return;
+    }
+    let (dir, (site, _)) = (TempDir::new(), noted());
+    let mut browser = Browser::with_tabs(&dir, &site, &["/a"]);
+    Loader::shared().add_cookie_for("127.0.0.1", "mine");
+    browser.app.open_shields();
+    browser.app.advanced = true;
+    browser.click_on(strings().forget_site);
+    browser.app.close_overlay();
+    browser.press(CTRL, "t");
+    browser.wait(31 * MINUTE);
+    assert_eq!(browser.states(), "z-");
+    browser.app.follow_sites();
+    assert!(browser.app.shields_due().next().is_none(), "it is open");
+    browser.app.forget_closed();
+    browser.settle();
+    assert_eq!(Loader::shared().cookies().len(), 1);
+    browser.app.close_tab(0);
+    assert!(browser.app.shields_due().next().is_some());
+    browser.app.forget_closed();
+    browser.settle();
+    assert!(Loader::shared().cookies().is_empty());
+}
+
+#[test]
+fn blocked_requests_are_right_after_waking() {
+    if !alone() {
+        return;
+    }
+    let (dir, (site, asked)) = (TempDir::new(), site_with_ads());
+    let mut browser = Browser::start(dir.path(), None);
+    block_more(&mut browser);
+    browser.go(&site);
+    let known = |browser: &Browser| {
+        let loaded = browser.app.tabs.current().loaded.as_ref().unwrap();
+        let count = browser.app.shields_view().unwrap().count;
+        let mut entries: Vec<_> = loaded.log.entries().into_iter().collect();
+        entries.sort_by(|a, b| a.address.cmp(&b.address));
+        let entries = entries
+            .into_iter()
+            .map(|entry| (entry.address, entry.count));
+        (count, entries.collect::<Vec<_>>())
+    };
+    let before = known(&browser);
+    assert_eq!((before.0, before.1.len()), (12, 12));
+    browser.press(CTRL, "t");
+    browser.wait(31 * MINUTE);
+    assert_eq!(browser.states(), "z-");
+    asked.lock().unwrap().clear();
+    browser.click(browser.tab(0), Button::Left);
+    assert_eq!(known(&browser), before);
+    let asked = asked.lock().unwrap();
+    assert!(!asked.iter().any(|path| path.starts_with("/ads/")));
+}
+
+/// Nobody can have these addresses, so nothing leaves the computer.
+#[test]
+fn insecure_pages_are_the_same_after_waking() {
+    if !alone() {
+        return;
+    }
+    let (text, dir) = (strings(), TempDir::new());
+    let mut browser = Browser::start(dir.path(), None);
+    browser.change(|settings| settings.https = Https::Strict);
+    let warned = |browser: &Browser| {
+        let loaded = browser.app.tabs.current().loaded.as_ref().unwrap();
+        matches!(loaded.problem, Some(Problem::Insecure(_)))
+    };
+    browser.go("http://240.0.0.1/a");
+    assert!(warned(&browser));
+    browser.press(CTRL, "t");
+    browser.wait(600 * MINUTE);
+    assert_eq!(browser.states(), "p-", "a warning has no process to end");
+    // Even if it had slept, for example because the site could be read before.
+    browser.app.tabs.get_mut(0).unwrap().sleep();
+    browser.click(browser.tab(0), Button::Left);
+    assert!(warned(&browser));
+    let notice = browser.app.problem().unwrap();
+    assert_eq!(notice.buttons, [text.go_back, text.continue_insecure]);
+    assert_eq!(browser.address(), "http://240.0.0.1/a");
+
+    browser.app.press_notice_button(1);
+    browser.settle();
+    assert!(!warned(&browser), "the person has accepted it");
+    browser.click(browser.tab(1), Button::Left);
+    browser.app.tabs.get_mut(0).unwrap().sleep();
+    browser.click(browser.tab(0), Button::Left);
+    assert!(!warned(&browser), "and is not asked again");
+    assert_eq!(browser.address(), "http://240.0.0.1/a");
 }

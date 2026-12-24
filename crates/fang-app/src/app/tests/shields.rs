@@ -22,7 +22,7 @@ pub fn alone() -> bool {
 }
 
 /// A page with ads. Gives its address and the paths that were asked for.
-fn site_with_ads() -> (String, Arc<Mutex<Vec<String>>>) {
+pub fn site_with_ads() -> (String, Arc<Mutex<Vec<String>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = asked.clone();
     let site = serve(move |path| {
@@ -38,7 +38,7 @@ fn site_with_ads() -> (String, Arc<Mutex<Vec<String>>>) {
 }
 
 /// Files of the site itself are only blocked in this mode.
-fn block_more(browser: &mut Browser) {
+pub fn block_more(browser: &mut Browser) {
     let settings = Settings {
         blocking: Blocking::Aggressive,
         ..browser.app.settings
