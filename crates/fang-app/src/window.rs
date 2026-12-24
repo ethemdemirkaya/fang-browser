@@ -1,3 +1,4 @@
+use crate::loader::Loader;
 use crate::page::{Loaded, load};
 use crate::strings::strings;
 use crate::tabs::{Tabs, shown_address, typed_address};
@@ -95,6 +96,8 @@ struct App {
 pub fn run(url: Option<Url>) -> Result<(), Box<dyn Error>> {
     let events = EventLoop::<Finished>::with_user_event().build()?;
     events.set_control_flow(ControlFlow::Wait);
+    // Does not delay the window; until the end, the saved lists are used.
+    std::thread::spawn(|| Loader::shared().update_lists());
     let mut app = App {
         proxy: events.create_proxy(),
         fonts: Fonts::new(),
@@ -203,11 +206,12 @@ impl App {
         let Some(url) = tab.url().cloned() else {
             return;
         };
+        let from = tab.from.clone();
         tab.request = Some(request);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             // Sending only fails when the window is already closed.
-            let _ = proxy.send_event(Finished(request, Box::new(load(&url))));
+            let _ = proxy.send_event(Finished(request, Box::new(load(&url, from.as_ref()))));
         });
         self.sync();
     }
@@ -216,8 +220,11 @@ impl App {
         self.load(self.tabs.active());
     }
 
-    fn go(&mut self, url: Url) {
-        self.tabs.current_mut().go(url);
+    /// Opens an address in this tab. `from` is the page with the link, if there was one.
+    fn go(&mut self, url: Url, from: Option<Url>) {
+        let tab = self.tabs.current_mut();
+        tab.from = from;
+        tab.go(url);
         self.stop_editing();
         self.load_current();
     }
@@ -507,15 +514,21 @@ impl App {
     /// Opens the link under the mouse, if it is still the one that was pressed.
     fn click_link(&mut self, pressed: &str, new_tab: bool) {
         let href = self.link().filter(|href| *href == pressed);
-        let loaded = self.tabs.current().loaded.as_ref();
-        let Some(url) = href.and_then(|href| loaded?.resolve(href)) else {
+        let Some(loaded) = &self.tabs.current().loaded else {
             return;
         };
+        let Some(url) = href.and_then(|href| loaded.resolve(href)) else {
+            return;
+        };
+        let from = Some(loaded.url.clone());
         if new_tab {
             let index = self.tabs.open(Some(url), true);
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.from = from;
+            }
             self.load(index);
         } else {
-            self.go(url);
+            self.go(url, from);
         }
     }
 
@@ -617,7 +630,7 @@ impl App {
         match event.logical_key.as_ref() {
             Key::Named(NamedKey::Enter) => {
                 if let Some(url) = typed_address(self.address.text()) {
-                    self.go(url);
+                    self.go(url, None);
                 }
                 return;
             }

@@ -3,6 +3,7 @@
 //!
 //! `fang [address]` opens a window, `fang --screenshot file.png address` saves an image.
 
+mod loader;
 mod page;
 mod strings;
 mod tabs;
@@ -49,7 +50,7 @@ fn screenshot(url: &Url, file: &str) -> Result<(), Box<dyn Error>> {
         width: width as f32,
         height: height as f32,
     };
-    let page = page::load(url).layout(&fonts, viewport);
+    let page = page::load(url, None).layout(&fonts, viewport);
     let mut pixels = vec![0; width * height];
     let mut canvas = Canvas {
         pixels: &mut pixels,

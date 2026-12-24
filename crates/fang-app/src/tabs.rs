@@ -14,6 +14,9 @@ pub struct Tab {
     /// Visited addresses. Empty for a new tab.
     history: Vec<Url>,
     at: usize,
+    /// The page with the link that led here. Servers and shields treat such visits
+    /// differently from typed addresses.
+    pub from: Option<Url>,
     /// The running download, if any. Answers with another number are too late.
     pub request: Option<u64>,
     pub loaded: Option<Box<Loaded>>,
@@ -28,6 +31,7 @@ impl Tab {
         Self {
             history: url.into_iter().collect(),
             at: 0,
+            from: None,
             request: None,
             loaded: None,
             page: None,
@@ -52,6 +56,7 @@ impl Tab {
     pub fn travel(&mut self, forward: bool) -> bool {
         let can = self.can_travel(forward);
         if can {
+            self.from = None;
             self.at = if forward { self.at + 1 } else { self.at - 1 };
         }
         can

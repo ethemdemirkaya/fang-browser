@@ -1,12 +1,14 @@
 //! From an address to a page that is ready for painting.
 
+use crate::loader::Loader;
 use crate::strings::strings;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use fang_css::{Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_layout::Page;
-use fang_net::{Response, Url};
+use fang_net::{Kind, Response, Url};
 use fang_text::Fonts;
+use std::collections::HashSet;
 
 const MAX_STYLESHEETS: usize = 32;
 
@@ -22,14 +24,15 @@ pub struct Loaded {
 }
 
 /// Loads a page. Failures become a page that explains the problem.
-pub fn load(url: &Url) -> Loaded {
-    match fang_net::get(url) {
-        Ok(response) => from_response(response),
+pub fn load(url: &Url, from: Option<&Url>) -> Loaded {
+    let loader = Loader::shared();
+    match loader.page(url, from) {
+        Ok(response) => from_response(loader, response),
         Err(error) => message(url.clone(), strings().load_failed, &error.to_string()),
     }
 }
 
-fn from_response(response: Response) -> Loaded {
+fn from_response(loader: &Loader, response: Response) -> Loaded {
     let kind = response.header("content-type").unwrap_or("text/html");
     let mime = kind.split(';').next().unwrap_or("").trim();
     let mime = mime.to_ascii_lowercase();
@@ -43,21 +46,33 @@ fn from_response(response: Response) -> Loaded {
     }
     let text = decode(&response.body, kind);
     if html {
-        build(response.url, &text)
+        build(loader, response.url, &text)
     } else {
-        build(response.url, &format!("<pre>{}</pre>", escape(&text)))
+        build(
+            loader,
+            response.url,
+            &format!("<pre>{}</pre>", escape(&text)),
+        )
     }
 }
 
-fn build(url: Url, html: &str) -> Loaded {
+fn build(loader: &Loader, url: Url, html: &str) -> Loaded {
     let doc = fang_html::parse(html);
-    let title = doc.find("title").map(|id| doc.text(id)).unwrap_or_default();
-    let base = doc
-        .find("base")
+    let base = base(&doc, &url);
+    let mut css = stylesheets(loader, &doc, &url, &base);
+    css.push(hiding_css(loader, &doc, &url));
+    with_css(url, base, doc, css)
+}
+
+fn base(doc: &Document, url: &Url) -> Url {
+    doc.find("base")
         .and_then(|id| doc.element(id)?.attr("href"))
         .and_then(|href| url.join(href).ok())
-        .unwrap_or_else(|| url.clone());
-    let css = stylesheets(&doc, &base);
+        .unwrap_or_else(|| url.clone())
+}
+
+fn with_css(url: Url, base: Url, doc: Document, css: Vec<String>) -> Loaded {
+    let title = doc.find("title").map(|id| doc.text(id)).unwrap_or_default();
     Loaded {
         title: title.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
         url,
@@ -76,9 +91,11 @@ fn message(url: Url, title: &str, detail: &str) -> Loaded {
         escape(url.as_str()),
         escape(detail),
     );
+    let doc = fang_html::parse(&html);
+    let css = doc.find("style").map(|id| doc.text(id));
     Loaded {
         failed: true,
-        ..build(url, &html)
+        ..with_css(url.clone(), url, doc, css.into_iter().collect())
     }
 }
 
@@ -86,21 +103,41 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-fn stylesheets(doc: &Document, base: &Url) -> Vec<String> {
-    doc.ids()
-        .filter_map(|id| stylesheet(doc, base, id))
-        .take(MAX_STYLESHEETS)
-        .collect()
+enum Sheet {
+    Text(String),
+    Link(Url),
 }
 
-fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<String> {
+/// All style sheets in their order. Files are loaded at the same time.
+fn stylesheets(loader: &Loader, doc: &Document, page: &Url, base: &Url) -> Vec<String> {
+    let sheets: Vec<_> = doc
+        .ids()
+        .filter_map(|id| stylesheet(doc, base, id))
+        .take(MAX_STYLESHEETS)
+        .collect();
+    std::thread::scope(|scope| {
+        let running: Vec<_> = sheets
+            .into_iter()
+            .map(|sheet| match sheet {
+                Sheet::Text(text) => Err(text),
+                Sheet::Link(url) => Ok(scope.spawn(|| load_css(loader, url, page))),
+            })
+            .collect();
+        running
+            .into_iter()
+            .filter_map(|sheet| sheet.map_or_else(Some, |thread| thread.join().ok()?))
+            .collect()
+    })
+}
+
+fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
     let element = doc.element(id)?;
     let media = element.attr("media").unwrap_or("").to_ascii_lowercase();
     if media.contains("print") {
         return None;
     }
     if &*element.name == "style" {
-        return Some(doc.text(id));
+        return Some(Sheet::Text(doc.text(id)));
     }
     let rel = element.attr("rel")?.to_ascii_lowercase();
     let mut rel = rel.split_ascii_whitespace();
@@ -110,15 +147,23 @@ fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<String> {
     if rel.any(|word| word == "alternate") {
         return None;
     }
-    let url = base.join(element.attr("href")?).ok()?;
-    // A secure page must not depend on files that anyone on the way can change.
-    if base.scheme() == "https" && url.scheme() != "https" {
-        return None;
-    }
-    let response = fang_net::get(&url).ok()?;
+    base.join(element.attr("href")?).ok().map(Sheet::Link)
+}
+
+fn load_css(loader: &Loader, url: Url, page: &Url) -> Option<String> {
+    let response = loader.resource(Kind::Style, url, page).ok()?;
     let kind = response.header("content-type").unwrap_or("text/css");
     (response.status == 200 && kind.to_ascii_lowercase().starts_with("text/css"))
         .then(|| decode(&response.body, kind))
+}
+
+fn hiding_css(loader: &Loader, doc: &Document, page: &Url) -> String {
+    let (mut classes, mut ids) = (HashSet::new(), HashSet::new());
+    for element in doc.ids().filter_map(|id| doc.element(id)) {
+        classes.extend(element.attr("class").unwrap_or("").split_ascii_whitespace());
+        ids.extend(element.attr("id"));
+    }
+    loader.hiding_css(page, classes, ids)
 }
 
 /// Decodes text using, in order: byte order mark, HTTP header, `<meta>`, a guess.
@@ -168,6 +213,10 @@ impl Loaded {
 mod tests {
     use super::*;
 
+    fn from_response(response: Response) -> Loaded {
+        super::from_response(&Loader::new(), response)
+    }
+
     fn response(kind: &str, body: &[u8]) -> Response {
         Response {
             url: Url::parse("https://a.test/b/c").unwrap(),
@@ -191,6 +240,27 @@ mod tests {
         let meta = b"<meta charset='windows-1254'><title>I\xfe\xfdk</title>";
         assert_eq!(title("text/html", meta), "Işık");
         assert_eq!(title("text/html", "<title>Işık</title>".as_bytes()), "Işık");
+    }
+
+    #[test]
+    fn hides_empty_ad_places() {
+        let page = "<p>text<p class='ad-box x'>ad<p id=banner>ad<p class=other>more";
+        let shown = |rules| {
+            let loader = Loader::with_rules(rules);
+            let loaded = super::from_response(&loader, response("text/html", page.as_bytes()));
+            let view = Viewport {
+                width: 500.0,
+                height: 500.0,
+            };
+            let page = loaded.layout(&Fonts::new(), view);
+            page.items
+                .iter()
+                .filter(|item| matches!(item, fang_layout::Item::Text { .. }))
+                .count()
+        };
+        assert_eq!(shown("||x.test^"), 4);
+        assert_eq!(shown("##.ad-box\na.test###banner"), 2);
+        assert_eq!(shown("##.ad-box\na.test#@#.ad-box"), 4);
     }
 
     #[test]

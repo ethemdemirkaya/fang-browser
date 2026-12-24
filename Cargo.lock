@@ -497,6 +497,8 @@ dependencies = [
  "fang-layout",
  "fang-net",
  "fang-paint",
+ "fang-shields",
+ "fang-store",
  "fang-text",
  "fang-ui",
  "png",
