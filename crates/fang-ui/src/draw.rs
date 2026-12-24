@@ -1,3 +1,4 @@
+use crate::icons::{self, Icon};
 use crate::{CONTROL_WIDTH, HEIGHT, Hit, STRIP_HEIGHT, Security, State, TOOLBAR_HEIGHT, rect};
 use fang_css::{Color, Family};
 use fang_layout::Rect;
@@ -10,6 +11,8 @@ const LINE: Color = Color::rgb(0x303032);
 const FIELD: Color = Color::rgb(0x1c1c1d);
 const SEPARATOR: Color = Color::rgb(0x3c3c3f);
 const TEXT: Color = Color::rgb(0xe9e9ea);
+/// The cream of the logo.
+const ICON: Color = Color::rgb(0xfff6e8);
 const DIM: Color = Color::rgb(0xa5a5a9);
 const DISABLED: Color = Color::rgb(0x6c6c70);
 const SELECTION: Color = Color::rgb(0x2f5fb3);
@@ -79,6 +82,13 @@ impl Pen<'_, '_> {
             .text(self.fonts, x * s, baseline * s, text, font, color);
     }
 
+    /// Draws an icon in a square of `size`.
+    fn icon(&mut self, icon: Icon, (x, y): (f32, f32), size: f32, color: Color) {
+        let s = self.scale;
+        self.canvas
+            .outlines(icon, (x * s, y * s), size * s / icons::SIZE, color);
+    }
+
     fn cross(&mut self, (x, y): (f32, f32), half: f32, color: Color) {
         self.lines(&[(x - half, y - half), (x + half, y + half)], 1.2, color);
         self.lines(&[(x - half, y + half), (x + half, y - half)], 1.2, color);
@@ -140,9 +150,7 @@ fn tabs(state: &State, pen: &mut Pen) {
             if tab.loading {
                 pen.ring((x, y), 6.0, true, ACCENT);
             } else {
-                pen.ring((x, y), 6.0, false, color);
-                pen.lines(&[(x - 6.0, y), (x + 6.0, y)], 1.0, color);
-                pen.lines(&[(x, y - 6.0), (x, y + 6.0)], 1.0, color);
+                pen.icon(icons::GLOBE, (x, y), 16.0, color);
             }
         }
         let end = close.map_or(area.x + area.width, |close| close.x);
@@ -156,7 +164,7 @@ fn tabs(state: &State, pen: &mut Pen) {
                 pen.rounded(close, 5.0, HOVER);
             }
             if active || hover {
-                pen.cross(center(close), 3.5, TEXT);
+                pen.icon(icons::STOP, center(close), 11.0, ICON);
             }
         }
         if !active && index + 1 != state.active {
@@ -168,9 +176,7 @@ fn tabs(state: &State, pen: &mut Pen) {
     if state.hover == Some(Hit::NewTab) {
         pen.rounded(new, 8.0, HOVER);
     }
-    let (x, y) = center(new);
-    pen.lines(&[(x - 5.0, y), (x + 5.0, y)], 1.2, DIM);
-    pen.lines(&[(x, y - 5.0), (x, y + 5.0)], 1.2, DIM);
+    pen.icon(icons::PLUS, center(new), 15.0, ICON);
 }
 
 fn controls(state: &State, pen: &mut Pen) {
@@ -233,38 +239,15 @@ fn toolbar(state: &State, pen: &mut Pen) {
         if enabled && (state.hover == Some(hit) || (hit == Hit::Menu && state.menu.is_some())) {
             pen.rounded(area, 8.0, HOVER);
         }
-        let color = if enabled { TEXT } else { DISABLED };
-        let (x, y) = center(area);
-        match hit {
-            Hit::Back => {
-                pen.lines(
-                    &[(x + 3.0, y - 7.0), (x - 4.0, y), (x + 3.0, y + 7.0)],
-                    1.5,
-                    color,
-                );
-            }
-            Hit::Forward => {
-                pen.lines(
-                    &[(x - 3.0, y - 7.0), (x + 4.0, y), (x - 3.0, y + 7.0)],
-                    1.5,
-                    color,
-                );
-            }
-            Hit::Reload if loading => pen.cross((x, y), 5.5, color),
-            Hit::Reload => {
-                pen.ring((x, y), 7.0, true, color);
-                pen.lines(
-                    &[(x + 7.0, y - 7.5), (x + 7.0, y - 2.5), (x + 2.0, y - 2.5)],
-                    1.5,
-                    color,
-                );
-            }
-            _ => {
-                for dy in [-6.0, 0.0, 6.0] {
-                    pen.lines(&[(x - 7.5, y + dy), (x + 7.5, y + dy)], 1.5, color);
-                }
-            }
-        }
+        let icon = match hit {
+            Hit::Back => icons::BACK,
+            Hit::Forward => icons::FORWARD,
+            Hit::Reload if loading => icons::STOP,
+            Hit::Reload => icons::RELOAD,
+            _ => icons::MENU,
+        };
+        let color = if enabled { ICON } else { DISABLED };
+        pen.icon(icon, center(area), 19.0, color);
     }
 }
 
@@ -315,14 +298,9 @@ fn address(state: &State, pen: &mut Pen) {
     }
     let (x, y) = (area.x + 16.0, area.y + 16.0);
     if state.editing || state.security == Security::Internal {
-        pen.ring((x - 1.0, y - 1.0), 5.0, false, DIM);
-        pen.lines(&[(x + 3.0, y + 3.0), (x + 6.5, y + 6.5)], 1.5, DIM);
+        pen.icon(icons::SEARCH, (x, y), 17.0, ICON);
     } else if state.security == Security::Secure {
-        // Two sliders: site settings.
-        pen.lines(&[(x + 1.0, y - 3.5), (x + 6.0, y - 3.5)], 1.4, TEXT);
-        pen.ring((x - 3.0, y - 3.5), 2.2, false, TEXT);
-        pen.lines(&[(x - 6.0, y + 3.5), (x - 1.0, y + 3.5)], 1.4, TEXT);
-        pen.ring((x + 3.0, y + 3.5), 2.2, false, TEXT);
+        pen.icon(icons::SITE_SETTINGS, (x, y), 17.0, ICON);
     } else {
         pen.lines(
             &[

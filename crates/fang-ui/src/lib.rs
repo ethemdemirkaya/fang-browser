@@ -5,6 +5,7 @@
 
 mod draw;
 mod field;
+pub mod icons;
 
 pub use draw::{address_offset, draw};
 use fang_layout::Rect;
