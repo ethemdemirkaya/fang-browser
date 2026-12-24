@@ -12,8 +12,8 @@ use fang_layout::Rect;
 use fang_net::Url;
 use fang_paint::Canvas;
 use fang_ui::{
-    Bar, BarItem, Button, Element, Hit, Look, Security, State, TabView, Type, draw_panel, icons,
-    text_width,
+    Bar, BarItem, Button, Element, Hit, Look, Moving, Security, State, TabView, Type, draw_panel,
+    icons, text_width,
 };
 use std::borrow::Cow;
 
@@ -91,9 +91,6 @@ impl<'a> Panel<'a> {
     }
 }
 
-/// Seconds for one turn of the sign of loading tabs.
-const SPIN_TURN: f32 = 0.9;
-
 impl App {
     pub fn button_width(&self, label: &str) -> f32 {
         text_width(&self.fonts, Type::Small, label).ceil() + 28.0
@@ -119,7 +116,9 @@ impl App {
     fn bar_shown(&self) -> bool {
         match self.settings.bar {
             BarMode::Always => true,
-            BarMode::NewTab => self.tabs.current().url().is_none(),
+            BarMode::NewTab => {
+                self.tabs.current().url().is_none() || matches!(self.inner, Some(Inner::Start(_)))
+            }
             BarMode::Never => false,
         }
     }
@@ -159,6 +158,14 @@ impl App {
                 folder: mark.url.is_none(),
             })
             .collect();
+        let now = self.motion.now();
+        let places = self.motion.places(self.tabs.list(), now, self.scale());
+        let closing: Vec<_> = self.motion.closing(now).collect();
+        let light = match self.over {
+            Over::Chrome(hit) => Some(hit),
+            _ => None,
+        };
+        let glow = self.motion.glow(light, now);
         let tab = self.tabs.current();
         let url = tab.url();
         let failed = tab
@@ -169,7 +176,7 @@ impl App {
             width: self.size.0,
             tabs: &views,
             active: self.tabs.active(),
-            spin: (self.started.elapsed().as_secs_f32() / SPIN_TURN).fract(),
+            spin: self.started.elapsed().as_secs_f32(),
             address: &self.address,
             editing: self.focus == Focus::Address,
             placeholder: text.placeholder,
@@ -186,10 +193,7 @@ impl App {
                 .is_some_and(is_web)
                 .then(|| self.current_mark().is_some()),
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
-            hover: match self.over {
-                Over::Chrome(hit) => Some(hit),
-                _ => None,
-            },
+            glow: &glow,
             menu_open: matches!(&self.overlay, Overlay::Popup(popup) if popup.main),
             bar: self.bar_shown().then_some(Bar {
                 items: &items,
@@ -204,6 +208,12 @@ impl App {
                     ..
                 } => Some((index, self.mouse.0 - grip)),
                 _ => None,
+            },
+            moving: Moving {
+                tabs: &places,
+                closing: &closing,
+                end: self.motion.end(now).filter(|_| !places.is_empty()),
+                widest: self.motion.widest,
             },
         })
     }
@@ -347,7 +357,22 @@ impl App {
             Over::Panel(index) => Some(index),
             _ => None,
         };
-        draw_panel(&self.panels(), hover, &self.fonts, canvas, scale);
+        let panels = self.panels();
+        let Some(part) = self.motion.overlay(self.motion.now()) else {
+            return draw_panel(&panels, hover, &self.fonts, canvas, scale);
+        };
+        // The menu or dialog becomes visible little by little.
+        let (base, overlay) = panels.split_at(self.overlay_start());
+        draw_panel(base, hover, &self.fonts, canvas, scale);
+        let rows = |y: f32| ((y * scale).max(0.0) as usize).min(canvas.height);
+        let top = overlay.iter().map(|element| element.area.y - 24.0);
+        let top = rows(top.reduce(f32::min).unwrap_or(0.0));
+        let end = overlay.iter().map(|e| e.area.y + e.area.height + 40.0);
+        let end = rows(end.reduce(f32::max).unwrap_or(0.0)).max(top);
+        let before = canvas.pixels[top * canvas.width..end * canvas.width].to_vec();
+        let hover = hover.and_then(|index| index.checked_sub(base.len()));
+        draw_panel(overlay, hover, &self.fonts, canvas, scale);
+        canvas.fade_from(&before, top, part);
     }
 
     /// Whether something may lie over the tabs and the toolbar, or over the page.
@@ -368,7 +393,17 @@ impl App {
             && window.is_some_and(|window| window.is_minimized() != Some(true))
     }
 
+    /// Draws the page and mixes in what was there before, while a new page appears.
     fn draw_page(&self, canvas: &mut Canvas, scale: f32) {
+        self.draw_content(canvas, scale);
+        if let Some((old, part)) = self.motion.old_page(self.motion.now())
+            && old.len() == canvas.pixels.len()
+        {
+            canvas.fade_from(old, 0, part);
+        }
+    }
+
+    fn draw_content(&self, canvas: &mut Canvas, scale: f32) {
         let tab = self.tabs.current();
         let zoom = scale * self.zoom();
         let problem = self.problem();
@@ -424,7 +459,7 @@ impl App {
     }
 }
 
-fn pixel(color: Color) -> u32 {
+pub fn pixel(color: Color) -> u32 {
     u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
 }
 

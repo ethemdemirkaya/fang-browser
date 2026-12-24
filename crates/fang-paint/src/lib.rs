@@ -111,8 +111,26 @@ fn blend(pixel: &mut u32, color: Color, coverage: u8) {
 }
 
 impl Canvas<'_> {
+    /// Mixes what was here before into the pixels: at 0 only `old` is seen, at 1 none of it.
+    /// `old` has the same rows, beginning with `top`.
+    pub fn fade_from(&mut self, old: &[u32], top: usize, part: f32) {
+        let new = (part.clamp(0.0, 1.0) * 256.0) as u32;
+        let from = (top * self.width).min(self.pixels.len());
+        for (pixel, old) in self.pixels[from..].iter_mut().zip(old) {
+            // Red and blue at once, because there is room between them.
+            let mix = |now: u32, old: u32| {
+                ((now & 0xff_00ff) * new + (old & 0xff_00ff) * (256 - new)) >> 8
+            };
+            let green = mix(*pixel >> 8, old >> 8) & 0xff;
+            *pixel = (mix(*pixel, *old) & 0xff_00ff) | green << 8;
+        }
+    }
+
     /// Fills a shape given by its signed distance: negative inside, in pixels.
     fn shape(&mut self, bounds: Rect, color: Color, distance: impl Fn(f32, f32) -> f32) {
+        if color.a == 0 {
+            return;
+        }
         let left = (bounds.x.floor() as usize).min(self.width);
         let right = ((bounds.x + bounds.width).ceil() as usize).min(self.width);
         let top = (bounds.y.floor() as usize).min(self.height);
@@ -158,14 +176,14 @@ impl Canvas<'_> {
         });
     }
 
-    /// Draws a circle outline. `gap` leaves out a part, whose middle is at this angle: 0 is
-    /// right, a quarter turn is down.
+    /// Draws a circle outline, or only the part that starts at the first angle and is as long as
+    /// the second one. 0 is right, a quarter turn is down.
     pub fn ring(
         &mut self,
         center: (f32, f32),
         radius: f32,
         width: f32,
-        gap: Option<f32>,
+        part: Option<(f32, f32)>,
         color: Color,
     ) {
         let half = width / 2.0;
@@ -177,8 +195,14 @@ impl Canvas<'_> {
         };
         self.shape(bounds, color, |x, y| {
             let (dx, dy) = (x - center.0, y - center.1);
-            if gap.is_some_and(|gap| dx * gap.cos() + dy * gap.sin() > 0.8 * dx.hypot(dy)) {
-                return f32::MAX;
+            if let Some((start, length)) = part
+                && (dy.atan2(dx) - start).rem_euclid(std::f32::consts::TAU) > length
+            {
+                // Round ends.
+                let to_end = |angle: f32| {
+                    (dx - radius * angle.cos()).hypot(dy - radius * angle.sin()) - half
+                };
+                return to_end(start).min(to_end(start + length));
             }
             (dx.hypot(dy) - radius).abs() - half
         });
@@ -413,29 +437,47 @@ mod tests {
         };
         canvas.rounded(square, 4.0, Color::WHITE);
         canvas.line((-5.0, 15.0), (50.0, 15.0), 1.0, Color::WHITE);
-        canvas.ring((10.0, 10.0), 50.0, 1.0, Some(0.0), Color::WHITE);
+        canvas.ring((10.0, 10.0), 50.0, 1.0, Some((0.0, 1.0)), Color::WHITE);
         assert_eq!((pixels[2 * 20 + 2], pixels[7 * 20 + 7]), (0, 0xffffff));
         assert_eq!((pixels[7 * 20 + 2], pixels[7 * 20 + 1]), (0xffffff, 0));
     }
 
     #[test]
-    fn turns_the_gap_of_a_ring() {
-        let ring = |gap| {
+    fn fades_from_what_was_there() {
+        let mut pixels = [0xff_8040, 0, 0x10_2030, 0xffffff];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 1,
+            height: 4,
+        };
+        let old = [0xffffff, 0x10_2030, 0];
+        canvas.fade_from(&old, 1, 0.0);
+        assert_eq!(canvas.pixels, [0xff_8040, 0xffffff, 0x10_2030, 0]);
+        canvas.fade_from(&[0xffffff; 3], 1, 1.0);
+        assert_eq!(canvas.pixels, [0xff_8040, 0xffffff, 0x10_2030, 0]);
+        canvas.fade_from(&[0, 0, 0xff_0080], 1, 0.5);
+        assert_eq!(canvas.pixels, [0xff_8040, 0x7f_7f7f, 0x08_1018, 0x7f_0040]);
+    }
+
+    #[test]
+    fn draws_a_part_of_a_ring() {
+        let ring = |part| {
             let mut pixels = vec![0; 21 * 21];
             let mut canvas = Canvas {
                 pixels: &mut pixels,
                 width: 21,
                 height: 21,
             };
-            canvas.ring((10.5, 10.5), 8.0, 3.0, gap, Color::WHITE);
+            canvas.ring((10.5, 10.5), 8.0, 3.0, part, Color::WHITE);
             // Right, bottom, left, top.
             [(18, 10), (10, 18), (2, 10), (10, 2)].map(|(x, y)| pixels[y * 21 + x] != 0)
         };
-        use std::f32::consts::{FRAC_PI_2, PI};
+        use std::f32::consts::PI;
         assert_eq!(ring(None), [true; 4]);
-        assert_eq!(ring(Some(0.0)), [false, true, true, true]);
-        assert_eq!(ring(Some(FRAC_PI_2)), [true, false, true, true]);
-        assert_eq!(ring(Some(PI)), [true, true, false, true]);
+        // Three quarters, each time starting after another one.
+        assert_eq!(ring(Some((PI * 0.25, PI * 1.5))), [false, true, true, true]);
+        assert_eq!(ring(Some((PI * 0.75, PI * 1.5))), [true, false, true, true]);
+        assert_eq!(ring(Some((PI * 1.25, PI * 1.5))), [true, true, false, true]);
     }
 
     #[test]

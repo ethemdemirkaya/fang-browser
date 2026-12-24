@@ -1,0 +1,399 @@
+//! Movement: tabs that make room, light that follows the mouse, scrolling, and pages and menus
+//! that appear softly. The rules are in docs/HAREKET.md.
+//!
+//! Nothing here decides anything. It compares what is there with what was drawn last, and
+//! goes from one to the other. Without a window, or if Windows is set to show no animations,
+//! everything is in its place at once.
+
+use super::input::{Drag, Over};
+use super::view::{GROUND, pixel};
+use super::{App, Inner, Overlay};
+use crate::tabs::Tab;
+use fang_ui::motion::{BUTTON_GLOW, Curve, FADE, Slide, TAB, TAB_GLOW};
+use fang_ui::{Closing, Hit, STRIP_HEIGHT, TabView};
+use std::mem::{Discriminant, discriminant};
+use std::time::{Duration, Instant};
+
+/// How much of the window has to be drawn again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    /// Tabs and toolbar.
+    Top,
+    All,
+}
+
+/// A tab as it was drawn last.
+struct Placed {
+    id: u64,
+    x: Slide,
+    width: Slide,
+    title: Box<str>,
+    pinned: bool,
+    active: bool,
+}
+
+struct Scroll {
+    place: Slide,
+    tab: u64,
+}
+
+/// What the page area shows. When it changes within a tab, the new page appears softly.
+#[derive(Clone, Copy, PartialEq)]
+struct Shown {
+    tab: u64,
+    request: Option<u64>,
+    inner: Option<Discriminant<Inner>>,
+}
+
+#[derive(Default)]
+pub struct Motion {
+    pub on: bool,
+    /// The time of the last picture. A click is about what could be seen then.
+    now: Option<Instant>,
+    /// Width of the window that `tabs` belongs to.
+    window: f32,
+    tabs: Vec<Placed>,
+    closing: Vec<Placed>,
+    end: Option<Slide>,
+    /// See [`fang_ui::Moving::widest`].
+    pub widest: Option<f32>,
+    glow: Vec<(Hit, Slide)>,
+    scroll: Option<Scroll>,
+    shown: Option<Shown>,
+    /// The pixels of the page before, and how far the new one has appeared.
+    old_page: Option<(Vec<u32>, Slide)>,
+    overlay: Option<(Discriminant<Overlay>, Slide)>,
+}
+
+fn glow_length(hit: Hit) -> Duration {
+    match hit {
+        Hit::Tab(_) => TAB_GLOW,
+        _ => BUTTON_GLOW,
+    }
+}
+
+/// What lights up when the mouse is there. The cross of a tab is also a part of the tab.
+fn lit(over: Option<Hit>) -> [Option<Hit>; 2] {
+    let tab = match over {
+        Some(Hit::CloseTab(index)) => Some(Hit::Tab(index)),
+        _ => None,
+    };
+    [over, tab]
+}
+
+impl Motion {
+    pub fn now(&self) -> Instant {
+        self.now.unwrap_or_else(Instant::now)
+    }
+
+    pub fn stop_scroll(&mut self) {
+        self.scroll = None;
+    }
+
+    /// Left edge and width of the tabs. Empty if they are where they belong, or if they have
+    /// changed since the last picture. Whole pixels, so that text and ground move together.
+    pub fn places(&self, tabs: &[Tab], now: Instant, scale: f32) -> Vec<(f32, f32)> {
+        let same = self.tabs.len() == tabs.len()
+            && self
+                .tabs
+                .iter()
+                .zip(tabs)
+                .all(|(old, new)| old.id == new.id);
+        let moving = |tab: &Placed| tab.x.is_moving(now) || tab.width.is_moving(now);
+        if !same || !self.tabs.iter().any(moving) {
+            return Vec::new();
+        }
+        let whole = |at: f32| (at * scale).round() / scale;
+        let places = self.tabs.iter().map(|tab| {
+            let left = whole(tab.x.at(now));
+            (left, whole(tab.x.at(now) + tab.width.at(now)) - left)
+        });
+        places.collect()
+    }
+
+    /// Left edge of the place after the last tab.
+    pub fn end(&self, now: Instant) -> Option<f32> {
+        self.end.map(|end| end.at(now))
+    }
+
+    pub fn closing(&self, now: Instant) -> impl Iterator<Item = Closing<'_>> {
+        self.closing.iter().map(move |tab| Closing {
+            tab: TabView {
+                title: &tab.title,
+                loading: false,
+                pinned: tab.pinned,
+            },
+            x: tab.x.at(now),
+            width: tab.width.at(now),
+            active: tab.active,
+        })
+    }
+
+    pub fn glow(&self, over: Option<Hit>, now: Instant) -> Vec<(Hit, f32)> {
+        if !self.on {
+            return lit(over)
+                .into_iter()
+                .flatten()
+                .map(|hit| (hit, 1.0))
+                .collect();
+        }
+        let glow = self.glow.iter();
+        glow.map(|(hit, slide)| (*hit, slide.at(now))).collect()
+    }
+
+    /// How far the menu or dialog has appeared. `None` if it is there.
+    pub fn overlay(&self, now: Instant) -> Option<f32> {
+        let (_, slide) = self.overlay.as_ref()?;
+        slide.is_moving(now).then(|| slide.at(now))
+    }
+
+    pub fn old_page(&self, now: Instant) -> Option<(&[u32], f32)> {
+        let (pixels, slide) = self.old_page.as_ref()?;
+        slide.is_moving(now).then(|| (&pixels[..], slide.at(now)))
+    }
+
+    fn move_glow(&mut self, over: Option<Hit>, now: Instant) -> bool {
+        let lit = lit(over);
+        for hit in lit.into_iter().flatten() {
+            if !self.glow.iter().any(|(other, _)| *other == hit) {
+                self.glow.push((hit, Slide::resting(0.0, now)));
+            }
+        }
+        for (hit, slide) in &mut self.glow {
+            let (to, curve) = if lit.contains(&Some(*hit)) {
+                (1.0, Curve::Out)
+            } else {
+                (0.0, Curve::In)
+            };
+            slide.go(to, now, glow_length(*hit), curve);
+        }
+        self.glow
+            .retain(|(_, slide)| slide.target() > 0.0 || slide.is_moving(now));
+        self.glow.iter().any(|(_, slide)| slide.is_moving(now))
+    }
+}
+
+/// Whether Windows is set to show animations.
+fn wants_animations() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut on: windows_sys::core::BOOL = 1;
+    // SAFETY: this question is answered with one BOOL.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0);
+    }
+    on != 0
+}
+
+/// Waits until the screen shows the next picture, so that movement is even on every screen.
+pub fn wait_for_screen() {
+    // SAFETY: has no arguments.
+    if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+impl App {
+    /// Follows the setting of Windows. Things move only after this was called.
+    pub fn read_animations(&mut self) {
+        self.motion.on = wants_animations();
+    }
+
+    /// What has to be drawn now, if anything asked for it.
+    pub fn take_due(&self) -> Option<Part> {
+        self.due.take()
+    }
+
+    /// Asks for the next picture of a movement.
+    pub fn ask_again(&self, part: Part) {
+        match part {
+            Part::Top => self.redraw_top(),
+            Part::All => self.redraw(),
+        }
+    }
+
+    /// Whether a new page has to appear softly. Then [`Self::keep_page`] needs the pixels of
+    /// the old one.
+    pub fn wants_old_page(&mut self) -> bool {
+        let tab = self.tabs.current();
+        let shown = Shown {
+            tab: tab.id,
+            request: tab.shown.filter(|_| self.inner.is_none()),
+            inner: self.inner.as_ref().map(discriminant),
+        };
+        let old = self.motion.shown.replace(shown);
+        // Changing to another open tab is instant, but the page of a new tab appears.
+        let new_tab = matches!(self.inner, Some(Inner::Start(_)));
+        self.motion.on && old.is_some_and(|old| old != shown && (old.tab == shown.tab || new_tab))
+    }
+
+    pub fn keep_page(&mut self, mut pixels: Vec<u32>, now: Instant) {
+        if matches!(self.inner, Some(Inner::Start(_))) {
+            // Two pages full of text over each other look wrong. This one comes out of the dark.
+            pixels.fill(pixel(GROUND));
+        }
+        let mut slide = Slide::resting(0.0, now);
+        slide.go(1.0, now, FADE, Curve::Out);
+        self.motion.old_page = Some((pixels, slide));
+    }
+
+    /// Goes on with everything that moves. Call it before drawing. Returns what has to be drawn
+    /// again after this picture.
+    pub fn animate(&mut self, now: Instant) -> Option<Part> {
+        if !self.motion.on {
+            return None;
+        }
+        self.motion.now = Some(now);
+        let scrolling = self.go_on_scrolling(now);
+        let motion = &mut self.motion;
+        let fading = |slide: &Slide| slide.is_moving(now);
+        if !motion
+            .old_page
+            .as_ref()
+            .is_some_and(|(_, slide)| fading(slide))
+        {
+            motion.old_page = None;
+        }
+        let overlay = match &self.overlay {
+            Overlay::None => None,
+            other => Some(discriminant(other)),
+        };
+        if motion.overlay.as_ref().map(|(kind, _)| *kind) != overlay {
+            motion.overlay = overlay.map(|kind| {
+                let mut slide = Slide::resting(0.0, now);
+                slide.go(1.0, now, FADE, Curve::Out);
+                (kind, slide)
+            });
+        }
+        let appearing = motion
+            .overlay
+            .as_ref()
+            .is_some_and(|(_, slide)| fading(slide));
+        let all = scrolling || motion.old_page.is_some() || appearing;
+
+        let tabs = self.move_tabs(now);
+        let over = match self.over {
+            Over::Chrome(hit) => Some(hit),
+            _ => None,
+        };
+        let glowing = self.motion.move_glow(over, now);
+        if all {
+            Some(Part::All)
+        } else {
+            (tabs || glowing).then_some(Part::Top)
+        }
+    }
+
+    /// Notices tabs that came, left or changed their place. Returns whether any is moving.
+    fn move_tabs(&mut self, now: Instant) -> bool {
+        // The next tab comes under the mouse only while the mouse stays at the tabs.
+        let at_tabs = (0.0..STRIP_HEIGHT).contains(&self.mouse.1);
+        let old_window = std::mem::replace(&mut self.motion.window, self.size.0);
+        let jump = old_window != self.size.0 || self.motion.tabs.is_empty();
+        if !at_tabs || jump {
+            self.motion.widest = None;
+        }
+        let (slots, end, dragged) = self.with_state(|state| {
+            let count = state.tabs.len();
+            let slots: Vec<_> = (0..count).map(|index| state.slot(index)).collect();
+            (slots, state.slot(count).x, state.dragged)
+        });
+
+        let mut old = std::mem::take(&mut self.motion.tabs);
+        let mut tabs = Vec::with_capacity(slots.len());
+        let same = old.len() == slots.len()
+            && old
+                .iter()
+                .zip(self.tabs.list())
+                .all(|(old, new)| old.id == new.id);
+        for (index, (tab, slot)) in self.tabs.list().iter().zip(&slots).enumerate() {
+            let title = self.title(tab);
+            let active = index == self.tabs.active();
+            let mut placed = match old.iter().position(|old| old.id == tab.id) {
+                Some(at) => old.swap_remove(at),
+                None => Placed {
+                    id: tab.id,
+                    x: Slide::resting(slot.x, now),
+                    width: Slide::resting(if jump { slot.width } else { 0.0 }, now),
+                    title: title.into(),
+                    pinned: tab.pinned,
+                    active,
+                },
+            };
+            let length = if jump { Duration::ZERO } else { TAB };
+            placed.x.go(slot.x, now, length, Curve::Out);
+            placed.width.go(slot.width, now, length, Curve::Out);
+            if let Some((_, x)) = dragged.filter(|(dragged, _)| *dragged == index) {
+                placed.x = Slide::resting(x, now);
+            }
+            if *placed.title != *title {
+                placed.title = title.into();
+            }
+            (placed.pinned, placed.active) = (tab.pinned, active);
+            tabs.push(placed);
+        }
+        let motion = &mut self.motion;
+        if !same {
+            // The numbers now belong to other tabs.
+            motion
+                .glow
+                .retain(|(hit, _)| !matches!(hit, Hit::Tab(_) | Hit::CloseTab(_)));
+        }
+        if jump {
+            motion.closing.clear();
+        } else {
+            for mut tab in old {
+                tab.width.go(0.0, now, TAB, Curve::Out);
+                motion.closing.push(tab);
+            }
+        }
+        motion.closing.retain(|tab| tab.width.is_moving(now));
+        let place = motion.end.get_or_insert(Slide::resting(end, now));
+        let length = if jump { Duration::ZERO } else { TAB };
+        place.go(end, now, length, Curve::Out);
+        motion.tabs = tabs;
+        let moving = |tab: &Placed| tab.x.is_moving(now) || tab.width.is_moving(now);
+        !motion.closing.is_empty() || motion.tabs.iter().any(moving) || place.is_moving(now)
+    }
+
+    /// Closes a tab. The others keep their width, so that the cross of the next one gets under
+    /// the mouse.
+    pub fn close_with_mouse(&mut self, index: usize) {
+        if self.motion.on && index + 1 < self.tabs.list().len() {
+            self.motion.widest = Some(self.with_state(|state| state.tab_width()));
+        }
+        self.close_tab(index);
+    }
+
+    // Scrolling.
+
+    /// Scrolls by this distance, which takes a moment.
+    pub fn glide(&mut self, way: f32, length: Duration) {
+        let scroll = self.tabs.current().scroll;
+        if !self.motion.on || matches!(self.drag, Drag::Scroll(_)) {
+            return self.scroll_by(way);
+        }
+        let now = Instant::now();
+        let end = (self.page_height() - self.viewport().height).max(0.0);
+        let tab = self.tabs.current().id;
+        let running = self.motion.scroll.take().filter(|scroll| scroll.tab == tab);
+        let mut place = running.map_or(Slide::resting(scroll, now), |scroll| scroll.place);
+        place.scroll((place.target() + way).clamp(0.0, end), now, length);
+        self.motion.scroll = Some(Scroll { place, tab });
+        self.redraw();
+    }
+
+    fn go_on_scrolling(&mut self, now: Instant) -> bool {
+        let tab = self.tabs.current().id;
+        let Some(scroll) = self.motion.scroll.take().filter(|s| s.tab == tab) else {
+            return false;
+        };
+        self.set_scroll(scroll.place.at(now));
+        let moving = scroll.place.is_moving(now);
+        if moving {
+            self.motion.scroll = Some(scroll);
+        }
+        moving
+    }
+}

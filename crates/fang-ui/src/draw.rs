@@ -1,7 +1,8 @@
 use crate::icons::{self, Icon};
+use crate::motion;
 use crate::{
     BAR_HEIGHT, BAR_LEFT, BAR_TEXT_MAX, CONTROL_WIDTH, HEIGHT, Hit, STRIP_HEIGHT, Security, State,
-    TOOLBAR_HEIGHT, TextField, rect,
+    TOOLBAR_HEIGHT, TabView, TextField, rect,
 };
 use fang_css::{Color, Family};
 use fang_layout::Rect;
@@ -69,10 +70,10 @@ impl Pen<'_, '_> {
         }
     }
 
-    fn ring(&mut self, center: (f32, f32), radius: f32, gap: Option<f32>, color: Color) {
+    fn ring(&mut self, center: (f32, f32), radius: f32, part: Option<(f32, f32)>, color: Color) {
         let s = self.scale;
         let center = (center.0 * s, center.1 * s);
-        self.canvas.ring(center, radius * s, 1.5 * s, gap, color);
+        self.canvas.ring(center, radius * s, 1.5 * s, part, color);
     }
 
     pub fn text(&mut self, x: f32, baseline: f32, text: &str, font: Font, color: Color) {
@@ -160,63 +161,94 @@ pub fn draw(state: &State, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
     bar(state, &mut pen);
 }
 
+/// The light under the mouse. Nothing for a glow of 0.
+fn lit(glow: f32) -> Color {
+    Color {
+        a: (f32::from(HOVER.a) * glow).round() as u8,
+        ..HOVER
+    }
+}
+
 fn tabs(state: &State, pen: &mut Pen) {
+    for closing in state.moving.closing {
+        let area = rect(closing.x, crate::TAB_TOP, closing.width, crate::TAB_HEIGHT);
+        tab(
+            &closing.tab,
+            area,
+            closing.active,
+            0.0,
+            None,
+            state.spin,
+            pen,
+        );
+    }
     // A tab that is being moved is drawn last, above the others.
     let moving = state.dragged.map(|(index, _)| index);
     let order = (0..state.tabs.len()).filter(|index| Some(*index) != moving);
     for index in order.chain(moving) {
-        let Some(tab) = state.tabs.get(index) else {
+        let Some(view) = state.tabs.get(index) else {
             continue;
         };
         let area = state.tab(index);
         let active = index == state.active;
-        let hover = matches!(state.hover, Some(Hit::Tab(i) | Hit::CloseTab(i)) if i == index);
-        if active {
-            pen.rounded(area, 8.0, TOOLBAR);
-        } else if hover {
-            pen.rounded(area, 8.0, HOVER);
-        }
-        let color = if active { TEXT } else { DIM };
-        let left = if tab.pinned { 18.0 } else { 20.0 };
-        let (x, y) = (area.x + left, area.y + area.height / 2.0);
-        let close = state.tab_close(index);
-        // A very narrow active tab has room for the close button only.
-        if close.is_none_or(|close| close.x > area.x + 30.0) {
-            if tab.loading {
-                pen.ring(
-                    (x, y),
-                    6.0,
-                    Some(state.spin * std::f32::consts::TAU),
-                    ACCENT,
-                );
-            } else {
-                pen.icon(icons::GLOBE, (x, y), 16.0, color);
-            }
-        }
-        let end = close.map_or(area.x + area.width, |close| close.x);
-        let room = end - area.x - 36.0 - 4.0;
-        if room > 12.0 && !tab.pinned {
-            let title = fit(pen.fonts, SMALL, tab.title, room);
-            pen.text(area.x + 36.0, y + 4.0, &title, SMALL, color);
-        }
-        if let Some(close) = close {
-            if state.hover == Some(Hit::CloseTab(index)) {
-                pen.rounded(close, 5.0, HOVER);
-            }
-            if active || hover {
-                pen.icon(icons::STOP, center(close), 11.0, ICON);
-            }
-        }
+        let glow = state.glow(Hit::Tab(index));
+        let close = state
+            .tab_close(index)
+            .map(|close| (close, state.glow(Hit::CloseTab(index))));
+        tab(view, area, active, glow, close, state.spin, pen);
         if !active && index + 1 != state.active {
             let x = area.x + area.width + 2.0;
             pen.fill(rect(x, area.y + 8.0, 1.0, 16.0), SEPARATOR);
         }
     }
     let new = state.new_tab();
-    if state.hover == Some(Hit::NewTab) {
-        pen.rounded(new, 8.0, HOVER);
-    }
+    pen.rounded(new, 8.0, lit(state.glow(Hit::NewTab)));
     pen.icon(icons::PLUS, center(new), 15.0, ICON);
+}
+
+/// One tab. `close` is the place of its cross and the light there.
+fn tab(
+    tab: &TabView,
+    area: Rect,
+    active: bool,
+    glow: f32,
+    close: Option<(Rect, f32)>,
+    spin: f32,
+    pen: &mut Pen,
+) {
+    pen.rounded(area, 8.0, if active { TOOLBAR } else { lit(glow) });
+    // While it opens or closes, there may be no room for anything.
+    if area.width < 32.0 {
+        return;
+    }
+    let color = if active { TEXT } else { DIM };
+    let left = if tab.pinned { 18.0 } else { 20.0 };
+    let (x, y) = (area.x + left, area.y + area.height / 2.0);
+    // A very narrow active tab has room for the close button only.
+    if close.is_none_or(|(close, _)| close.x > area.x + 30.0) {
+        if tab.loading {
+            let (start, length) = motion::loading_arc(spin);
+            let part = (start.to_radians(), length.to_radians());
+            pen.ring((x, y), 6.0, Some(part), ACCENT);
+        } else {
+            pen.icon(icons::GLOBE, (x, y), 16.0, color);
+        }
+    }
+    let end = close.map_or(area.x + area.width, |(close, _)| close.x);
+    let room = end - area.x - 36.0 - 4.0;
+    if room > 12.0 && !tab.pinned {
+        let title = fit(pen.fonts, SMALL, tab.title, room);
+        pen.text(area.x + 36.0, y + 4.0, &title, SMALL, color);
+    }
+    if let Some((close, light)) = close {
+        pen.rounded(close, 5.0, lit(light));
+        let shown = if active { 1.0 } else { glow };
+        let color = Color {
+            a: (255.0 * shown).round() as u8,
+            ..ICON
+        };
+        pen.icon(icons::STOP, center(close), 11.0, color);
+    }
 }
 
 fn controls(state: &State, pen: &mut Pen) {
@@ -235,14 +267,16 @@ fn controls(state: &State, pen: &mut Pen) {
         .enumerate()
     {
         let area = state.control(slot);
-        if state.hover == Some(hit) {
-            let color = if hit == Hit::Close {
-                CLOSE_HOVER
-            } else {
-                HOVER
-            };
-            pen.fill(area, color);
-        }
+        let glow = state.glow(hit);
+        let color = if hit == Hit::Close {
+            Color {
+                a: (255.0 * glow).round() as u8,
+                ..CLOSE_HOVER
+            }
+        } else {
+            lit(glow)
+        };
+        pen.fill(area, color);
         let (x, y) = center(area);
         let square = |pen: &mut Pen, x: f32, y: f32| {
             let corners = [
@@ -281,8 +315,10 @@ fn toolbar(state: &State, pen: &mut Pen) {
         (state.menu_button(), Hit::Menu, true),
     ];
     for (area, hit, enabled) in buttons {
-        if enabled && (state.hover == Some(hit) || (hit == Hit::Menu && state.menu_open)) {
-            pen.rounded(area, 8.0, HOVER);
+        let open = hit == Hit::Menu && state.menu_open;
+        if enabled {
+            let glow = if open { 1.0 } else { state.glow(hit) };
+            pen.rounded(area, 8.0, lit(glow));
         }
         let icon = match hit {
             Hit::Back => icons::BACK,
@@ -396,8 +432,8 @@ fn address(state: &State, pen: &mut Pen) {
         pen.rounded(ring, 10.0, ACCENT);
     }
     pen.rounded(area, 8.0, FIELD);
-    if !state.editing && state.hover == Some(Hit::Address) {
-        pen.rounded(area, 8.0, Color { a: 12, ..HOVER });
+    if !state.editing {
+        pen.rounded(area, 8.0, lit(state.glow(Hit::Address) * 0.46));
     }
     let (x, y) = (area.x + 16.0, area.y + 16.0);
     if state.editing || state.security == Security::Internal {
@@ -452,9 +488,7 @@ fn bar(state: &State, pen: &mut Pen) {
         pen.text(BAR_LEFT + 8.0, HEIGHT + 19.0, &hint, SMALL, DIM);
     }
     for (area, hit) in state.bar_places(pen.fonts) {
-        if state.hover == Some(hit) {
-            pen.rounded(area, 6.0, HOVER);
-        }
+        pen.rounded(area, 6.0, lit(state.glow(hit)));
         let (title, folder) = match hit {
             Hit::BarItem(index) => (bar.items[index].title, bar.items[index].folder),
             Hit::BarOther => (bar.other.unwrap_or_default(), true),

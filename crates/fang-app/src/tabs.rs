@@ -30,6 +30,8 @@ struct Entry {
 
 #[derive(Default)]
 pub struct Tab {
+    /// Stays the same when tabs move. 0 before the tab is in a window.
+    pub id: u64,
     /// Visited addresses. Empty for a new tab.
     history: Vec<Entry>,
     at: usize,
@@ -44,7 +46,7 @@ pub struct Tab {
     pub visit: Option<bool>,
     pub loaded: Option<Box<Loaded>>,
     /// The request that `loaded` came from.
-    shown: Option<u64>,
+    pub shown: Option<u64>,
     pub scroll: f32,
     /// Where to scroll as soon as enough of the page has arrived.
     pub target: Option<f32>,
@@ -219,6 +221,8 @@ impl Tab {
 /// The tabs of a window. There is always at least one, and pinned tabs come first.
 pub struct Tabs {
     list: Vec<Tab>,
+    /// The latest value of [`Tab::id`].
+    ids: u64,
     active: usize,
     /// Closed tabs and where they were, the latest last.
     closed: Vec<(usize, Tab)>,
@@ -241,7 +245,11 @@ impl Tabs {
         let active = active.min(list.len() - 1);
         list[active].used = 1;
         list.sort_by_key(|tab| !tab.pinned);
+        for (id, tab) in (1..).zip(&mut list) {
+            tab.id = id;
+        }
         Self {
+            ids: list.len() as u64,
             active: list.iter().position(|tab| tab.used == 1).unwrap_or(0),
             list,
             closed: Vec::new(),
@@ -299,8 +307,10 @@ impl Tabs {
         self.list[self.active].used = self.used;
     }
 
-    fn insert(&mut self, at: usize, tab: Tab) {
+    fn insert(&mut self, at: usize, mut tab: Tab) {
         self.end_cycle();
+        self.ids += 1;
+        tab.id = self.ids;
         self.list.insert(at, tab);
         if at <= self.active && self.list.len() > 1 {
             self.active += 1;

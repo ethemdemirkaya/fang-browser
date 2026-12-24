@@ -7,6 +7,7 @@
 mod draw;
 mod field;
 pub mod icons;
+pub mod motion;
 mod panel;
 
 pub use draw::{address_offset, draw};
@@ -80,6 +81,27 @@ pub struct TabView<'a> {
     pub pinned: bool,
 }
 
+/// A tab that is closed and still getting narrower.
+pub struct Closing<'a> {
+    pub tab: TabView<'a>,
+    pub x: f32,
+    pub width: f32,
+    pub active: bool,
+}
+
+/// Where the tabs are while they move.
+#[derive(Clone, Copy, Default)]
+pub struct Moving<'a> {
+    /// Left edge and width of every tab. Empty if all are where they belong.
+    pub tabs: &'a [(f32, f32)],
+    pub closing: &'a [Closing<'a>],
+    /// Left edge of the place after the last tab.
+    pub end: Option<f32>,
+    /// Tabs are not wider than this. After closing one with the mouse, the next cross has to
+    /// get under it.
+    pub widest: Option<f32>,
+}
+
 pub struct BarItem<'a> {
     pub title: &'a str,
     pub folder: bool,
@@ -98,7 +120,7 @@ pub struct State<'a> {
     pub width: f32,
     pub tabs: &'a [TabView<'a>],
     pub active: usize,
-    /// How far the sign of loading tabs has turned, from 0 to 1.
+    /// Seconds that the sign of loading tabs has been turning.
     pub spin: f32,
     pub address: &'a TextField,
     pub editing: bool,
@@ -111,11 +133,13 @@ pub struct State<'a> {
     /// Whether the page is a bookmark. `None` if it cannot be one.
     pub bookmarked: Option<bool>,
     pub maximized: bool,
-    pub hover: Option<Hit>,
+    /// What lights up under the mouse, and how much, from 0 to 1.
+    pub glow: &'a [(Hit, f32)],
     pub menu_open: bool,
     pub bar: Option<Bar<'a>>,
     /// Tab that is being moved, and its left edge.
     pub dragged: Option<(usize, f32)>,
+    pub moving: Moving<'a>,
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
@@ -133,17 +157,24 @@ impl State<'_> {
         HEIGHT + if self.bar.is_some() { BAR_HEIGHT } else { 0.0 }
     }
 
+    fn glow(&self, hit: Hit) -> f32 {
+        let found = self.glow.iter().find(|(other, _)| *other == hit);
+        found.map_or(0.0, |(_, glow)| *glow)
+    }
+
     fn pinned(&self) -> usize {
         self.tabs.iter().take_while(|tab| tab.pinned).count()
     }
 
-    fn tab_width(&self) -> f32 {
+    /// Width of tabs that are not pinned.
+    pub fn tab_width(&self) -> f32 {
         // Room for the new tab button, some space to drag, and the window buttons.
         let free = self.width - TAB_LEFT - 34.0 - 40.0 - 3.0 * CONTROL_WIDTH;
         let pinned = self.pinned();
         let free = free - pinned as f32 * (TAB_PINNED + TAB_GAP);
         let count = (self.tabs.len() - pinned).max(1);
-        (free / count as f32 - TAB_GAP).clamp(TAB_MIN, TAB_MAX)
+        let width = (free / count as f32 - TAB_GAP).clamp(TAB_MIN, TAB_MAX);
+        self.moving.widest.map_or(width, |widest| width.min(widest))
     }
 
     /// Place of a tab, ignoring that it may be moving.
@@ -162,7 +193,10 @@ impl State<'_> {
         let slot = self.slot(index);
         match self.dragged {
             Some((dragged, x)) if dragged == index => rect(x, slot.y, slot.width, slot.height),
-            _ => slot,
+            _ => match self.moving.tabs.get(index) {
+                Some((x, width)) => rect(*x, slot.y, *width, slot.height),
+                None => slot,
+            },
         }
     }
 
@@ -188,7 +222,8 @@ impl State<'_> {
     }
 
     fn new_tab(&self) -> Rect {
-        let x = self.slot(self.tabs.len()).x;
+        let x = self.moving.end;
+        let x = x.unwrap_or_else(|| self.slot(self.tabs.len()).x);
         rect(x + 3.0, TAB_TOP + 2.0, BUTTON, BUTTON)
     }
 
@@ -339,10 +374,11 @@ mod tests {
             can_forward: false,
             bookmarked: Some(false),
             maximized: false,
-            hover: None,
+            glow: &[],
             menu_open: false,
             bar: None,
             dragged: None,
+            moving: Moving::default(),
         }
     }
 

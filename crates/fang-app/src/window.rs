@@ -1,6 +1,6 @@
 //! The window: passes on what Windows says to the app, and puts its picture on the screen.
 
-use crate::app::{App, Bounds, Button, Event, SendEvent};
+use crate::app::{App, Bounds, Button, Event, Part, SendEvent, wait_for_screen};
 use crate::loader::Loader;
 use crate::profile::Profile;
 use fang_net::Url;
@@ -101,13 +101,34 @@ impl Shell {
         self.surface = Some(Surface::new(&context, window.clone())?);
         window.set_ime_allowed(true);
         self.app.window = Some(window);
+        self.app.read_animations();
         self.app.name_window();
         self.app.window_changed();
         Ok(())
     }
 
+    /// Draws what is due, and asks for the next picture while something moves.
     fn draw(&mut self) -> Result<(), softbuffer::SoftBufferError> {
-        let (Some(window), Some(surface)) = (&self.app.window, &mut self.surface) else {
+        // Windows can also ask on its own, and then for everything.
+        let due = self.app.take_due().unwrap_or(Part::All);
+        let now = Instant::now();
+        let again = self.app.animate(now);
+        // Going on with a movement can ask for more, but this picture shows that already.
+        let due = due.max(self.app.take_due().unwrap_or(Part::Top));
+        let drawn = due == Part::Top && self.draw_top()?;
+        if !drawn {
+            self.app.prepare(PAINT_TIME);
+            self.draw_all(now)?;
+        }
+        if let Some(part) = again {
+            wait_for_screen();
+            self.app.ask_again(part);
+        }
+        Ok(())
+    }
+
+    fn draw_all(&mut self, now: Instant) -> Result<(), softbuffer::SoftBufferError> {
+        let (Some(window), Some(surface)) = (self.app.window.clone(), &mut self.surface) else {
             return Ok(());
         };
         let size = window.inner_size();
@@ -118,36 +139,50 @@ impl Shell {
         };
         surface.resize(width, height)?;
         let mut buffer = surface.buffer_mut()?;
+        let scale = window.scale_factor() as f32;
+        if self.app.wants_old_page() && buffer.age() == 1 {
+            let top = (self.app.top() * scale).round() as usize * size.width as usize;
+            let old = buffer.get(top..).unwrap_or_default().to_vec();
+            self.app.keep_page(old, now);
+            self.app.ask_again(Part::All);
+        }
         let mut canvas = Canvas {
             pixels: &mut buffer,
             width: width.get() as usize,
             height: height.get() as usize,
         };
-        self.app.draw(&mut canvas, window.scale_factor() as f32);
+        self.app.draw(&mut canvas, scale);
         window.pre_present_notify();
         buffer.present()
     }
 
-    /// Draws only the tabs and the toolbar, so the turning sign costs almost nothing.
-    fn draw_top(&mut self) -> Result<(), softbuffer::SoftBufferError> {
+    /// Draws only the tabs and the toolbar, so turning signs and lights cost almost nothing.
+    /// Returns `false` if everything has to be drawn.
+    fn draw_top(&mut self) -> Result<bool, softbuffer::SoftBufferError> {
         let (Some(window), Some(surface)) = (&self.app.window, &mut self.surface) else {
-            return Ok(());
+            return Ok(true);
         };
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let height = ((fang_ui::HEIGHT * scale).round() as u32).min(size.height);
-        let (Some(columns), Some(rows)) = (NonZeroU32::new(size.width), NonZeroU32::new(height))
-        else {
-            return Ok(());
+        let height = ((self.app.chrome_height() * scale).round() as u32).min(size.height);
+        let (Some(columns), Some(rows), Some(all)) = (
+            NonZeroU32::new(size.width),
+            NonZeroU32::new(height),
+            NonZeroU32::new(size.height),
+        ) else {
+            return Ok(true);
         };
         // Before the first picture, the surface has no size yet.
-        surface.resize(columns, NonZeroU32::new(size.height).unwrap_or(rows))?;
+        surface.resize(columns, all)?;
         let mut buffer = surface.buffer_mut()?;
         let pixels = size.width as usize * size.height as usize;
         // Without the last picture, everything is needed.
-        if self.app.is_covered() || buffer.age() != 1 || buffer.len() != pixels {
-            window.request_redraw();
-            return Ok(());
+        if !self.app.chrome_shown()
+            || self.app.is_covered()
+            || buffer.age() != 1
+            || buffer.len() != pixels
+        {
+            return Ok(false);
         }
         let mut canvas = Canvas {
             pixels: &mut buffer[..size.width as usize * height as usize],
@@ -160,7 +195,8 @@ impl Shell {
             y: 0,
             width: columns,
             height: rows,
-        }])
+        }])?;
+        Ok(true)
     }
 
     /// Has to follow every event: an exit from `about_to_wait` only works after the next one.
@@ -171,17 +207,14 @@ impl Shell {
     }
 
     /// Turns the sign of loading tabs. Returns when to do it again, if one is visible.
-    fn spin(&mut self, events: &ActiveEventLoop) -> Option<Instant> {
+    fn spin(&mut self) -> Option<Instant> {
         if !self.app.shows_loading() {
             return None;
         }
         let now = Instant::now();
         if now >= self.next_spin {
             self.next_spin = now + SPIN_STEP;
-            if let Err(error) = self.draw_top() {
-                self.error = Some(error.into());
-                events.exit();
-            }
+            self.app.ask_again(Part::Top);
         }
         Some(self.next_spin)
     }
@@ -219,7 +252,7 @@ impl ApplicationHandler<Event> for Shell {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         self.app.tick();
         // Without a loading tab or something to save, nothing wakes the browser up.
-        let next = self.spin(events).into_iter().chain(self.app.next_tick());
+        let next = self.spin().into_iter().chain(self.app.next_tick());
         events.set_control_flow(match next.min() {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
@@ -273,7 +306,6 @@ impl ApplicationHandler<Event> for Shell {
                 }
             }
             WindowEvent::RedrawRequested => {
-                app.prepare(PAINT_TIME);
                 if let Err(error) = self.draw() {
                     self.error = Some(error.into());
                     events.exit();

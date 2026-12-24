@@ -30,10 +30,12 @@ sys-locale = "0.3"
 # A named pipe, through which a second start reaches the running window.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 

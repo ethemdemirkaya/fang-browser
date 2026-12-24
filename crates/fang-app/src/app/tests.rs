@@ -1131,3 +1131,221 @@ fn a_page_that_stopped_can_be_loaded_again() {
     assert!(browser.app.tabs.current().has_page());
     assert_eq!(browser.app.tabs.current().scroll, 1500.0);
 }
+
+/// Lets things move, and the time pass without waiting for it.
+struct Clock(Instant);
+
+impl Clock {
+    fn start(browser: &mut Browser) -> Self {
+        browser.app.motion.on = true;
+        browser.app.animate(Instant::now());
+        Self(Instant::now())
+    }
+
+    /// Goes on by some milliseconds. Returns what is still moving.
+    fn pass(&mut self, app: &mut App, milliseconds: u64) -> Option<Part> {
+        self.0 = self.0.max(Instant::now()) + Duration::from_millis(milliseconds);
+        app.animate(self.0)
+    }
+}
+
+fn places(app: &App, clock: &Clock) -> Vec<(f32, f32)> {
+    app.motion.places(app.tabs.list(), clock.0, 1.0)
+}
+
+#[test]
+fn tabs_open_and_close_softly() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    let slot = |app: &App, index| app.with_state(|state| state.slot(index));
+
+    app.act(Action::NewTab);
+    assert_eq!(clock.pass(app, 0), Some(Part::Top));
+    clock.pass(app, 60);
+    let opening = places(app, &clock);
+    let full = slot(app, 1);
+    assert_eq!(opening[1].0, full.x);
+    assert!(
+        opening[1].1 > 0.0 && opening[1].1 < full.width,
+        "{opening:?}"
+    );
+    assert_eq!(clock.pass(app, 400), None);
+    assert!(places(app, &clock).is_empty(), "everything is in its place");
+
+    app.act(Action::NewTab);
+    clock.pass(app, 0);
+    clock.pass(app, 400);
+    app.act(Action::CloseTab(0));
+    assert!(
+        places(app, &clock).is_empty(),
+        "old places do not fit new tabs"
+    );
+    clock.pass(app, 0);
+    clock.pass(app, 60);
+    let closing: Vec<_> = app.motion.closing(clock.0).collect();
+    assert_eq!(closing.len(), 1);
+    assert!(closing[0].width > 0.0 && closing[0].width < full.width);
+    drop(closing);
+    let left = places(app, &clock)[0].0;
+    assert!(left > slot(app, 0).x && left < slot(app, 1).x);
+    assert_eq!(clock.pass(app, 400), None);
+    assert_eq!(app.motion.closing(clock.0).count(), 0);
+}
+
+#[test]
+fn a_dropped_tab_slides_into_its_place() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    browser.press(CTRL, "t");
+    let (x, y) = browser.tab(0);
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    app.mouse_moved(x, y);
+    app.mouse_down(Button::Left);
+    app.mouse_moved(x + 60.0, y);
+    clock.pass(app, 400);
+    app.mouse_up();
+    clock.pass(app, 0);
+    let place = places(app, &clock)[0].0;
+    let slot = app.with_state(|state| state.slot(0).x);
+    assert!((place - slot - 60.0).abs() < 10.0, "{place} {slot}");
+    clock.pass(app, 400);
+    assert!(places(app, &clock).is_empty());
+}
+
+#[test]
+fn the_next_cross_comes_under_the_mouse() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    (0..7).for_each(|_| app.act(Action::NewTab));
+    clock.pass(app, 0);
+    clock.pass(app, 400);
+    let width = |app: &App| app.with_state(|state| state.tab_width());
+    let cross = |app: &App| {
+        let slot = app.with_state(|state| state.slot(2));
+        (slot.x + slot.width - 16.0, slot.y + 16.0)
+    };
+    let (before, (x, y)) = (width(app), cross(app));
+    for left in [7, 6, 5] {
+        app.mouse_moved(x, y);
+        app.mouse_down(Button::Left);
+        app.mouse_up();
+        assert_eq!(app.tabs.list().len(), left);
+        clock.pass(app, 0);
+        clock.pass(app, 400);
+        assert_eq!(width(app), before);
+        assert_eq!(cross(app), (x, y));
+    }
+    app.mouse_moved(x, 300.0);
+    clock.pass(app, 0);
+    assert!(width(app) > before, "the tabs use the free room now");
+}
+
+#[test]
+fn light_follows_the_mouse_softly() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    let glow = |app: &App, clock: &Clock| {
+        let glow = app.motion.glow(None, clock.0);
+        let found = glow.into_iter().find(|(hit, _)| *hit == Hit::Menu);
+        found.map_or(0.0, |(_, glow)| glow)
+    };
+    let menu = app.chrome_area(Hit::Menu).unwrap();
+    app.mouse_moved(menu.x + 10.0, menu.y + 10.0);
+    clock.pass(app, 0);
+    clock.pass(app, 80);
+    assert!((0.1..0.9).contains(&glow(app, &clock)));
+    clock.pass(app, 400);
+    assert_eq!(glow(app, &clock), 1.0);
+    app.mouse_moved(300.0, 400.0);
+    clock.pass(app, 0);
+    clock.pass(app, 80);
+    assert!((0.1..0.99).contains(&glow(app, &clock)));
+    assert_eq!(clock.pass(app, 400), None);
+    assert_eq!(glow(app, &clock), 0.0);
+}
+
+#[test]
+fn the_wheel_scrolls_softly() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), None);
+    browser.go(&format!("{site}/a"));
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    app.wheel(-1.0);
+    app.wheel(-1.0);
+    assert_eq!(app.tabs.current().scroll, 0.0);
+    assert_eq!(clock.pass(app, 80), Some(Part::All));
+    let part = app.tabs.current().scroll;
+    assert!(part > 0.0 && part < 200.0, "{part}");
+    // More of the page arrives; that must not stop the movement.
+    app.relayout();
+    clock.pass(app, 400);
+    assert_eq!(app.tabs.current().scroll, 200.0);
+    // Touchpads send small parts, which are shown at once.
+    app.wheel(-0.25);
+    assert_eq!(app.tabs.current().scroll, 225.0);
+
+    app.key(&Key::Named(NamedKey::End), None);
+    clock.pass(app, 400);
+    let end = app.page_height() - app.viewport().height;
+    assert_eq!(app.tabs.current().scroll, end);
+    app.wheel(-1.0);
+    clock.pass(app, 400);
+    assert_eq!(app.tabs.current().scroll, end, "not over the end");
+
+    // Another page starts at its own place.
+    app.wheel(3.0);
+    app.act(Action::NewTab);
+    clock.pass(app, 50);
+    assert_eq!(app.tabs.current().scroll, 0.0);
+}
+
+#[test]
+fn menus_and_new_pages_appear_softly() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    let mut clock = Clock::start(&mut browser);
+    let app = &mut browser.app;
+    assert!(
+        !app.wants_old_page(),
+        "the first picture has nothing before it"
+    );
+    app.open_main_menu();
+    assert_eq!(clock.pass(app, 0), Some(Part::All));
+    clock.pass(app, 40);
+    let part = app.motion.overlay(clock.0).unwrap();
+    assert!((0.1..0.99).contains(&part));
+    assert_eq!(clock.pass(app, 400), None);
+    app.act(Action::Cancel);
+
+    app.act(Action::NewTab);
+    assert!(app.wants_old_page());
+    app.keep_page(vec![0; 10], clock.0);
+    assert_eq!(clock.pass(app, 40), Some(Part::All));
+    clock.pass(app, 400);
+    assert!(app.motion.old_page(clock.0).is_none());
+    app.select_tab(0);
+    app.act(Action::Show(Place::Settings));
+    app.wants_old_page();
+    app.select_tab(1);
+    app.act(Action::Show(Place::Settings));
+    assert!(!app.wants_old_page(), "changing to an open tab is instant");
+}
+
+#[test]
+fn the_new_tab_page_stays_until_the_site_arrives() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), None);
+    let url = Url::parse(&format!("{site}/a")).unwrap();
+    browser.app.go(url, None, true);
+    assert!(matches!(browser.app.inner, Some(Inner::Start(_))));
+    browser.settle();
+    assert!(browser.app.inner.is_none());
+}

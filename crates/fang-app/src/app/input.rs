@@ -5,6 +5,7 @@ use crate::page::Reload;
 use crate::place::Place;
 use crate::tabs::typed_address;
 use fang_net::Url;
+use fang_ui::motion::{KEY_SCROLL, wheel_length};
 use fang_ui::{Hit, Look, Move, field_offset, hit_panel};
 use std::time::{Duration, Instant};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -181,8 +182,14 @@ impl App {
         }
         let over = self.find_over();
         if over != self.over {
+            let top = |over| matches!(over, Over::Chrome(_) | Over::Nothing | Over::Page);
+            let only_top = top(over) && top(self.over);
             self.over = over;
-            self.redraw();
+            if only_top {
+                self.redraw_top();
+            } else {
+                self.redraw();
+            }
         }
         match self.drag {
             Drag::Text { .. } => {
@@ -343,9 +350,9 @@ impl App {
                 let scroll = self.tabs.current().scroll;
                 if let Some((top, height)) = thumb(view, self.page_height(), scroll) {
                     if y < top {
-                        self.scroll_by(-view * 0.9);
+                        self.glide(-view * 0.9, KEY_SCROLL);
                     } else if y >= top + height {
-                        self.scroll_by(view * 0.9);
+                        self.glide(view * 0.9, KEY_SCROLL);
                     } else {
                         self.drag = Drag::Scroll(y - top);
                     }
@@ -402,7 +409,7 @@ impl App {
                     self.select_tab(index);
                 }
             }
-            Hit::CloseTab(index) => self.close_tab(index),
+            Hit::CloseTab(index) => self.close_with_mouse(index),
             Hit::NewTab => self.act(Action::NewTab),
             Hit::Back => self.travel(false),
             Hit::Forward => self.travel(true),
@@ -445,7 +452,7 @@ impl App {
 
     fn middle_pressed(&mut self) {
         match self.over {
-            Over::Chrome(Hit::Tab(index) | Hit::CloseTab(index)) => self.close_tab(index),
+            Over::Chrome(Hit::Tab(index) | Hit::CloseTab(index)) => self.close_with_mouse(index),
             Over::Chrome(Hit::BarItem(index)) => {
                 if let Some(mark) = self.bar.get(index)
                     && mark.url.is_some()
@@ -550,7 +557,13 @@ impl App {
                 Action::ZoomOut
             });
         } else {
-            self.scroll_by(-steps * WHEEL_STEP);
+            let way = -steps * WHEEL_STEP;
+            // Touchpads send many small parts, which are a movement already.
+            if steps.fract() == 0.0 {
+                self.glide(way, wheel_length(way));
+            } else {
+                self.scroll_by(way);
+            }
         }
     }
 
@@ -588,15 +601,17 @@ impl App {
                 self.tabs.current_mut().request = None;
                 self.redraw();
             }
-            Key::Named(NamedKey::ArrowDown) => self.scroll_by(LINE_STEP),
-            Key::Named(NamedKey::ArrowUp) => self.scroll_by(-LINE_STEP),
+            Key::Named(NamedKey::ArrowDown) => self.glide(LINE_STEP, KEY_SCROLL),
+            Key::Named(NamedKey::ArrowUp) => self.glide(-LINE_STEP, KEY_SCROLL),
             Key::Named(NamedKey::Space) if self.modifiers.shift_key() => {
-                self.scroll_by(-view * 0.9);
+                self.glide(-view * 0.9, KEY_SCROLL);
             }
-            Key::Named(NamedKey::PageDown | NamedKey::Space) => self.scroll_by(view * 0.9),
-            Key::Named(NamedKey::PageUp) => self.scroll_by(-view * 0.9),
-            Key::Named(NamedKey::Home) => self.scroll_to(0.0),
-            Key::Named(NamedKey::End) => self.scroll_to(f32::MAX),
+            Key::Named(NamedKey::PageDown | NamedKey::Space) => {
+                self.glide(view * 0.9, KEY_SCROLL);
+            }
+            Key::Named(NamedKey::PageUp) => self.glide(-view * 0.9, KEY_SCROLL),
+            Key::Named(NamedKey::Home) => self.glide(f32::MIN, KEY_SCROLL),
+            Key::Named(NamedKey::End) => self.glide(f32::MAX, KEY_SCROLL),
             _ => {}
         }
     }

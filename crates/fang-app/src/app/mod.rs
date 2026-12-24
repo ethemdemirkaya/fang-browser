@@ -6,6 +6,7 @@ mod find;
 mod history;
 mod input;
 mod marks;
+mod motion;
 mod options;
 mod popup;
 mod start;
@@ -32,10 +33,12 @@ use history::HistoryPage;
 pub use input::Button;
 use input::{Drag, Over};
 use marks::{Editor, MarksPage};
+use motion::Motion;
+pub use motion::{Part, wait_for_screen};
 use options::{Chapter, SettingsPage};
 use popup::Popup;
 use start::{Drawing, StartPage};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -227,6 +230,9 @@ pub struct App {
     over: Over,
     mouse: (f32, f32),
     drag: Drag,
+    motion: Motion,
+    /// What has to be drawn next.
+    due: Cell<Option<Part>>,
     last_click: Option<(Instant, (f32, f32))>,
     modifiers: ModifiersState,
     full_screen: bool,
@@ -330,6 +336,8 @@ impl App {
             over: Over::Nothing,
             mouse: (-1.0, -1.0),
             drag: Drag::None,
+            motion: Motion::default(),
+            due: Cell::new(None),
             last_click: None,
             modifiers: ModifiersState::empty(),
             full_screen: false,
@@ -359,6 +367,19 @@ impl App {
     }
 
     fn redraw(&self) {
+        self.due.set(Some(Part::All));
+        self.wake();
+    }
+
+    /// Draws only the tabs and the toolbar again, which costs almost nothing.
+    fn redraw_top(&self) {
+        if self.due.get().is_none() {
+            self.due.set(Some(Part::Top));
+        }
+        self.wake();
+    }
+
+    fn wake(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -812,8 +833,12 @@ impl App {
             return self.load(self.tabs.active(), None, Reload::Nothing);
         }
         let url = self.tabs.current().url();
+        // The page of a new tab stays until there is something else to see.
+        let stays =
+            matches!(self.inner, Some(Inner::Start(_))) && self.tabs.current().loaded.is_none();
         // Nothing for a web page, and no place for an empty tab.
         let wanted = match url {
+            Some(url) if stays && is_web(url) => Some(None),
             Some(url) => Place::of(url).map(Some),
             None => Some(None),
         };
@@ -833,6 +858,7 @@ impl App {
             } else {
                 self.drawing.take();
             }
+            self.motion.stop_scroll();
             self.tabs.current_mut().scroll = 0.0;
             self.refresh_inner();
         }
@@ -844,7 +870,7 @@ impl App {
         self.name_window();
         let tab = self.tabs.current();
         let target = tab.target.unwrap_or(tab.scroll);
-        self.scroll_to(target);
+        self.set_scroll(target);
         let tab = self.tabs.current_mut();
         if tab.request.is_some() && tab.has_page() && tab.scroll < target {
             tab.target = Some(target);
@@ -878,7 +904,13 @@ impl App {
         }
     }
 
+    /// Shows this place at once.
     fn scroll_to(&mut self, y: f32) {
+        self.motion.stop_scroll();
+        self.set_scroll(y);
+    }
+
+    fn set_scroll(&mut self, y: f32) {
         let end = self.page_height() - self.viewport().height;
         let tab = self.tabs.current_mut();
         let y = y.min(end).max(0.0);
@@ -907,6 +939,7 @@ impl App {
 
     fn shown_tab_changed(&mut self) {
         self.end_find();
+        self.motion.stop_scroll();
         self.inner = None;
         self.focus = Focus::Page;
         self.relayout();
