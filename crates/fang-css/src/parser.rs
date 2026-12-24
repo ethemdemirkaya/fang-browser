@@ -9,6 +9,7 @@ const PROPERTIES: &[&str] = &[
     "align-content",
     "align-items",
     "align-self",
+    "appearance",
     "aspect-ratio",
     "background",
     "background-color",
@@ -110,6 +111,9 @@ const PROPERTIES: &[&str] = &[
     "min-width",
     "opacity",
     "order",
+    "outline",
+    "outline-style",
+    "outline-width",
     "overflow",
     "overflow-wrap",
     "overflow-x",
@@ -151,6 +155,8 @@ const PROPERTIES: &[&str] = &[
 /// Other names for known properties. Text always runs from top to bottom, so the sides of
 /// the block axis are fixed.
 const ALIASES: &[(&str, &str)] = &[
+    ("-moz-appearance", "appearance"),
+    ("-webkit-appearance", "appearance"),
     ("-webkit-mask-image", "mask-image"),
     ("block-size", "height"),
     ("grid-column-gap", "column-gap"),

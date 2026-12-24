@@ -1,3 +1,4 @@
+use crate::state::{State, States};
 use fang_dom::{Document, Element, NodeData, NodeId};
 use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
@@ -24,14 +25,13 @@ enum Part {
     Link,
     Root,
     Empty,
-    Checked,
-    /// `:disabled` when true, `:enabled` when false.
-    Disabled(bool),
+    /// Depends on what the person does with the page.
+    State(State),
     Nth(Nth),
     /// `:is()` and `:where()`.
     Is(Box<[Selector]>, bool),
     Not(Box<[Selector]>),
-    /// States that a static page never has, such as `:hover`.
+    /// States that no element has here, such as `:visited`.
     Never,
 }
 
@@ -62,7 +62,7 @@ enum AttrTest {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Compound {
+pub(crate) struct Compound {
     tag: Option<Box<str>>,
     parts: Vec<Part>,
 }
@@ -128,14 +128,16 @@ type Place = (u32, u32);
 /// The document plus facts that would be slow to look up for every selector.
 pub(crate) struct Matcher<'a> {
     pub doc: &'a Document,
+    states: &'a dyn States,
     places: [OnceCell<Vec<Place>>; 2],
     steps: Cell<u32>,
 }
 
 impl<'a> Matcher<'a> {
-    pub fn new(doc: &'a Document) -> Self {
+    pub fn new(doc: &'a Document, states: &'a dyn States) -> Self {
         Self {
             doc,
+            states,
             places: Default::default(),
             steps: Cell::new(0),
         }
@@ -249,9 +251,21 @@ fn pseudo_class(name: &str, text: &mut &str, nesting: usize) -> Option<Vec<Part>
         "link" | "any-link" => one(Part::Link),
         "root" => one(Part::Root),
         "empty" => one(Part::Empty),
-        "checked" => one(Part::Checked),
-        "disabled" => one(Part::Disabled(true)),
-        "enabled" => one(Part::Disabled(false)),
+        "hover" => one(Part::State(State::Hover)),
+        "active" => one(Part::State(State::Active)),
+        "focus" => one(Part::State(State::Focus)),
+        "focus-visible" => one(Part::State(State::FocusVisible)),
+        "focus-within" => one(Part::State(State::FocusWithin)),
+        "checked" => one(Part::State(State::Checked)),
+        "disabled" => one(Part::State(State::Disabled)),
+        "enabled" => one(Part::State(State::Enabled)),
+        "required" => one(Part::State(State::Required)),
+        "optional" => one(Part::State(State::Optional)),
+        "read-only" => one(Part::State(State::ReadOnly)),
+        "read-write" => one(Part::State(State::ReadWrite)),
+        "placeholder-shown" => one(Part::State(State::PlaceholderShown)),
+        "valid" => one(Part::State(State::Valid)),
+        "invalid" => one(Part::State(State::Invalid)),
         "first-child" => one(Part::Nth(Nth::FIRST)),
         "last-child" => one(Part::Nth(last)),
         "first-of-type" => one(Part::Nth(typed(Nth::FIRST))),
@@ -276,10 +290,8 @@ fn pseudo_class(name: &str, text: &mut &str, nesting: usize) -> Option<Vec<Part>
             }
             one(Part::Is(parsed.flatten().collect(), name != "where"))
         }
-        "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "target"
-        | "fullscreen" | "modal" | "popover-open" | "indeterminate" | "autofill" => {
-            one(Part::Never)
-        }
+        "visited" | "target" | "fullscreen" | "modal" | "popover-open" | "indeterminate"
+        | "autofill" | "user-valid" | "user-invalid" => one(Part::Never),
         _ => None,
     }
 }
@@ -335,20 +347,43 @@ impl Compound {
                     NodeData::Comment(_) => true,
                     _ => false,
                 }),
-                Part::Checked => {
-                    element.attr("checked").is_some() || element.attr("selected").is_some()
-                }
-                Part::Disabled(wanted) => {
-                    matches!(
-                        &*element.name,
-                        "button" | "input" | "select" | "textarea" | "option" | "fieldset"
-                    ) && element.attr("disabled").is_some() == *wanted
-                }
+                Part::State(state) => with.states.is(doc, id, *state),
                 Part::Nth(nth) => nth.matches(with.place(id, nth.of_type)),
                 Part::Is(list, _) => any(list),
                 Part::Not(list) => !any(list),
                 Part::Never => false,
             })
+    }
+
+    /// Whether anything in it asks for this state.
+    fn asks(&self, state: State) -> bool {
+        self.parts.iter().any(|part| match part {
+            Part::State(own) => *own == state,
+            Part::Is(list, _) | Part::Not(list) => list
+                .iter()
+                .flat_map(Selector::compounds)
+                .any(|compound| compound.asks(state)),
+            _ => false,
+        })
+    }
+
+    /// Whether the element may look different when it gets or loses this state.
+    pub fn reacts(&self, with: &Matcher, id: NodeId, element: &Element, state: State) -> bool {
+        // Leaves out the parts that ask for the state, so it can answer too often with yes.
+        let rest = Self {
+            tag: self.tag.clone(),
+            parts: (self.parts.iter())
+                .filter(|part| {
+                    let part = Self {
+                        tag: None,
+                        parts: vec![(*part).clone()],
+                    };
+                    !part.asks(state)
+                })
+                .cloned()
+                .collect(),
+        };
+        self.asks(state) && rest.matches(with, id, element)
     }
 
     fn add_names(&self, names: &mut NameSet) {
@@ -504,6 +539,27 @@ impl Selector {
         })
     }
 
+    fn compounds(&self) -> impl Iterator<Item = &Compound> {
+        std::iter::once(&self.last).chain(self.rest.iter().map(|(_, compound)| compound))
+    }
+
+    /// The parts that can start or stop to match without a change of the document.
+    pub fn changing(&self) -> impl Iterator<Item = &Compound> {
+        const STATES: [State; 9] = [
+            State::Hover,
+            State::Active,
+            State::Focus,
+            State::FocusVisible,
+            State::FocusWithin,
+            State::Checked,
+            State::PlaceholderShown,
+            State::Valid,
+            State::Invalid,
+        ];
+        self.compounds()
+            .filter(|compound| STATES.iter().any(|state| compound.asks(*state)))
+    }
+
     pub fn key(&self) -> Key<'_> {
         let mut key = self.last.tag.as_deref().map_or(Key::Any, Key::Tag);
         for part in &self.last.parts {
@@ -576,13 +632,14 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Untouched;
 
     fn count(selector: &str) -> usize {
         let doc = fang_html::parse(
             "<div id=a class='x y'><p>1<p lang=en-US>2<a href=/q.pdf>3</a></div><p><a>4</a>",
         );
         let selector = Selector::parse(selector).expect(selector);
-        let matcher = Matcher::new(&doc);
+        let matcher = Matcher::new(&doc, &Untouched);
         let ids = doc.ids();
         let found = ids.filter(|id| selector.matches(&matcher, *id));
         let above = |id| {
@@ -685,7 +742,7 @@ mod tests {
         Selector::parse(&":not(".repeat(10_000));
         Selector::parse(&format!("a{}", ":is(a".repeat(5000)));
         let doc = fang_html::parse(&"<i></i>".repeat(20_000));
-        let matcher = Matcher::new(&doc);
+        let matcher = Matcher::new(&doc, &Untouched);
         for text in ["b ~ * ~ * ~ i", "i:nth-last-of-type(3)"] {
             let selector = Selector::parse(text).unwrap();
             for id in doc.ids() {

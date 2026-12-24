@@ -2,7 +2,8 @@
 
 use crate::hints::hints;
 use crate::parser::{Declaration, Property, Stylesheet, declarations, find};
-use crate::selector::{Key, Matcher, NameSet, Pseudo};
+use crate::selector::{Compound, Key, Matcher, NameSet, Pseudo};
+use crate::state::{State, States, Untouched};
 use crate::style::{Content, Display, Draft, Style};
 use crate::value::{Units, Viewport};
 use crate::vars::Vars;
@@ -17,6 +18,8 @@ pub struct Styles {
     list: Vec<Style>,
     /// Style and text of `::before` and `::after` boxes.
     generated: HashMap<(NodeId, bool), (u32, Box<str>)>,
+    /// Parts of selectors that ask for a [`State`].
+    changing: Vec<Compound>,
 }
 
 impl Styles {
@@ -38,6 +41,27 @@ impl Styles {
     fn generated(&self, id: NodeId, after: bool) -> Option<(&Style, &str)> {
         let (style, text) = self.generated.get(&(id, after))?;
         Some((&self.list[*style as usize], text))
+    }
+
+    /// Whether styles may change when these elements get or lose a state.
+    pub fn reacts(
+        &self,
+        doc: &Document,
+        states: &dyn States,
+        state: State,
+        ids: impl IntoIterator<Item = NodeId>,
+    ) -> bool {
+        if self.changing.is_empty() {
+            return false;
+        }
+        let matcher = Matcher::new(doc, states);
+        ids.into_iter().any(|id| {
+            let Some(element) = doc.element(id) else {
+                return false;
+            };
+            let mut parts = self.changing.iter();
+            parts.any(|part| part.reacts(&matcher, id, element, state))
+        })
     }
 
     pub fn distinct(&self) -> usize {
@@ -358,10 +382,32 @@ fn names_above(doc: &Document, id: NodeId) -> NameSet {
 
 /// Computes the style of every node. `sheets` are the page's own stylesheets, in order.
 pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Styles {
+    compute_with(doc, sheets, viewport, &Untouched)
+}
+
+/// The parts of the page's selectors that ask for a state, each one once.
+fn changing(sheets: &[&Stylesheet]) -> Vec<Compound> {
+    let mut found: HashMap<String, &Compound> = HashMap::new();
+    for rule in sheets.iter().flat_map(|sheet| &sheet.rules) {
+        for part in rule.selector.changing() {
+            found.entry(format!("{part:?}")).or_insert(part);
+        }
+    }
+    found.into_values().cloned().collect()
+}
+
+/// Like [`compute`], for a page that the person uses.
+pub fn compute_with(
+    doc: &Document,
+    sheets: &[Stylesheet],
+    viewport: Viewport,
+    states: &dyn States,
+) -> Styles {
     let built_in = Stylesheet::parse(include_str!("ua.css"), viewport);
     let sheets: Vec<&Stylesheet> = std::iter::once(&built_in).chain(sheets).collect();
     let mut cascade = Cascade::new(sheets, viewport);
-    let matcher = Matcher::new(doc);
+    let matcher = Matcher::new(doc, states);
+    let changing = changing(&cascade.sheets);
     let mut index = vec![0; doc.len()];
     let mut generated = HashMap::new();
     // Names of all ancestors, for the open elements only.
@@ -410,6 +456,7 @@ pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Sty
         index,
         list: cascade.list,
         generated,
+        changing,
     }
 }
 
@@ -619,6 +666,42 @@ mod tests {
         assert!(!auto("<bdi>a שלום") && !auto("<bdi>") && !auto("<bdi dir=ltr>שלום"));
         let bdo = style("<bdo dir=rtl>x", "", "bdo");
         assert_eq!((bdo.bidi, bdo.rtl), (Bidi::IsolateOverride, true));
+    }
+
+    #[test]
+    fn reads_the_look_of_controls() {
+        let css = "input{-webkit-appearance:none; outline:0} input{outline:2px solid red}";
+        let rare = style("<input>", css, "input").rare().clone();
+        assert!(rare.plain && !rare.no_outline);
+        let found = style("<input>", "input{outline:none}", "input");
+        assert!(found.rare().no_outline && !found.rare().plain);
+    }
+
+    #[test]
+    fn follows_states() {
+        struct Focus(NodeId);
+        impl States for Focus {
+            fn is(&self, _: &Document, id: NodeId, state: State) -> bool {
+                state == State::Focus && id == self.0
+            }
+        }
+        let doc = fang_html::parse("<p id=a><i>x</i><p id=b><i>y</i>");
+        let css = "p:focus i{color:red} #b:not(:focus){color:lime} i:hover{color:blue}";
+        let sheets = [Stylesheet::parse(css, VIEW)];
+        let first = doc.find("p").unwrap();
+        let (text, second) = (doc.find("i").unwrap(), doc.next_element(first).unwrap());
+        let color = |styles: &Styles, id| styles.get(id).color;
+        let focused = Focus(first);
+        let styles = compute_with(&doc, &sheets, VIEW, &focused);
+        assert_eq!(color(&styles, text), Color::rgb(0xff0000));
+        assert_eq!(color(&styles, second), Color::rgb(0xff00));
+        let styles = compute_with(&doc, &sheets, VIEW, &Focus(second));
+        assert_eq!(color(&styles, text), Color::BLACK);
+        assert_eq!(color(&styles, second), Color::BLACK);
+        let reacts = |state, id| styles.reacts(&doc, &focused, state, [id]);
+        assert!(reacts(State::Focus, first) && reacts(State::Focus, second));
+        assert!(!reacts(State::Focus, text) && reacts(State::Hover, text));
+        assert!(!reacts(State::Hover, first) && !reacts(State::Checked, first));
     }
 
     #[test]

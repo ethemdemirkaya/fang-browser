@@ -347,6 +347,10 @@ pub struct Rare {
     pub z_index: Option<i32>,
     /// Width divided by height.
     pub aspect_ratio: Option<f32>,
+    /// `appearance: none`: a check box or list is not drawn by the browser.
+    pub plain: bool,
+    /// `outline: none`: the page itself shows what has the focus.
+    pub no_outline: bool,
     /// Main axis is vertical.
     pub flex_column: bool,
     pub flex_reverse: bool,
@@ -386,6 +390,8 @@ static COMMON: Rare = Rare {
     inset: Edges::all(Size::Auto),
     z_index: None,
     aspect_ratio: None,
+    plain: false,
+    no_outline: false,
     flex_column: false,
     flex_reverse: false,
     flex_wrap: false,
@@ -1029,6 +1035,15 @@ impl Draft {
                 axis(&mut self.rare().inset, name, rtl, value, |word| {
                     size(word, units)
                 });
+            }
+            "appearance" => self.rare().plain = value == "none",
+            "outline" | "outline-style" | "outline-width" => {
+                let off = words(value)
+                    .iter()
+                    .any(|word| matches!(*word, "none" | "0" | "0px"));
+                if off || self.style.rare.is_some() {
+                    self.rare().no_outline = off;
+                }
             }
             "z-index" => self.rare().z_index = number(value).map(|n| n as i32),
             "aspect-ratio" => {
