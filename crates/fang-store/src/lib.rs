@@ -14,14 +14,17 @@
 //! What the file system or an SSD keeps of overwritten blocks is outside our control; only disk
 //! encryption helps against that.
 
+mod bookmarks;
 mod downloads;
 mod fold;
 mod history;
+mod netscape;
 mod schema;
 mod session;
 mod settings;
 mod sites;
 
+pub use bookmarks::{Bookmark, OTHER, TOOLBAR};
 pub use downloads::{Download, DownloadState, NewDownload};
 pub use fold::fold;
 pub use history::Visit;

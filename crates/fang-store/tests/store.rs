@@ -60,6 +60,23 @@ fn keeps_and_searches_history() {
 }
 
 #[test]
+fn removes_passwords_from_addresses() {
+    let mut store = Store::private().unwrap();
+    let secret = "https://me:hunter2@a.example/x";
+    store.add_visit(secret, "", 1, false).unwrap();
+    store.add_bookmark(OTHER, "a", Some(secret), 1).unwrap();
+    assert_eq!(
+        store.history("", ALL, 0, 9).unwrap()[0].url,
+        "https://a.example/x"
+    );
+    assert_eq!(
+        store.bookmarks(OTHER).unwrap()[0].url.as_deref(),
+        Some("https://a.example/x")
+    );
+    assert!(store.find_bookmark(secret).unwrap().is_some());
+}
+
+#[test]
 fn expires_old_history() {
     let mut store = Store::private().unwrap();
     let today = 200 * DAY;
