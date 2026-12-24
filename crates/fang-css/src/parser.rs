@@ -88,6 +88,7 @@ const PROPERTIES: &[&str] = &[
     "margin-left",
     "margin-right",
     "margin-top",
+    "mask-image",
     "max-height",
     "max-width",
     "min-height",
@@ -125,6 +126,7 @@ const PROPERTIES: &[&str] = &[
 /// Other names for known properties. Text always runs left to right and top to bottom for
 /// now, so the logical sides are fixed.
 const ALIASES: &[(&str, &str)] = &[
+    ("-webkit-mask-image", "mask-image"),
     ("block-size", "height"),
     ("grid-column-gap", "column-gap"),
     ("grid-gap", "gap"),

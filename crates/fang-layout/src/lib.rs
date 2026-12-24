@@ -1,13 +1,22 @@
 //! Places the boxes and text of a page. The result is a flat list that can be painted
 //! without the document.
+//!
+//! Every box is placed once, at its final width. Where a box must move afterwards, for
+//! example to center it in a table cell, its finished items are shifted.
 
 mod flow;
+mod inline;
+mod measure;
+mod order;
+mod table;
+#[cfg(all(test, windows))]
+mod tests;
 
-use fang_css::Color;
-use fang_text::Font;
-pub use flow::layout;
+use fang_css::{Color, Styles, Viewport};
+use fang_dom::{Document, NodeId};
+use fang_text::{Font, Fonts};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -18,6 +27,19 @@ pub struct Rect {
 impl Rect {
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    /// The part that lies inside `other`. It has no size if they do not touch.
+    pub fn intersect(&self, other: &Self) -> Self {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        Self {
+            x,
+            y,
+            width: (right - x).max(0.0),
+            height: (bottom - y).max(0.0),
+        }
     }
 }
 
@@ -43,4 +65,35 @@ pub struct Page {
     pub items: Vec<Item>,
     /// Clickable areas and the `href` they lead to.
     pub links: Vec<(Rect, Box<str>)>,
+}
+
+/// Knows the natural size of the pictures of a page.
+pub trait Images {
+    /// Width and height in CSS pixels, or `None` while the picture is not available.
+    fn size(&self, node: NodeId) -> Option<(f32, f32)>;
+}
+
+/// For pages whose pictures are not loaded.
+pub struct NoImages;
+
+impl Images for NoImages {
+    fn size(&self, _: NodeId) -> Option<(f32, f32)> {
+        None
+    }
+}
+
+/// Lays out a document for the given page area.
+pub fn layout(doc: &Document, styles: &Styles, fonts: &Fonts, viewport: Viewport) -> Page {
+    layout_with_images(doc, styles, fonts, viewport, &NoImages)
+}
+
+/// Like [`layout`], with the natural sizes of pictures.
+pub fn layout_with_images(
+    doc: &Document,
+    styles: &Styles,
+    fonts: &Fonts,
+    viewport: Viewport,
+    images: &dyn Images,
+) -> Page {
+    flow::run(doc, styles, fonts, viewport, images)
 }

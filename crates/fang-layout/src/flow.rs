@@ -1,73 +1,196 @@
-use crate::{Item, Page, Rect};
-use fang_css::{Align, Color, Display, LineHeight, Style, Styles, Viewport};
+//! Block layout, and the state that all kinds of layout share.
+
+use crate::inline::{Line, Marker};
+use crate::measure::Widths;
+use crate::order::{Layer, crop, sort_items};
+use crate::{Images, Item, Page, Rect};
+use fang_css::{
+    Align, Color, Display, Edges, ListStyle, Overflow, Position, Size, Style, Styles, Viewport,
+};
 use fang_dom::{Document, NodeData, NodeId};
 use fang_text::{Font, Fonts};
+use std::collections::HashMap;
 
-/// Space between a list marker and the text.
-const MARKER_GAP: f32 = 8.0;
+/// Style of boxes that belong to no element, such as bare text inside a flex box.
+static BLANK: Style = Style::initial();
 
-/// A piece of text on the current line.
-struct Piece {
-    x: f32,
-    width: f32,
-    text: String,
-    node: NodeId,
-    link: Option<NodeId>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Kind {
+    Element,
+    Text,
+    Before,
+    After,
 }
 
-struct Flow<'a> {
-    doc: &'a Document,
-    styles: &'a Styles,
-    fonts: &'a Fonts,
-    page: Page,
+/// Something that can get a box: an element, a text node, or generated content.
+#[derive(Clone, Copy)]
+pub(crate) struct Elem<'a> {
+    pub id: NodeId,
+    pub kind: Kind,
+    /// Tag name, empty if this is not an element.
+    pub name: &'a str,
+    pub style: &'a Style,
+    /// Text with its style, in place of child nodes.
+    pub text: Option<(&'a str, &'a Style)>,
+}
+
+impl<'a> Elem<'a> {
+    pub fn is_text(&self) -> bool {
+        self.kind == Kind::Text
+    }
+
+    /// Style that the lines directly inside this box start from.
+    pub fn line_style(&self) -> &'a Style {
+        self.text.map_or(self.style, |(_, style)| style)
+    }
+
+    /// The whole page scrolls, so `overflow` has no effect on its outermost boxes.
+    pub fn overflow(&self) -> Overflow {
+        match self.name {
+            "html" | "body" => Overflow::Visible,
+            _ => self.style.overflow,
+        }
+    }
+}
+
+/// Lengths of the output lists at some moment. Everything a box adds lies between two marks.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Mark {
+    pub items: usize,
+    pub links: usize,
+    pub waiting: usize,
+}
+
+/// A finished box. It can still be moved and stretched.
+pub(crate) struct Placed<'a> {
+    pub elem: Elem<'a>,
+    /// Border box, or for a table with a caption everything together.
+    pub rect: Rect,
+    pub from: Mark,
+    pub to: Mark,
+    /// First of the items reserved for the background and borders.
+    pub fills: usize,
+    /// Distance from the top to the first and to the last line of text.
+    pub baseline: Option<f32>,
+    pub last_baseline: Option<f32>,
+}
+
+/// An absolutely positioned box that waits until its containing block is finished.
+#[allow(dead_code)] // TODO
+pub(crate) struct Waiting<'a> {
+    pub elem: Elem<'a>,
+    pub link: Option<NodeId>,
+    /// Where it would be without positioning.
+    pub x: f32,
+    pub y: f32,
+}
+
+/// State inside one block formatting context.
+pub(crate) struct Context<'a> {
     /// Left edge and width of the current containing block.
-    left: f32,
-    width: f32,
-    y: f32,
+    pub left: f32,
+    pub width: f32,
+    /// Height of the containing block, if it does not depend on the content.
+    pub height: Option<f32>,
+    pub y: f32,
     /// Margin that may still collapse with the next one.
-    margin: f32,
+    pub margin: f32,
     /// Top edge of each open block, unknown while its margin can still collapse.
-    tops: Vec<Option<f32>>,
-    line: Vec<Piece>,
-    line_width: f32,
-    /// A collapsed space waits here until a word follows it.
-    space: bool,
-    link: Option<NodeId>,
-    marker: Option<String>,
-    /// Next number for each open list.
-    counters: Vec<usize>,
+    pub tops: Vec<Option<f32>>,
+    /// Style of the block that contains the current line.
+    pub block: &'a Style,
+    pub line: Line<'a>,
+    pub markers: Vec<Marker<'a>>,
+    pub baseline: Option<f32>,
+    pub last_baseline: Option<f32>,
 }
 
-/// Lays out a document for the given page area.
-pub fn layout(doc: &Document, styles: &Styles, fonts: &Fonts, viewport: Viewport) -> Page {
+impl<'a> Context<'a> {
+    pub fn new(left: f32, y: f32, width: f32, height: Option<f32>, block: &'a Style) -> Self {
+        Self {
+            left,
+            width,
+            height,
+            y,
+            margin: 0.0,
+            tops: Vec::new(),
+            block,
+            line: Line::default(),
+            markers: Vec::new(),
+            baseline: None,
+            last_baseline: None,
+        }
+    }
+}
+
+pub(crate) struct Flow<'a> {
+    pub doc: &'a Document,
+    pub styles: &'a Styles,
+    pub fonts: &'a Fonts,
+    #[allow(dead_code)] // TODO
+    pub images: &'a dyn Images,
+    pub page: Page,
+    pub cx: Context<'a>,
+    pub link: Option<NodeId>,
+    /// Next number for each open list.
+    counters: Vec<i32>,
+    pub layers: Vec<Layer>,
+    pub waiting: Vec<Waiting<'a>>,
+    /// Content widths that were already measured. Nested tables would otherwise be
+    /// measured again at every level.
+    pub measured: HashMap<(NodeId, Kind), Widths>,
+}
+
+pub(crate) fn run(
+    doc: &Document,
+    styles: &Styles,
+    fonts: &Fonts,
+    viewport: Viewport,
+    images: &dyn Images,
+) -> Page {
     let mut flow = Flow {
         doc,
         styles,
         fonts,
+        images,
         page: Page {
             height: 0.0,
             background: canvas(doc, styles),
             items: Vec::new(),
             links: Vec::new(),
         },
-        left: 0.0,
-        width: viewport.width,
-        y: 0.0,
-        margin: 0.0,
-        tops: Vec::new(),
-        line: Vec::new(),
-        line_width: 0.0,
-        space: false,
+        cx: Context::new(0.0, 0.0, viewport.width, Some(viewport.height), &BLANK),
         link: None,
-        marker: None,
         counters: Vec::new(),
+        layers: Vec::new(),
+        waiting: Vec::new(),
+        measured: HashMap::new(),
     };
-    flow.children(doc.root());
-    flow.end_line(doc.root());
+    for child in doc.children(doc.root()) {
+        if doc.element(child).is_some() {
+            let elem = flow.elem(child);
+            flow.child(elem);
+        }
+    }
+    flow.end_line();
     flow.commit();
-    flow.page.height = flow.y;
-    flow.page.items.shrink_to_fit();
-    flow.page
+    let height = flow.cx.y;
+    let mut page = flow.page;
+    sort_items(&mut page.items, flow.layers);
+    page.height = bottom(&page.items).max(height);
+    page.links.shrink_to_fit();
+    page
+}
+
+/// Lowest point that any item reaches, so that overflowing content can be scrolled to.
+fn bottom(items: &[Item]) -> f32 {
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Fill { rect, .. } => rect.y + rect.height,
+            Item::Text { baseline, .. } => *baseline,
+        })
+        .fold(0.0, f32::max)
 }
 
 /// The background of `<html>`, or else of `<body>`, covers the whole window.
@@ -80,7 +203,7 @@ fn canvas(doc: &Document, styles: &Styles) -> Color {
         .unwrap_or(Color::WHITE)
 }
 
-fn font(style: &Style) -> Font {
+pub(crate) fn font(style: &Style) -> Font {
     Font {
         family: style.family,
         bold: style.bold,
@@ -89,179 +212,514 @@ fn font(style: &Style) -> Font {
     }
 }
 
-fn fade(color: Color, opacity: f32) -> Color {
+pub(crate) fn fade(color: Color, opacity: f32) -> Color {
     Color {
         a: (f32::from(color.a) * opacity).round() as u8,
         ..color
     }
 }
 
-impl Flow<'_> {
-    /// Turns the pending margin into space.
-    fn commit(&mut self) {
-        self.y += self.margin;
-        self.margin = 0.0;
-        for top in self.tops.iter_mut().rev() {
-            if top.is_some() {
-                break;
-            }
-            *top = Some(self.y);
+/// Left plus right.
+pub(crate) fn across(edges: Edges<f32>) -> f32 {
+    edges.left + edges.right
+}
+
+/// Top plus bottom.
+pub(crate) fn along(edges: Edges<f32>) -> f32 {
+    edges.top + edges.bottom
+}
+
+fn resolve(edges: Edges<Size>, base: f32) -> Edges<f32> {
+    let size = |size: Size| size.resolve(base).unwrap_or(0.0);
+    Edges {
+        top: size(edges.top),
+        right: size(edges.right),
+        bottom: size(edges.bottom),
+        left: size(edges.left),
+    }
+}
+
+pub(crate) fn margins(style: &Style, base: f32) -> Edges<f32> {
+    resolve(style.margin, base)
+}
+
+/// Padding plus border.
+pub(crate) fn sides(style: &Style, base: f32) -> Edges<f32> {
+    let padding = resolve(style.padding, base);
+    let border = style.border;
+    Edges {
+        top: padding.top.max(0.0) + border.top,
+        right: padding.right.max(0.0) + border.right,
+        bottom: padding.bottom.max(0.0) + border.bottom,
+        left: padding.left.max(0.0) + border.left,
+    }
+}
+
+impl<'a> Flow<'a> {
+    pub fn elem(&self, id: NodeId) -> Elem<'a> {
+        Elem {
+            id,
+            kind: Kind::Element,
+            name: self.doc.element(id).map_or("", |e| &e.name),
+            style: self.styles.get(id),
+            text: None,
         }
     }
 
-    fn add_margin(&mut self, margin: f32) {
-        self.margin = if margin < 0.0 || self.margin < 0.0 {
-            self.margin + margin
-        } else {
-            self.margin.max(margin)
-        };
+    /// Everything that gets a box directly inside `elem`, in order.
+    pub fn kids(&self, elem: Elem<'a>) -> Vec<Elem<'a>> {
+        let mut out = Vec::new();
+        self.collect_kids(elem, &mut out);
+        out
     }
 
-    fn children(&mut self, id: NodeId) {
+    fn collect_kids(&self, elem: Elem<'a>, out: &mut Vec<Elem<'a>>) {
+        if elem.text.is_some() {
+            return;
+        }
+        let generated = |found: Option<(&'a Style, &'a str)>, kind| {
+            found.map(|(style, text)| Elem {
+                id: elem.id,
+                kind,
+                name: "",
+                style,
+                text: Some((text, style)),
+            })
+        };
+        out.extend(generated(self.styles.before(elem.id), Kind::Before));
         let doc = self.doc;
-        for child in doc.children(id) {
-            match doc.data(child) {
-                NodeData::Text(text) => self.text(child, text),
-                NodeData::Element(element) => match self.styles.get(child).display {
-                    Display::None => {}
-                    display if display.is_inline() || display == Display::TableCell => {
-                        self.inline(child, &element.name);
+        for id in doc.children(elem.id) {
+            match doc.data(id) {
+                NodeData::Text(text) => out.push(Elem {
+                    id,
+                    kind: Kind::Text,
+                    name: "",
+                    style: &BLANK,
+                    text: Some((text, elem.style)),
+                }),
+                NodeData::Element(_) => {
+                    let kid = self.elem(id);
+                    match kid.style.display {
+                        Display::None => {}
+                        Display::Contents => self.collect_kids(kid, out),
+                        _ => out.push(kid),
                     }
-                    _ => {
-                        self.end_line(id);
-                        self.block(child);
-                    }
-                },
+                }
                 NodeData::Document | NodeData::Comment(_) => {}
             }
         }
+        out.extend(generated(self.styles.after(elem.id), Kind::After));
     }
 
-    fn inline(&mut self, id: NodeId, name: &str) {
-        let element = self.doc.element(id);
-        match name {
-            "br" => {
-                if self.line.is_empty() {
-                    self.push_text(id, String::new(), 0.0);
-                }
-                self.end_line(id);
-            }
-            "img" => {
-                if let Some(alt) = element.and_then(|e| e.attr("alt")) {
-                    self.text(id, alt);
-                }
-            }
-            _ => {
-                let outer = self.link;
-                if name == "a" && element.is_some_and(|e| e.attr("href").is_some()) {
-                    self.link = Some(id);
-                }
-                self.children(id);
-                self.link = outer;
-                // Cells are not aligned in columns yet; at least keep them apart.
-                self.space |= matches!(name, "td" | "th");
-            }
+    pub fn mark(&self) -> Mark {
+        Mark {
+            items: self.page.items.len(),
+            links: self.page.links.len(),
+            waiting: self.waiting.len(),
         }
     }
 
-    fn block(&mut self, id: NodeId) {
-        let style = self.styles.get(id).clone();
-        let base = self.width;
-        let size = |size: fang_css::Size| size.resolve(base).unwrap_or(0.0);
-        let padding = [
-            size(style.padding.top).max(0.0),
-            size(style.padding.right).max(0.0),
-            size(style.padding.bottom).max(0.0),
-            size(style.padding.left).max(0.0),
-        ];
-        let border = style.border;
-        let sides = padding[1] + padding[3] + border.left + border.right;
-        let mut left = size(style.margin.left);
-        let free = base - left - size(style.margin.right) - sides;
-        let mut width = style.width.resolve(base).unwrap_or(free);
-        if let Some(max) = style.max_width.resolve(base) {
-            width = width.min(max);
+    /// Moves everything that was added between two marks.
+    pub fn shift(&mut self, from: Mark, to: Mark, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
         }
-        let width = width.max(0.0);
-        let rest = free - width;
-        if rest > 0.0 {
-            use fang_css::Size::Auto;
-            match (style.margin.left, style.margin.right) {
-                (Auto, Auto) => left += rest / 2.0,
-                (Auto, _) => left += rest,
-                _ => {}
+        let shift = |rect: &mut Rect| {
+            rect.x += dx;
+            rect.y += dy;
+        };
+        for item in &mut self.page.items[from.items..to.items] {
+            match item {
+                Item::Fill { rect, .. } => shift(rect),
+                Item::Text { x, baseline, .. } => {
+                    *x += dx;
+                    *baseline += dy;
+                }
             }
         }
-
-        self.add_margin(size(style.margin.top));
-        self.tops.push(None);
-        if padding[0] + border.top > 0.0 {
-            self.commit();
-            self.y += padding[0] + border.top;
+        for (rect, _) in &mut self.page.links[from.links..to.links] {
+            shift(rect);
         }
-        let first = self.page.items.len();
-        let boxes = self.reserve(&style);
+        for waiting in &mut self.waiting[from.waiting..to.waiting] {
+            waiting.x += dx;
+            waiting.y += dy;
+        }
+    }
 
-        let outer = (self.left, self.width);
-        let x = self.left + left;
-        self.left = x + border.left + padding[3];
-        self.width = width;
-        let name = self.doc.element(id).map_or("", |e| &e.name);
-        let list = matches!(name, "ul" | "ol" | "menu");
+    pub fn move_box(&mut self, placed: &mut Placed<'a>, dx: f32, dy: f32) {
+        self.shift(placed.from, placed.to, dx, dy);
+        placed.rect.x += dx;
+        placed.rect.y += dy;
+    }
+
+    /// Redraws the background and borders of a box with a new size. The content stays.
+    pub fn stretch(&mut self, placed: &mut Placed<'a>, rect: Rect) {
+        placed.rect = rect;
+        let style = placed.elem.style;
+        let (dx, dy) = self.offset(style);
+        let rect = Rect {
+            x: rect.x + dx,
+            y: rect.y + dy,
+            ..rect
+        };
+        self.fill_boxes(placed.fills, style, rect);
+    }
+
+    /// Turns the pending margin into space.
+    pub fn commit(&mut self) {
+        let cx = &mut self.cx;
+        cx.y += cx.margin;
+        cx.margin = 0.0;
+        for top in cx.tops.iter_mut().rev() {
+            if top.is_some() {
+                break;
+            }
+            *top = Some(cx.y);
+        }
+    }
+
+    pub fn add_margin(&mut self, margin: f32) {
+        let pending = self.cx.margin;
+        self.cx.margin = if margin < 0.0 || pending < 0.0 {
+            pending + margin
+        } else {
+            pending.max(margin)
+        };
+    }
+
+    /// Makes links inside `elem` lead to its address. Returns the link to go back to.
+    pub fn enter_link(&mut self, elem: Elem<'a>) -> Option<NodeId> {
+        let outer = self.link;
+        if elem.name == "a"
+            && let Some(element) = self.doc.element(elem.id)
+            && element.attr("href").is_some()
+        {
+            self.link = Some(elem.id);
+        }
+        outer
+    }
+
+    /// Lays out what is inside a box that has no special layout of its own.
+    pub fn children(&mut self, elem: Elem<'a>) {
+        if let Some((text, style)) = elem.text {
+            return self.text(text, style);
+        }
+        for kid in self.kids(elem) {
+            self.child(kid);
+        }
+    }
+
+    fn child(&mut self, elem: Elem<'a>) {
+        let style = elem.style;
+        if elem.is_text() || style.display.is_inline() {
+            self.inline(elem);
+        } else {
+            self.end_line();
+            self.block(elem);
+        }
+    }
+
+    fn attribute(&self, id: NodeId, name: &str) -> Option<i32> {
+        self.doc.element(id)?.attr(name)?.trim().parse().ok()
+    }
+
+    fn block(&mut self, elem: Elem<'a>) {
+        let margin = margins(elem.style, self.cx.width);
+        self.add_margin(margin.top);
+        let link = self.enter_link(elem);
+        let list = matches!(elem.name, "ul" | "ol" | "menu");
         if list {
-            self.counters.push(1);
+            let start = self.attribute(elem.id, "start").unwrap_or(1);
+            self.counters.push(start);
         }
-        if style.display == Display::ListItem {
-            self.marker = Some(self.next_marker(id));
+        if self.is_root(elem) {
+            self.block_root(elem);
+        } else {
+            self.block_flow(elem);
         }
-        self.children(id);
-        self.end_line(id);
         if list {
             self.counters.pop();
         }
-        (self.left, self.width) = outer;
+        self.link = link;
+        self.add_margin(margin.bottom);
+    }
 
-        if padding[2] + border.bottom > 0.0 {
-            self.commit();
-            self.y += padding[2] + border.bottom;
+    /// Whether a box keeps floats and margins of its content inside.
+    fn is_root(&self, elem: Elem<'a>) -> bool {
+        !matches!(elem.style.display, Display::Block | Display::ListItem)
+            || elem.overflow() != Overflow::Visible
+    }
+
+    /// Distance from the left edge of the containing block to a box of the given width.
+    fn block_x(&self, style: &Style, width: f32) -> f32 {
+        let margin = margins(style, self.cx.width);
+        let rest = (self.cx.width - width - across(margin)).max(0.0);
+        let block = self.cx.block;
+        margin.left
+            + match (style.margin.left, style.margin.right) {
+                (Size::Auto, Size::Auto) => rest / 2.0,
+                (Size::Auto, _) => rest,
+                (_, Size::Auto) => 0.0,
+                _ if !block.align_blocks => 0.0,
+                _ => match block.align {
+                    Align::Left => 0.0,
+                    Align::Center => rest / 2.0,
+                    Align::Right => rest,
+                },
+            }
+    }
+
+    /// Lays out a block that is independent of the text around it.
+    fn block_root(&mut self, elem: Elem<'a>) {
+        self.commit();
+        let base = self.cx.width;
+        let free = base - across(margins(elem.style, base));
+        let width = self.used_width(elem, free, false);
+        let x = self.cx.left + self.block_x(elem.style, width);
+        let placed = self.boxed(elem, x, self.cx.y, width, None);
+        let top = placed.rect.y;
+        self.cx.y = top + placed.rect.height;
+        if let Some(baseline) = placed.baseline {
+            self.cx.baseline.get_or_insert(top + baseline);
         }
-        if let Some(Some(top)) = self.tops.pop()
-            && boxes > 0
-        {
+        self.cx.last_baseline = placed.last_baseline.map(|line| top + line);
+    }
+
+    /// Lays out a block whose margins, floats and lines mix with those of its parent.
+    fn block_flow(&mut self, elem: Elem<'a>) {
+        let style = elem.style;
+        let base = self.cx.width;
+        let sides = sides(style, base);
+        let free = base - across(margins(style, base));
+        let width = self.used_width(elem, free, false);
+        let from = self.mark();
+
+        self.cx.tops.push(None);
+        if sides.top > 0.0 {
+            self.commit();
+            self.cx.y += sides.top;
+        }
+        let fills = self.reserve(style);
+        let x = self.cx.left + self.block_x(style, width);
+        let height = self.css_height(style, style.height, along(sides));
+
+        let outer = (self.cx.left, self.cx.width, self.cx.height, self.cx.block);
+        self.cx.left = x + sides.left;
+        self.cx.width = (width - across(sides)).max(0.0);
+        self.cx.height = height;
+        self.cx.block = elem.line_style();
+        let markers = self.cx.markers.len();
+        if style.display == Display::ListItem {
+            self.add_marker(elem);
+        }
+        self.children(elem);
+        self.end_line();
+        self.draw_markers_from(markers);
+        (self.cx.left, self.cx.width, self.cx.height, self.cx.block) = outer;
+
+        self.limit_height(style, sides, height);
+        if sides.bottom > 0.0 {
+            self.commit();
+            self.cx.y += sides.bottom;
+        }
+        if let Some(Some(top)) = self.cx.tops.pop() {
             let rect = Rect {
                 x,
                 y: top,
-                width: width + sides,
-                height: self.y - top,
+                width,
+                height: self.cx.y - top,
             };
-            self.fill_boxes(first, &style, rect);
+            self.fill_boxes(fills, style, rect);
+            self.finish_box(elem, from, rect);
         }
-        self.add_margin(size(style.margin.bottom));
+    }
+
+    /// Applies `height`, `min-height` and `max-height` to the block that is about to end.
+    fn limit_height(&mut self, style: &Style, sides: Edges<f32>, height: Option<f32>) {
+        let min = self.css_height(style, style.min_height, along(sides));
+        let max = self.css_height(style, style.max_height, along(sides));
+        if height.is_none() && min.is_none_or(|min| min <= 0.0) && max.is_none() {
+            return;
+        }
+        if self.cx.tops.last() == Some(&None) {
+            // Nothing inside yet, so the box starts here.
+            self.commit();
+        }
+        let top = self.cx.tops.last().copied().flatten().unwrap_or(self.cx.y) + sides.top;
+        let natural = self.cx.y - top;
+        let mut wanted = height.unwrap_or(natural);
+        if let Some(max) = max {
+            wanted = wanted.min(max);
+        }
+        wanted = wanted.max(min.unwrap_or(0.0));
+        if height.is_some() || wanted != natural {
+            // The margin of the last child stays inside a box with its own height.
+            self.cx.y = top + wanted;
+            self.cx.margin = 0.0;
+        }
+    }
+
+    /// Content height for a value of `height` and similar, or `None` if it is automatic.
+    pub fn css_height(&self, style: &Style, size: Size, sides: f32) -> Option<f32> {
+        let height = match (size, self.cx.height) {
+            (Size::Px(px), _) => px,
+            (size, Some(base)) => size.resolve(base)?,
+            _ => return None,
+        };
+        Some(if style.border_box {
+            (height - sides).max(0.0)
+        } else {
+            height.max(0.0)
+        })
+    }
+
+    /// Lays out a box on its own, with its border box at the given place and width.
+    /// `height` is set when the container decides the height of the border box.
+    pub fn boxed(
+        &mut self,
+        elem: Elem<'a>,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: Option<f32>,
+    ) -> Placed<'a> {
+        if matches!(elem.style.display, Display::Table | Display::InlineTable) {
+            return self.table(elem, x, y, width, height);
+        }
+        let style = elem.style;
+        let sides = sides(style, self.cx.width);
+        let from = self.mark();
+        let fills = self.reserve(style);
+        let min = self.css_height(style, style.min_height, along(sides));
+        let max = self.css_height(style, style.max_height, along(sides));
+        let own = self.css_height(style, style.height, along(sides));
+        let cell = style.display == Display::TableCell;
+        let forced = height.map(|height| (height - along(sides)).max(0.0));
+        let limit = |mut height: f32| {
+            // A box that would scroll shows all of its content instead.
+            if let Some(max) = max
+                && elem.overflow() != Overflow::Scroll
+            {
+                height = height.min(max);
+            }
+            height.max(min.unwrap_or(0.0))
+        };
+        // The height of a table cell is only a minimum.
+        let definite = forced.or(own.filter(|_| !cell).map(limit));
+
+        let top = y + sides.top;
+        let inner = Context::new(
+            x + sides.left,
+            top,
+            (width - across(sides)).max(0.0),
+            definite,
+            elem.line_style(),
+        );
+        let outer = std::mem::replace(&mut self.cx, inner);
+        self.content(elem);
+        self.end_line();
+        self.draw_markers_from(0);
+        self.commit();
+        let inner = std::mem::replace(&mut self.cx, outer);
+
+        let natural = inner.y - top;
+        let content = match (definite, own) {
+            (Some(height), _) if elem.overflow() == Overflow::Scroll => height.max(natural),
+            (Some(height), _) => height,
+            (None, Some(own)) => limit(natural.max(own)),
+            (None, None) => limit(natural),
+        };
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height: content + along(sides),
+        };
+        if elem.overflow() == Overflow::Hidden {
+            self.clip(elem.style, fills, from.links, rect);
+        }
+        self.fill_boxes(fills, style, rect);
+        self.finish_box(elem, from, rect);
+        Placed {
+            elem,
+            rect,
+            from,
+            to: self.mark(),
+            fills,
+            baseline: inner.baseline.map(|line| line - y),
+            last_baseline: inner.last_baseline.map(|line| line - y),
+        }
+    }
+
+    fn content(&mut self, elem: Elem<'a>) {
+        let link = self.enter_link(elem);
+        if elem.style.display == Display::ListItem {
+            self.add_marker(elem);
+        }
+        self.children(elem);
+        self.link = link;
+    }
+
+    /// Cuts everything outside the padding box, for `overflow: hidden`.
+    fn clip(&mut self, style: &Style, fills: usize, links: usize, rect: Rect) {
+        let border = style.border;
+        let area = Rect {
+            x: rect.x + border.left,
+            y: rect.y + border.top,
+            width: (rect.width - across(border)).max(0.0),
+            height: (rect.height - along(border)).max(0.0),
+        };
+        let own = fill_count(style);
+        for item in &mut self.page.items[fills + own..] {
+            crop(item, &area, self.fonts);
+        }
+        for (rect, _) in &mut self.page.links[links..] {
+            *rect = rect.intersect(&area);
+        }
+    }
+
+    /// How far `position: relative` moves a box.
+    fn offset(&self, style: &Style) -> (f32, f32) {
+        if style.position != Position::Relative {
+            return (0.0, 0.0);
+        }
+        let inset = style.rare().inset;
+        let side = |start: Size, end: Size, base: Option<f32>| {
+            let resolve = |size: Size| match base {
+                Some(base) => size.resolve(base),
+                None => size.px(),
+            };
+            resolve(start).or_else(|| resolve(end).map(|end| -end))
+        };
+        (
+            side(inset.left, inset.right, Some(self.cx.width)).unwrap_or(0.0),
+            side(inset.top, inset.bottom, self.cx.height).unwrap_or(0.0),
+        )
+    }
+
+    /// Last step for a box whose final size is known.
+    pub fn finish_box(&mut self, elem: Elem<'a>, from: Mark, _rect: Rect) {
+        let (dx, dy) = self.offset(elem.style);
+        self.shift(from, self.mark(), dx, dy);
     }
 
     /// Adds empty items for the background and borders, to keep them below the content.
-    fn reserve(&mut self, style: &Style) -> usize {
-        let border = style.border;
-        let sides = [border.top, border.right, border.bottom, border.left];
-        let count = usize::from(style.background.a > 0)
-            + sides.iter().filter(|width| **width > 0.0).count();
-        if style.hidden {
-            return 0;
-        }
+    pub fn reserve(&mut self, style: &Style) -> usize {
+        let first = self.page.items.len();
         let empty = Item::Fill {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            },
+            rect: Rect::default(),
             color: Color::TRANSPARENT,
         };
+        let count = fill_count(style);
         self.page.items.extend(std::iter::repeat_n(empty, count));
-        count
+        first
     }
 
-    fn fill_boxes(&mut self, mut at: usize, style: &Style, rect: Rect) {
+    /// Fills the items that `reserve` added at `at`.
+    pub fn fill_boxes(&mut self, mut at: usize, style: &Style, rect: Rect) {
+        if fill_count(style) == 0 {
+            return;
+        }
         let mut put = |rect, color| {
             self.page.items[at] = Item::Fill {
                 rect,
@@ -272,334 +730,122 @@ impl Flow<'_> {
         if style.background.a > 0 {
             put(rect, style.background);
         }
-        let colors = style.border_color;
-        let border = style.border;
+        let (border, color) = (style.border, style.border_color);
         let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
-        if border.top > 0.0 {
-            put(
-                Rect {
-                    height: border.top,
-                    ..rect
-                },
-                colors.top.unwrap_or(style.color),
-            );
-        }
-        if border.right > 0.0 {
-            put(
-                Rect {
-                    x: right - border.right,
-                    width: border.right,
-                    ..rect
-                },
-                colors.right.unwrap_or(style.color),
-            );
-        }
-        if border.bottom > 0.0 {
-            put(
-                Rect {
-                    y: bottom - border.bottom,
-                    height: border.bottom,
-                    ..rect
-                },
-                colors.bottom.unwrap_or(style.color),
-            );
-        }
-        if border.left > 0.0 {
-            put(
-                Rect {
-                    width: border.left,
-                    ..rect
-                },
-                colors.left.unwrap_or(style.color),
-            );
-        }
-    }
-
-    fn next_marker(&mut self, id: NodeId) -> String {
-        let ordered = self
-            .doc
-            .parent(id)
-            .and_then(|parent| self.doc.element(parent))
-            .is_some_and(|parent| &*parent.name == "ol");
-        match self.counters.last_mut() {
-            Some(next) if ordered => {
-                *next += 1;
-                format!("{}.", *next - 1)
-            }
-            _ => "•".into(),
-        }
-    }
-
-    fn text(&mut self, id: NodeId, text: &str) {
-        let style = self.styles.get(id);
-        let font = font(style);
-        if style.white_space.keeps_spaces() {
-            let mut lines = text.split('\n').peekable();
-            while let Some(line) = lines.next() {
-                let line = line.trim_end_matches('\r').replace('\t', "        ");
-                let width = self.fonts.width(font, &line);
-                self.push_text(id, line, width);
-                if lines.peek().is_some() {
-                    self.end_line(id);
-                }
-            }
-            return;
-        }
-        let space = self.fonts.advance(font, ' ');
-        // Split only at ASCII spaces: a non-breaking space must stay inside its word.
-        let mut words = text.split(|c: char| c.is_ascii_whitespace()).peekable();
-        while let Some(word) = words.next() {
-            if !word.is_empty() {
-                self.word(id, word, font, space);
-            }
-            if words.peek().is_some() {
-                self.space = true;
-            }
-        }
-    }
-
-    fn word(&mut self, id: NodeId, word: &str, font: Font, space: f32) {
-        let width = self.fonts.width(font, word);
-        let gap = if self.space && !self.line.is_empty() {
-            space
-        } else {
-            0.0
+        let top = Rect {
+            height: border.top,
+            ..rect
         };
-        // Without a space in between, the word belongs to the one before it.
-        if gap > 0.0 && self.line_width + gap + width > self.width {
-            self.end_line(id);
-        } else if gap > 0.0 {
-            self.push_text(id, " ".into(), gap);
-        }
-        self.space = false;
-        if self.line_width + width <= self.width {
-            self.push_text(id, word.into(), width);
-            return;
-        }
-        // Too long for any line: break it between characters.
-        let mut part = String::new();
-        let mut part_width = 0.0;
-        for char in word.chars() {
-            let advance = self.fonts.advance(font, char);
-            let used = self.line_width + part_width;
-            if used > 0.0 && used + advance > self.width {
-                self.push_text(id, std::mem::take(&mut part), part_width);
-                self.end_line(id);
-                part_width = 0.0;
+        let right = Rect {
+            x: right - border.right,
+            width: border.right,
+            ..rect
+        };
+        let bottom = Rect {
+            y: bottom - border.bottom,
+            height: border.bottom,
+            ..rect
+        };
+        let left = Rect {
+            width: border.left,
+            ..rect
+        };
+        for (width, line, color) in [
+            (border.top, top, color.top),
+            (border.right, right, color.right),
+            (border.bottom, bottom, color.bottom),
+            (border.left, left, color.left),
+        ] {
+            if width > 0.0 {
+                put(line, color.unwrap_or(style.color));
             }
-            part.push(char);
-            part_width += advance;
         }
-        self.push_text(id, part, part_width);
     }
 
-    fn push_text(&mut self, node: NodeId, text: String, width: f32) {
-        let x = self.line_width;
-        self.line_width += width;
-        if let Some(last) = self.line.last_mut()
-            && last.node == node
-            && last.link == self.link
-        {
-            last.text.push_str(&text);
-            last.width += width;
-            return;
-        }
-        self.line.push(Piece {
-            x,
-            width,
+    /// Prepares the bullet or number of a list item.
+    fn add_marker(&mut self, elem: Elem<'a>) {
+        let number = match self.counters.last_mut() {
+            Some(next) => {
+                let given = self
+                    .doc
+                    .element(elem.id)
+                    .and_then(|e| e.attr("value")?.trim().parse::<i32>().ok());
+                let number = given.unwrap_or(*next);
+                *next = number.saturating_add(1);
+                number
+            }
+            None => 1,
+        };
+        let text = match elem.style.list_style {
+            ListStyle::None => return,
+            ListStyle::Disc => "•".into(),
+            ListStyle::Circle => "◦".into(),
+            ListStyle::Square => "▪".into(),
+            ListStyle::Decimal => format!("{number}."),
+            ListStyle::LowerAlpha => format!("{}.", letters(number, 'a')),
+            ListStyle::UpperAlpha => format!("{}.", letters(number, 'A')),
+            ListStyle::LowerRoman => format!("{}.", roman(number)),
+            ListStyle::UpperRoman => format!("{}.", roman(number).to_uppercase()),
+        };
+        self.cx.markers.push(Marker {
             text,
-            node,
-            link: self.link,
+            style: elem.style,
+            x: self.cx.left,
         });
-    }
-
-    /// Finishes the current line. `block` decides the alignment.
-    fn end_line(&mut self, block: NodeId) {
-        self.space = false;
-        if self.line.is_empty() {
-            return;
-        }
-        self.commit();
-        let line = std::mem::take(&mut self.line);
-        // Either side can be negative when the line height is small.
-        let (mut above, mut below) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for piece in &line {
-            let style = self.styles.get(piece.node);
-            let metrics = self.fonts.metrics(font(style));
-            let height = match style.line_height {
-                LineHeight::Normal => metrics.height,
-                LineHeight::Times(times) => times * style.font_size,
-                LineHeight::Px(px) => px,
-            };
-            let lead = (height - metrics.ascent - metrics.descent) / 2.0;
-            above = above.max(metrics.ascent + lead);
-            below = below.max(metrics.descent + lead);
-        }
-        let free = (self.width - self.line_width).max(0.0);
-        let start = self.left
-            + match self.styles.get(block).align {
-                Align::Left => 0.0,
-                Align::Center => free / 2.0,
-                Align::Right => free,
-            };
-        let baseline = self.y + above;
-        if let Some(marker) = self.marker.take() {
-            let style = self.styles.get(line[0].node);
-            let font = font(style);
-            let x = start - MARKER_GAP - self.fonts.width(font, &marker);
-            self.put_text(x, baseline, marker, style);
-        }
-        for piece in line {
-            let style = self.styles.get(piece.node);
-            let x = start + piece.x;
-            if let Some(href) = piece
-                .link
-                .and_then(|link| self.doc.element(link))
-                .and_then(|link| link.attr("href"))
-            {
-                let rect = Rect {
-                    x,
-                    y: self.y,
-                    width: piece.width,
-                    height: above + below,
-                };
-                self.page.links.push((rect, href.into()));
-            }
-            if style.underline && !style.hidden && piece.width > 0.0 {
-                let thickness = (style.font_size / 16.0).max(1.0);
-                self.page.items.push(Item::Fill {
-                    rect: Rect {
-                        x,
-                        y: baseline + thickness,
-                        width: piece.width,
-                        height: thickness,
-                    },
-                    color: fade(style.color, style.opacity),
-                });
-            }
-            self.put_text(x, baseline, piece.text, style);
-        }
-        self.y += (above + below).max(0.0);
-        self.line_width = 0.0;
-    }
-
-    fn put_text(&mut self, x: f32, baseline: f32, text: String, style: &Style) {
-        if !style.hidden && !text.trim().is_empty() {
-            self.page.items.push(Item::Text {
-                x,
-                baseline,
-                text: text.into(),
-                font: font(style),
-                color: fade(style.color, style.opacity),
-            });
-        }
     }
 }
 
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use fang_css::Stylesheet;
-
-    const VIEW: Viewport = Viewport {
-        width: 400.0,
-        height: 300.0,
-    };
-
-    fn page(html: &str, css: &str) -> Page {
-        let doc = fang_html::parse(html);
-        let css = format!("body{{margin:0}} {css}");
-        let styles = fang_css::compute(&doc, &[Stylesheet::parse(&css, VIEW)], VIEW);
-        layout(&doc, &styles, &Fonts::new(), VIEW)
+/// Number of items that the background and borders of a box need.
+fn fill_count(style: &Style) -> usize {
+    if style.hidden {
+        return 0;
     }
+    let border = style.border;
+    let borders = [border.top, border.right, border.bottom, border.left];
+    usize::from(style.background.a > 0) + borders.iter().filter(|width| **width > 0.0).count()
+}
 
-    fn texts(page: &Page) -> Vec<(&str, f32, f32)> {
-        page.items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Text {
-                    text, x, baseline, ..
-                } => Some((&**text, *x, *baseline)),
-                Item::Fill { .. } => None,
-            })
-            .collect()
+/// 1 is a, 26 is z, 27 is aa.
+fn letters(number: i32, first: char) -> String {
+    let mut rest = number;
+    let mut out = Vec::new();
+    while rest > 0 {
+        rest -= 1;
+        out.push((first as u8 + (rest % 26) as u8) as char);
+        rest /= 26;
     }
+    if out.is_empty() {
+        return number.to_string();
+    }
+    out.iter().rev().collect()
+}
 
-    fn fills(page: &Page) -> Vec<Rect> {
-        page.items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Fill { rect, .. } => Some(*rect),
-                Item::Text { .. } => None,
-            })
-            .collect()
+fn roman(number: i32) -> String {
+    if !(1..4000).contains(&number) {
+        return number.to_string();
     }
-
-    #[test]
-    fn collapses_spaces_and_wraps() {
-        let found = page("<p>  a \n b<b> c</b>  </p>", "");
-        assert_eq!(
-            texts(&found).iter().map(|t| t.0).collect::<Vec<_>>(),
-            ["a b", " c"]
-        );
-        let long = page(&"word ".repeat(100), "");
-        let lines = texts(&long);
-        assert!(lines.len() > 5);
-        assert!(lines.iter().all(|line| !line.0.starts_with(' ')));
-        let unbroken = page(&"x".repeat(500), "");
-        assert!(texts(&unbroken).len() > 5);
+    const DIGITS: [(i32, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut rest = number;
+    let mut out = String::new();
+    for (value, digit) in DIGITS {
+        while rest >= value {
+            out.push_str(digit);
+            rest -= value;
+        }
     }
-
-    #[test]
-    fn collapses_margins() {
-        let css = "div{background:red} p{margin:20px 0; line-height:10px}";
-        let found = page("<div><p>a</p><p>b</p></div>", css);
-        // The outer margins leave the box; the inner ones overlap.
-        assert_eq!(
-            fills(&found),
-            [Rect {
-                x: 0.0,
-                y: 20.0,
-                width: 400.0,
-                height: 40.0
-            }]
-        );
-        assert_eq!(found.height, 80.0);
-    }
-
-    #[test]
-    fn centers_blocks_and_text() {
-        let css = "div{width:100px; margin:0 auto; padding:5px; border:1px solid; background:red}";
-        let found = page("<div>a</div>", css);
-        assert_eq!((fills(&found)[0].x, fills(&found)[0].width), (144.0, 112.0));
-        assert_eq!(fills(&found).len(), 5);
-        assert_eq!(texts(&found)[0].1, 150.0);
-        let x = texts(&page("<center>a</center>", ""))[0].1;
-        assert!((190.0..200.0).contains(&x));
-    }
-
-    #[test]
-    fn numbers_lists() {
-        let found = page("<ol><li>a<ul><li>b</ul><li>c</ol>", "");
-        let all: Vec<_> = texts(&found).iter().map(|t| t.0).collect();
-        assert_eq!(all, ["1.", "a", "•", "b", "2.", "c"]);
-    }
-
-    #[test]
-    fn finds_links_and_keeps_preformatted_lines() {
-        let found = page("<a href=/x>go <b>on</b></a> no", "");
-        assert_eq!(found.links.len(), 2);
-        assert_eq!(&*found.links[0].1, "/x");
-        assert!(found.links[0].0.contains(1.0, 5.0));
-        let found = page("<pre>a  b\n  c\n</pre>", "");
-        assert_eq!(texts(&found)[1].0, "  c");
-    }
-
-    #[test]
-    fn survives_deep_and_empty_pages() {
-        page("", "");
-        page(&"<div><b>".repeat(3000), "div{padding:1px; width:0}");
-        page("<div>word", "div{width:0}");
-        page("<br><br>x", "");
-    }
+    out
 }

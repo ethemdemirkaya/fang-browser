@@ -1,0 +1,254 @@
+//! How narrow and how wide the content of a box can be.
+
+use crate::flow::{Elem, Flow, Kind, across, font, margins, sides};
+use crate::inline::unbroken;
+use fang_css::{Display, Size, Style};
+
+/// Width of a box in its narrowest useful form, and without any line breaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Widths {
+    pub min: f32,
+    pub max: f32,
+}
+
+impl Widths {
+    pub fn add(self, extra: f32) -> Self {
+        Self {
+            min: (self.min + extra).max(0.0),
+            max: (self.max + extra).max(0.0),
+        }
+    }
+
+    fn widen(&mut self, other: Self) {
+        self.min = self.min.max(other.min);
+        self.max = self.max.max(other.max);
+    }
+}
+
+/// Collects the widths of lines and blocks.
+#[derive(Default)]
+struct Meter {
+    all: Widths,
+    /// Width of the current line, and of its last part that cannot be broken.
+    line: f32,
+    run: f32,
+    space: f32,
+}
+
+impl Meter {
+    fn cut(&mut self) {
+        self.all.min = self.all.min.max(self.run);
+        self.run = 0.0;
+    }
+
+    fn add(&mut self, width: f32) {
+        self.line += width;
+        self.run += width;
+    }
+
+    fn end_line(&mut self) {
+        self.cut();
+        self.all.max = self.all.max.max(self.line);
+        self.line = 0.0;
+        self.space = 0.0;
+    }
+}
+
+impl<'a> Flow<'a> {
+    /// Widths of the border box, ignoring the `width` properties.
+    pub fn content_widths(&mut self, elem: Elem<'a>) -> Widths {
+        let key = (elem.id, elem.kind);
+        if let Some(found) = self.measured.get(&key) {
+            return *found;
+        }
+        let sides = across(sides(elem.style, 0.0));
+        let widths = match elem.style.display {
+            // The columns already include the edges of the table.
+            Display::Table | Display::InlineTable => self.table_widths(elem),
+            _ => {
+                let mut meter = Meter::default();
+                self.measure(elem, &mut meter);
+                meter.end_line();
+                meter.all.add(sides)
+            }
+        };
+        self.measured.insert(key, widths);
+        widths
+    }
+
+    /// Widths of the border box that its container has to plan for.
+    pub fn outer_widths(&mut self, elem: Elem<'a>) -> Widths {
+        let style = elem.style;
+        let sides = across(sides(style, 0.0));
+        let fixed = |size: Size| size.px().map(|px| border_box(style, px, sides));
+        let mut widths = match fixed(style.width) {
+            Some(width) if elem.style.display != Display::Table => Widths {
+                min: width,
+                max: width,
+            },
+            width => {
+                let widths = self.content_widths(elem);
+                Widths {
+                    min: widths.min,
+                    max: width.unwrap_or(widths.max).max(widths.min),
+                }
+            }
+        };
+        if let Some(max) = fixed(style.max_width) {
+            widths.min = widths.min.min(max);
+            widths.max = widths.max.min(max);
+        }
+        if let Some(min) = fixed(style.min_width) {
+            widths.min = widths.min.max(min);
+            widths.max = widths.max.max(min);
+        }
+        widths
+    }
+
+    fn measure(&mut self, elem: Elem<'a>, meter: &mut Meter) {
+        if let Some((text, style)) = elem.text {
+            return self.measure_text(text, style, meter);
+        }
+        for kid in self.kids(elem) {
+            self.measure_kid(kid, meter);
+        }
+    }
+
+    fn measure_kid(&mut self, elem: Elem<'a>, meter: &mut Meter) {
+        let style = elem.style;
+        if elem.kind == Kind::Text {
+            return self.measure(elem, meter);
+        }
+        if elem.name == "br" {
+            return meter.end_line();
+        }
+        let margin = across(margins(style, 0.0));
+        if elem.name == "img" {
+            let doc = self.doc;
+            if let Some(alt) = doc.element(elem.id).and_then(|e| e.attr("alt")) {
+                self.measure_text(alt, style, meter);
+            }
+            return;
+        }
+        if style.display == Display::Inline {
+            let extra = (margin + across(sides(style, 0.0))) / 2.0;
+            meter.add(extra);
+            self.measure(elem, meter);
+            meter.add(extra);
+        } else if style.display.is_inline() {
+            let widths = self.outer_widths(elem).add(margin);
+            meter.cut();
+            meter.line += widths.max + std::mem::take(&mut meter.space);
+            meter.all.min = meter.all.min.max(widths.min);
+        } else {
+            let widths = self.outer_widths(elem).add(margin);
+            meter.end_line();
+            meter.all.widen(widths);
+        }
+    }
+
+    fn measure_text(&mut self, text: &str, style: &Style, meter: &mut Meter) {
+        let font = font(style);
+        let space = style.white_space;
+        for (at, line) in text.split('\n').enumerate() {
+            if at > 0 {
+                if space.keeps_lines() {
+                    meter.end_line();
+                } else if meter.line > 0.0 {
+                    meter.space = self.fonts.advance(font, ' ');
+                }
+            }
+            if space.keeps_spaces() {
+                for word in line.split_inclusive(' ') {
+                    let tabs = word.bytes().filter(|byte| *byte == b'\t').count();
+                    let tabs = tabs as f32 * 8.0 * self.fonts.advance(font, ' ');
+                    meter.add(self.fonts.width(font, word) + tabs);
+                    if space.wraps() {
+                        meter.cut();
+                    }
+                }
+                continue;
+            }
+            for (at, mut word) in line.split(|c: char| c.is_ascii_whitespace()).enumerate() {
+                if at > 0 && meter.line > 0.0 {
+                    meter.space = self.fonts.advance(font, ' ');
+                }
+                while !word.is_empty() {
+                    if meter.space > 0.0 {
+                        if space.wraps() {
+                            meter.cut();
+                            meter.line += meter.space;
+                        } else {
+                            meter.add(meter.space);
+                        }
+                        meter.space = 0.0;
+                    }
+                    let end = if space.wraps() {
+                        unbroken(word)
+                    } else {
+                        word.len()
+                    };
+                    meter.add(self.fonts.width(font, &word[..end]));
+                    word = &word[end..];
+                    if !word.is_empty() {
+                        meter.cut();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Border box width of a box in a container with the given free width. `shrink` makes
+    /// it only as wide as its content, otherwise it fills the container.
+    pub fn used_width(&mut self, elem: Elem<'a>, free: f32, shrink: bool) -> f32 {
+        let style = elem.style;
+        let base = self.cx.width;
+        let sides = across(sides(style, base));
+        let table = matches!(style.display, Display::Table | Display::InlineTable);
+        let mut width = match self.css_width(elem, style.width, base, free) {
+            Some(width) => width,
+            None if shrink || table => self.fit(elem, free),
+            None => free,
+        };
+        if let Some(max) = self.css_width(elem, style.max_width, base, free) {
+            width = width.min(max);
+        }
+        if let Some(min) = self.css_width(elem, style.min_width, base, free) {
+            width = width.max(min);
+        }
+        if table {
+            // A table is never narrower than its columns.
+            width = width.max(self.content_widths(elem).min);
+        }
+        width.max(sides)
+    }
+
+    /// Shrinks a box to its content, but not below the longest word.
+    fn fit(&mut self, elem: Elem<'a>, free: f32) -> f32 {
+        let widths = self.content_widths(elem);
+        widths.max.min(free).max(widths.min)
+    }
+
+    /// Border box width for a value of `width` and similar, or `None` for `auto`.
+    pub fn css_width(&mut self, elem: Elem<'a>, size: Size, base: f32, free: f32) -> Option<f32> {
+        match size {
+            Size::Auto => None,
+            Size::MinContent => Some(self.content_widths(elem).min),
+            Size::MaxContent => Some(self.content_widths(elem).max),
+            Size::FitContent => Some(self.fit(elem, free)),
+            _ => {
+                let sides = across(sides(elem.style, base));
+                Some(border_box(elem.style, size.resolve(base)?, sides))
+            }
+        }
+    }
+}
+
+/// Turns a CSS length into the size of the border box.
+pub(crate) fn border_box(style: &Style, size: f32, sides: f32) -> f32 {
+    if style.border_box {
+        size.max(sides)
+    } else {
+        size.max(0.0) + sides
+    }
+}

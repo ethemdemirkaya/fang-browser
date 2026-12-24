@@ -439,6 +439,8 @@ pub(crate) struct Draft {
     lines: Edges<bool>,
     /// This element asked for an underline itself.
     underlined: bool,
+    /// The background is only meant to be seen through a picture.
+    masked: bool,
 }
 
 /// What `initial` means for a property. Only for values that differ from "ignore it".
@@ -511,6 +513,7 @@ impl Draft {
             content: Content::None,
             lines: Edges::all(false),
             underlined: false,
+            masked: false,
         }
     }
 
@@ -521,6 +524,10 @@ impl Draft {
             }
         }
         let style = &mut self.style;
+        if self.masked {
+            // Masks are not supported yet. Without one, an icon would be a plain square.
+            style.background = Color::TRANSPARENT;
+        }
         if style.is_absolute() {
             style.float = Float::None;
         }
@@ -636,6 +643,7 @@ impl Draft {
                 let color = words(value).into_iter().find_map(Color::parse);
                 style.background = color.unwrap_or(Color::TRANSPARENT);
             }
+            "mask-image" => self.masked = value != "none",
             "opacity" => {
                 let part = match value.strip_suffix('%') {
                     Some(percent) => number(percent).map(|n| n / 100.0),

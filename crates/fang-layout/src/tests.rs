@@ -1,0 +1,383 @@
+use super::*;
+use fang_css::Stylesheet;
+
+const VIEW: Viewport = Viewport {
+    width: 400.0,
+    height: 300.0,
+};
+
+fn page(html: &str, css: &str) -> Page {
+    let doc = fang_html::parse(html);
+    let css = format!("body{{margin:0}} {css}");
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(&css, VIEW)], VIEW);
+    layout(&doc, &styles, &Fonts::new(), VIEW)
+}
+
+fn texts(page: &Page) -> Vec<(&str, f32, f32)> {
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Text {
+                text, x, baseline, ..
+            } => Some((&**text, *x, *baseline)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn fills(page: &Page) -> Vec<Rect> {
+    page.items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn collapses_spaces_and_wraps() {
+    let found = page("<p>  a \n b<b> c</b>  </p>", "");
+    assert_eq!(
+        texts(&found).iter().map(|t| t.0).collect::<Vec<_>>(),
+        ["a b", " c"]
+    );
+    let long = page(&"word ".repeat(100), "");
+    let lines = texts(&long);
+    assert!(lines.len() > 5);
+    assert!(lines.iter().all(|line| !line.0.starts_with(' ')));
+    let unbroken = page(&"x".repeat(500), "");
+    assert!(texts(&unbroken).len() > 5);
+}
+
+#[test]
+fn collapses_margins() {
+    let css = "div{background:red} p{margin:20px 0; line-height:10px}";
+    let found = page("<div><p>a</p><p>b</p></div>", css);
+    // The outer margins leave the box; the inner ones overlap.
+    assert_eq!(
+        fills(&found),
+        [Rect {
+            x: 0.0,
+            y: 20.0,
+            width: 400.0,
+            height: 40.0
+        }]
+    );
+    assert_eq!(found.height, 80.0);
+}
+
+#[test]
+fn centers_blocks_and_text() {
+    let css = "div{width:100px; margin:0 auto; padding:5px; border:1px solid; background:red}";
+    let found = page("<div>a</div>", css);
+    assert_eq!((fills(&found)[0].x, fills(&found)[0].width), (144.0, 112.0));
+    assert_eq!(fills(&found).len(), 5);
+    assert_eq!(texts(&found)[0].1, 150.0);
+    let x = texts(&page("<center>a</center>", ""))[0].1;
+    assert!((190.0..200.0).contains(&x));
+}
+
+#[test]
+fn numbers_lists() {
+    let found = page("<ol><li>a<ul><li>b</ul><li>c</ol>", "");
+    let all: Vec<_> = texts(&found).iter().map(|t| t.0).collect();
+    assert_eq!(all, ["1.", "a", "◦", "b", "2.", "c"]);
+}
+
+#[test]
+fn finds_links_and_keeps_preformatted_lines() {
+    let found = page("<a href=/x>go <b>on</b></a> no", "");
+    assert_eq!(found.links.len(), 2);
+    assert_eq!(&*found.links[0].1, "/x");
+    assert!(found.links[0].0.contains(1.0, 5.0));
+    let found = page("<pre>a  b\n  c\n</pre>", "");
+    assert_eq!(texts(&found)[1].0, "  c");
+}
+
+#[test]
+fn survives_deep_and_empty_pages() {
+    page("", "");
+    page(&"<div><b>".repeat(3000), "div{padding:1px; width:0}");
+    page("<div>word", "div{width:0}");
+    page("<br><br>x", "");
+}
+
+/// Position of the first text item that is equal to `text`.
+fn find(page: &Page, text: &str) -> (f32, f32) {
+    let all = texts(page);
+    let found = all.iter().find(|item| item.0 == text);
+    let found = found.unwrap_or_else(|| panic!("{text} is not in {all:?}"));
+    (found.1, found.2)
+}
+
+const PLAIN: &str = "table{border-spacing:0} td{padding:0; font-size:8px; line-height:10px}";
+
+#[test]
+fn aligns_cells_in_columns() {
+    let html = "<table><tr><td>a<td>b<tr><td>long word<td>c</table>";
+    let found = page(html, PLAIN);
+    assert_eq!(find(&found, "a").0, 0.0);
+    assert_eq!(find(&found, "b").0, find(&found, "c").0);
+    assert!(find(&found, "b").0 > 25.0);
+    assert_eq!(find(&found, "a").1, find(&found, "b").1);
+    assert_eq!(found.height, 20.0);
+}
+
+#[test]
+fn sizes_columns() {
+    let row = |cells: &str| {
+        let css = format!("{PLAIN} td{{background:red}}");
+        let html = format!("<table width=200>{cells}</table>");
+        let widths = fills(&page(&html, &css));
+        widths.iter().map(|rect| rect.width).collect::<Vec<_>>()
+    };
+    assert_eq!(row("<td width=50>a<td>b"), [50.0, 150.0]);
+    assert_eq!(row("<td width=25%>a<td>b"), [50.0, 150.0]);
+    assert_eq!(row("<td width=30>a<td width=10>b"), [150.0, 50.0]);
+    assert_eq!(row("<col width=80><td>a<td>b"), [80.0, 120.0]);
+    // Text wraps before the table gets wider than asked.
+    let words = row(&format!("<td>{}<td>b", "word ".repeat(50)));
+    assert!((words[0] + words[1] - 200.0).abs() < 0.1, "{words:?}");
+    assert!(words[1] > 3.0);
+    // Padding counts as part of the cell, but not of its CSS width.
+    assert_eq!(row("<td style='width:50px;padding:0 5px'>a<td>b")[0], 60.0);
+}
+
+#[test]
+fn spans_columns_and_rows() {
+    let css = format!("{PLAIN} td{{background:red; vertical-align:top}}");
+    let html = "<table><tr><td rowspan=2 width=20>a<td colspan=2>b\
+                <tr><td width=30>c<td width=40>d</table>";
+    let found = page(html, &css);
+    let expected = [
+        (0.0, 0.0, 20.0, 20.0),
+        (20.0, 0.0, 70.0, 10.0),
+        (20.0, 10.0, 30.0, 10.0),
+        (50.0, 10.0, 40.0, 10.0),
+    ];
+    let cells: Vec<_> = fills(&found)
+        .iter()
+        .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+        .collect();
+    assert_eq!(cells, expected);
+}
+
+#[test]
+fn aligns_cell_content() {
+    let row = |attributes: &str| {
+        let html = format!("<table><tr height=50 {attributes}><td>a<td>b</table>");
+        find(&page(&html, PLAIN), "a").1
+    };
+    let top = row("valign=top");
+    assert_eq!(row("valign=bottom"), top + 40.0);
+    assert_eq!(row(""), top + 20.0);
+    // Baselines of different font sizes meet.
+    let css = format!("{PLAIN} tr{{vertical-align:baseline}} i{{font-size:40px}}");
+    let found = page("<table><tr><td>a<td><i>b</i></table>", &css);
+    assert_eq!(find(&found, "a").1, find(&found, "b").1);
+}
+
+#[test]
+fn draws_table_parts_in_order() {
+    let css = format!(
+        "{PLAIN} table{{background:#000001}} tbody{{background:#000002}} \
+         tr{{background:#000003}} td{{background:#000004}}"
+    );
+    let found = page("<table><tr><td>a<td>b</table>", &css);
+    let order: Vec<_> = found
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { color, .. } => Some(color.b),
+            _ => None,
+        })
+        .collect();
+    // The parser adds no <tbody>, so there is no group here.
+    assert_eq!(order, [1, 3, 4, 4]);
+    let found = page("<table><tbody><tr><td>a</table>", &css);
+    assert_eq!(fills(&found).len(), 4);
+}
+
+#[test]
+fn collapses_borders_and_spaces_cells() {
+    let left = |css: &str| {
+        let css = format!("td{{border:1px solid; padding:0; width:10px}} {css}");
+        let found = fills(&page("<table><td><td></table>", &css));
+        found.iter().map(|rect| rect.x).fold(0.0, f32::max)
+    };
+    // The right border of the last cell.
+    assert_eq!(left("table{border-spacing:4px}"), 4.0 + 12.0 + 4.0 + 11.0);
+    assert_eq!(left("table{border-collapse:collapse}"), 12.0 - 1.0 + 11.0);
+}
+
+#[test]
+fn places_captions_and_nested_tables() {
+    let html = "<table><caption>top</caption><tr><td>a<table><td>b<td>c</table>d<td>e</table>f";
+    let found = page(html, PLAIN);
+    let y = |text| find(&found, text).1;
+    assert!(y("top") < y("a") && y("a") < y("b") && y("b") < y("d") && y("d") < y("f"));
+    assert_eq!(y("b"), y("c"));
+    assert!(
+        find(&found, "e").0 > find(&found, "c").0,
+        "{:?}",
+        texts(&found)
+    );
+    let html = "<table><caption align=bottom>under</caption><tr><td>a</table>";
+    let found = page(html, PLAIN);
+    assert!(find(&found, "under").1 > find(&found, "a").1);
+}
+
+#[test]
+fn centers_old_tables() {
+    let found = page("<center><table width=50%><td>a</table></center>", PLAIN);
+    assert_eq!(find(&found, "a").0, 100.0);
+    let found = page("<table align=center width=100><td>a</table>", PLAIN);
+    assert_eq!(find(&found, "a").0, 150.0);
+}
+
+#[test]
+fn survives_hostile_tables() {
+    for html in [
+        "<table><td colspan=999999999 rowspan=999999999>a<td colspan=-1>b<td colspan=x>c",
+        "<table><tr><td rowspan=0>a<tr><tr><td>b",
+        "<table width=99999999999999999999999999999999999999999999><td width=1e9%>a",
+        "<table><tr></table><table></table><table><caption></table><table><col span=99999999>",
+        "<table cellspacing=1e30 cellpadding=1e30><td>a",
+        "<table><td width=0%><td width=100%>x<td width=100%>y<td>z",
+        "<div style='display:table-cell'>a</div><div style='display:table-row'>b</div>",
+    ] {
+        assert!(page(html, "").height.is_finite(), "{html}");
+    }
+    let row = format!("<tr>{}", "<td colspan=1000>a<td>b".repeat(3));
+    page(&format!("<table>{}", row.repeat(2000)), "");
+    page(&"<table><td>a".repeat(500), "");
+    page(&"<table><td><b>".repeat(500), "td{width:50%; padding:1em}");
+}
+
+#[test]
+fn applies_heights() {
+    let heights = |css: &str, html: &str| {
+        let css = format!("div{{background:red}} p{{margin:20px 0; line-height:10px}} {css}");
+        let found = page(html, &css);
+        (fills(&found)[0].height, found.height)
+    };
+    assert_eq!(heights("div{height:50px}", "<div><p>a</div>"), (50.0, 70.0));
+    assert_eq!(heights("div{height:50px}", "<div></div>"), (50.0, 50.0));
+    assert_eq!(heights("div{min-height:50px}", "<div>").0, 50.0);
+    assert_eq!(heights("div{max-height:5px}", "<div><p>a").0, 5.0);
+    let css = "div{height:50px; padding:10px; border:1px solid}";
+    assert_eq!(heights(css, "<div>").0, 72.0);
+    let css = format!("{css} div{{box-sizing:border-box}}");
+    assert_eq!(heights(&css, "<div>").0, 50.0);
+    // Percentages need a parent with a known height.
+    assert_eq!(
+        heights("div{height:50%}", "<div>a").0,
+        heights("", "<div>a").0
+    );
+    let css = "html,body{height:100%} div{height:50%}";
+    assert_eq!(heights(css, "<div>").0, 150.0);
+}
+
+#[test]
+fn places_inline_blocks() {
+    let css = "i{display:inline-block; width:50px; height:20px; background:red} \
+               body{font-size:10px; line-height:10px}";
+    let found = page("<p>a <i></i><i></i> b", css);
+    let boxes = fills(&found);
+    assert_eq!(boxes[1].x, boxes[0].x + 50.0);
+    // An empty box stands on the baseline of the text.
+    assert_eq!(boxes[0].y + 20.0, find(&found, "a ").1);
+    let found = page(&"<i>x</i>".repeat(10), css);
+    assert_eq!(fills(&found)[8].x, 0.0);
+    assert!(fills(&found)[8].y >= 20.0);
+    // Shrinks to its content.
+    let css = "i{display:inline-block; padding:5px; background:red}";
+    let width = fills(&page("<i>abc</i>", css))[0].width;
+    assert!((20.0..60.0).contains(&width), "{width}");
+}
+
+#[test]
+fn keeps_words_together_across_elements() {
+    let found = page("<p style='width:60px'>aaa bbb<b>ccc</b>", "");
+    let (b, c) = (find(&found, "bbb"), find(&found, "ccc"));
+    assert_eq!((b.0, b.1), (0.0, c.1));
+    let found = page("<p style='width:30px'>one-two", "");
+    assert_eq!(find(&found, "two").0, 0.0);
+    let found = page("<p style='width:30px;white-space:nowrap'>one two one", "");
+    assert_eq!(texts(&found).len(), 1);
+    // A very narrow box does not turn into one letter per line.
+    let found = page("<p style='width:5px'>word", "");
+    assert_eq!(texts(&found).len(), 1);
+}
+
+#[test]
+fn draws_behind_inline_elements() {
+    let css = "code{background:red; padding:0 5px; margin:0 3px}";
+    let found = page("a<code>b</code>c", css);
+    let area = fills(&found)[0];
+    assert_eq!(area.x, find(&found, "a").0 + page_width("a") + 3.0);
+    assert_eq!(find(&found, "b").0, area.x + 5.0);
+    assert_eq!(find(&found, "c").0, area.x + area.width + 3.0);
+    // Two lines, two areas.
+    let html = "<p style='width:60px'><code>word word word</code>";
+    assert!(fills(&page(html, css)).len() >= 2);
+}
+
+fn page_width(text: &str) -> f32 {
+    let style = fang_css::Style::initial();
+    Fonts::new().width(crate::flow::font(&style), text)
+}
+
+#[test]
+fn hides_overflow() {
+    let css = "div{overflow:hidden; height:36px; width:50px; line-height:20px} \
+               b{display:block; height:100px; width:100px; background:red}";
+    let found = page("<div>one<br>two<br>three</div><p>next", css);
+    assert_eq!(texts(&found).iter().filter(|text| text.2 < 40.0).count(), 2);
+    let area = fills(&page("<div><b></b></div>", css))[0];
+    assert_eq!((area.width, area.height), (50.0, 36.0));
+    let found = page("<div style='white-space:nowrap'>one two three four", css);
+    assert!(texts(&found)[0].0.len() < 12);
+    // A box that would scroll grows, because there are no scroll bars yet.
+    let found = page("<div style='overflow:auto'>one<br>two<br>three", css);
+    assert_eq!(texts(&found).len(), 3);
+    assert!(found.height >= 60.0);
+}
+
+#[test]
+fn shows_generated_text() {
+    let css = "p::before{content:'>> '} p::after{content:'!'; color:red}";
+    let found = page("<p>a", css);
+    let all: String = texts(&found).iter().map(|item| item.0).collect();
+    assert_eq!(all, ">> a!");
+}
+
+#[test]
+fn aligns_vertically_in_lines() {
+    let found = page(
+        "a<sup>b</sup><sub>c</sub><b style='vertical-align:5px'>d</b>",
+        "",
+    );
+    let y = |text| find(&found, text).1;
+    assert!(y("b") < y("a") && y("c") > y("a"));
+    assert_eq!(y("d"), y("a") - 5.0);
+}
+
+#[test]
+fn marks_lists_by_style() {
+    let markers = |html: &str| {
+        let found = page(html, "ul{list-style:none}");
+        let all = texts(&found);
+        all.iter()
+            .map(|text| text.0.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(markers("<ul><li>a"), ["a"]);
+    assert_eq!(
+        markers("<ol start=27 type=a><li>x<li value=3>y"),
+        ["aa.", "x", "c.", "y"]
+    );
+    assert_eq!(markers("<ol type=I start=1994><li>x"), ["MCMXCIV.", "x"]);
+    assert_eq!(markers("<ol start=2147483647><li><li>").len(), 2);
+}
