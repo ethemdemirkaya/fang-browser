@@ -13,6 +13,10 @@ use url::{Host, Url};
 /// After this time without a connection, another attempt starts next to the first. One
 /// lost packet would otherwise cost whole seconds.
 const NEXT_ATTEMPT: Duration = Duration::from_millis(250);
+/// When everything was tried, more attempts follow at this distance. They notice sooner
+/// than the first ones when a broken line works again.
+const LATE_ATTEMPT: Duration = Duration::from_secs(1);
+const LATE_ATTEMPTS: usize = 10;
 /// Different addresses that are tried.
 const MAX_ADDRESSES: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -255,7 +259,7 @@ fn attempts(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
 /// Starts one attempt after the other and takes the first connection.
 fn race(attempts: &[SocketAddr], cancel: &Cancel, deadline: Instant) -> Result<TcpStream> {
     let (sender, results) = mpsc::channel();
-    let mut waiting = attempts.iter();
+    let mut started = 0;
     let mut running = 0;
     let mut last = Error::Connect("the host has no address".into());
     loop {
@@ -264,7 +268,11 @@ fn race(attempts: &[SocketAddr], cancel: &Cancel, deadline: Instant) -> Result<T
         if left.is_zero() {
             return Err(Error::Timeout);
         }
-        if let Some(address) = waiting.next().copied() {
+        // A server that refuses is not asked again and again.
+        let late = running > 0 && started < attempts.len() + LATE_ATTEMPTS;
+        if let Some(address) = attempts.iter().cycle().nth(started).copied()
+            && (started < attempts.len() || late)
+        {
             let sender = sender.clone();
             // Late winners are closed when nobody takes them from the channel.
             std::thread::Builder::new()
@@ -273,14 +281,15 @@ fn race(attempts: &[SocketAddr], cancel: &Cancel, deadline: Instant) -> Result<T
                 .spawn(move || {
                     let _ = sender.send(TcpStream::connect_timeout(&address, left));
                 })?;
+            started += 1;
             running += 1;
         } else if running == 0 {
             return Err(last);
         }
-        let patience = if waiting.len() > 0 {
-            NEXT_ATTEMPT
-        } else {
-            left
+        let patience = match started {
+            count if count < attempts.len() => NEXT_ATTEMPT,
+            count if count < attempts.len() + LATE_ATTEMPTS => LATE_ATTEMPT,
+            _ => left,
         };
         match results.recv_timeout(patience.min(left)) {
             Ok(Ok(stream)) => return Ok(stream),
@@ -341,6 +350,16 @@ mod tests {
         assert_eq!(found, list(&want));
         assert_eq!(attempts(&list(&["1.1.1.1:1"])).len(), 2);
         assert!(attempts(&[]).is_empty());
+    }
+
+    #[test]
+    fn gives_up_when_nobody_wants_to_talk() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let result = race(&attempts(&[closed.unwrap()]), &Cancel::new(), deadline);
+        assert!(matches!(result, Err(Error::Connect(_))));
+        assert!(Instant::now() + Duration::from_secs(5) < deadline);
+        assert!(race(&[], &Cancel::new(), deadline).is_err());
     }
 
     #[test]
