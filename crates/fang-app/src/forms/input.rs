@@ -1013,6 +1013,7 @@ impl Desk<'_> {
         let mut status = Status {
             wants,
             open: self.forms.popup.is_some() || self.forms.bubble.is_some(),
+            filled: self.forms.controls.is_filled(self.doc),
             ..Status::default()
         };
         let Some((x, y)) = pointer else { return status };

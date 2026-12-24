@@ -157,6 +157,28 @@ fn assert_nothing_kept(dir: &TempDir, secret: &str) {
 }
 
 #[test]
+fn knows_whether_something_was_entered() {
+    let (site, _) = server("<input name=a value=old autofocus><button type=button>x</button>");
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    let has_input = |browser: &Browser| {
+        let loaded = browser.app.tabs.current().loaded.as_ref();
+        loaded.unwrap().has_input()
+    };
+    browser.click_row(0);
+    browser.click_row(1);
+    assert!(!has_input(&browser));
+    browser.click_row(0);
+    // Before the page could answer, the text counts already.
+    browser.app.commit_text("n");
+    assert!(has_input(&browser));
+    browser.settle();
+    assert!(has_input(&browser));
+    browser.press(NONE, "Backspace");
+    assert!(!has_input(&browser));
+}
+
+#[test]
 fn searches_with_the_address() {
     let (dir, form) = (
         TempDir::new(),

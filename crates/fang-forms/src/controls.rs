@@ -158,6 +158,17 @@ impl Controls {
         self.0.entry(id).or_default().files = files;
     }
 
+    /// Whether something was entered that would be lost with the page.
+    pub fn is_filled(&self, doc: &Document) -> bool {
+        self.0.iter().any(|(id, state)| {
+            let text = state.text.as_ref();
+            state.checked.is_some()
+                || state.chosen.is_some()
+                || !state.files.is_empty()
+                || text.is_some_and(|editor| editor.text() != Self::written(doc, *id))
+        })
+    }
+
     /// Puts all controls of a form back to what the document says.
     pub fn reset(&mut self, doc: &Document, form: NodeId) {
         for id in members(doc, form) {

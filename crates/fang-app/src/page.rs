@@ -767,6 +767,9 @@ pub struct Loaded {
     wishes: Wishes,
     /// The page knows that keys go to it.
     active: bool,
+    /// The page was used, and has not told yet whether something was entered. The number is
+    /// that of the answer which will tell.
+    used: Option<Option<u32>>,
     /// The files that the person chose on this page. The page only knows their numbers.
     pub files: Vec<PathBuf>,
     /// There are new pixels, or something else is new. Kept until the window asks.
@@ -854,6 +857,7 @@ impl Loaded {
             posted: state.posted,
             wishes: Wishes::default(),
             active: true,
+            used: None,
             files: Vec::new(),
             painted: true,
             changed: true,
@@ -878,6 +882,7 @@ impl Loaded {
             posted: true,
             wishes: Wishes::default(),
             active: true,
+            used: None,
             files: Vec::new(),
             painted: true,
             changed: true,
@@ -901,8 +906,18 @@ impl Loaded {
         if let Some(side) = &mut self.side {
             // It may look different now.
             side.sent = None;
+            if !matches!(input, Input::Active(_) | Input::Wheel { .. }) {
+                self.used = Some(None);
+            }
             let _ = side.send.send(ToPage::Input(input));
         }
+    }
+
+    /// Whether the person entered something that would be lost with the page. It is also `true`
+    /// as long as the page has not told. Tabs with it should not be unloaded.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_input(&self) -> bool {
+        self.status.filled || self.used.is_some()
     }
 
     /// Whether keys go to the page.
@@ -953,6 +968,9 @@ impl Loaded {
             self.icon = Some(icon);
         }
         side.answered = state.answered;
+        if self.used == Some(Some(state.answered)) {
+            self.used = None;
+        }
         self.painted |= std::mem::take(&mut state.painted);
         if std::mem::take(&mut state.changed) {
             side.sent = None;
@@ -1008,6 +1026,9 @@ impl Loaded {
                 if side.ask(look, size).is_none() {
                     side.owner.0.fail(Problem::Crashed);
                     continue;
+                }
+                if self.used == Some(None) {
+                    self.used = Some(Some(side.asked));
                 }
             }
             let left = end.saturating_duration_since(Instant::now());

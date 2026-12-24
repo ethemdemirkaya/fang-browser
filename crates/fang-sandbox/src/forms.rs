@@ -132,6 +132,8 @@ pub struct Status {
     /// What is under the pointer can be scrolled up and down on its own.
     pub up: bool,
     pub down: bool,
+    /// The person entered something that would be lost with the page.
+    pub filled: bool,
 }
 
 /// A form that wants to be sent. The browser process builds the request itself, so a page
@@ -297,7 +299,7 @@ impl Status {
             Wants::Arrows => 2,
             Wants::Text => 3,
         });
-        for flag in [self.open, self.text, self.up, self.down] {
+        for flag in [self.open, self.text, self.up, self.down, self.filled] {
             out.u8(flag.into());
         }
     }
@@ -315,6 +317,7 @@ impl Status {
             text: from.bool()?,
             up: from.bool()?,
             down: from.bool()?,
+            filled: from.bool()?,
         })
     }
 }
