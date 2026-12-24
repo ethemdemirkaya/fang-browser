@@ -23,3 +23,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The parser tests read megabytes of hostile input. Debug checks stay on.
+[profile.dev.package.fang-dom]
+opt-level = 2
+[profile.dev.package.fang-html]
+opt-level = 2
