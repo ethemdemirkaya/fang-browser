@@ -714,7 +714,12 @@ impl<'a> Flow<'a> {
         self.commit();
         let inner = std::mem::replace(&mut self.cx, outer);
 
-        let natural = inner.y.max(inner.floats.bottom()) - top;
+        let mut natural = inner.y.max(inner.floats.bottom()) - top;
+        if elem.overflow() == Overflow::Scroll {
+            // Also room for content that sticks out of the boxes inside.
+            let inside = &self.page.items[fills + fill_count(style)..];
+            natural = natural.max(bottom(inside) - top);
+        }
         let content = match (definite, own) {
             (Some(height), _) if elem.overflow() == Overflow::Scroll => height.max(natural),
             (Some(height), _) => height,

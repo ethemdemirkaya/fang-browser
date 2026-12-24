@@ -4,6 +4,7 @@ nav, ol, optgroup, option, p, pre, search, section, summary, ul { display: block
 area, base, datalist, head, link, meta, noembed, noframes, param, script, style, template, title,
 select, textarea, svg, iframe, audio, video, canvas, object, dialog:not([open]),
 input[type=hidden], [hidden] { display: none }
+details:not([open]) > :not(summary) { display: none }
 li { display: list-item }
 table { display: table; box-sizing: border-box; border-spacing: 2px }
 thead { display: table-header-group; vertical-align: middle }

@@ -799,3 +799,18 @@ fn keeps_words_that_fit_exactly() {
         find(&page(&html, ""), word);
     }
 }
+
+#[test]
+fn scrolling_boxes_make_room_for_everything() {
+    let css = "div{overflow:auto; max-height:50px} p{margin:0; max-height:10px}";
+    let found = page("<div><p>a<br>b<br>c<br>d</p></div>next", css);
+    assert!(find(&found, "next").1 > find(&found, "d").1);
+}
+
+#[test]
+fn closed_details_show_only_the_summary() {
+    let html = "<details><summary>a</summary><p>b</p></details>";
+    assert_eq!(texts(&page(html, "")).len(), 1);
+    let html = html.replace("<details>", "<details open>");
+    assert_eq!(texts(&page(&html, "")).len(), 2);
+}
