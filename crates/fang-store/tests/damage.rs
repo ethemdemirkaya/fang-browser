@@ -71,6 +71,7 @@ fn deleted_data_is_gone_from_the_disk() {
         history: true,
         downloads: true,
         sites: true,
+        cookies: true,
     };
     store.clear(all, 0..9000).unwrap();
     for text in ["sekret", "Sekret"] {

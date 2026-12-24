@@ -1,5 +1,5 @@
 //! Everything a profile remembers, in one SQLite file: history, bookmarks, settings, session,
-//! downloads and choices per site.
+//! downloads, cookies and choices per site.
 //!
 //! Passwords do not belong here. Addresses are stored without a user name and password.
 //!
@@ -15,6 +15,7 @@
 //! encryption helps against that.
 
 mod bookmarks;
+mod cookies;
 mod downloads;
 mod fold;
 mod history;
@@ -27,6 +28,7 @@ mod sites;
 mod suggest;
 
 pub use bookmarks::{Bookmark, Folder, OTHER, TOOLBAR};
+pub use cookies::{Cookie, SameSite};
 pub use downloads::{Download, DownloadState, NewDownload};
 pub use fold::fold;
 pub use history::Visit;
@@ -159,6 +161,7 @@ pub struct Clear {
     pub downloads: bool,
     /// Permissions, settings and zoom of sites.
     pub sites: bool,
+    pub cookies: bool,
 }
 
 impl Store {
@@ -280,6 +283,9 @@ impl Store {
                 "DELETE FROM sites WHERE changed >= ?1 AND changed < ?2",
                 (range.start, range.end),
             )?;
+        }
+        if what.cookies {
+            cookies::delete_range(&change, &range)?;
         }
         change.commit()?;
         if let Some(dir) = &self.dir {

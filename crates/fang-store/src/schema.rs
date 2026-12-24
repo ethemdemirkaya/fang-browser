@@ -87,6 +87,21 @@ const MIGRATIONS: &[&str] = &["
         changed INTEGER NOT NULL,
         PRIMARY KEY (site, name)
     ) STRICT, WITHOUT ROWID;
+", "
+    CREATE TABLE cookies (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        value TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        host_only INTEGER NOT NULL,
+        path TEXT NOT NULL,
+        secure INTEGER NOT NULL,
+        http_only INTEGER NOT NULL,
+        same_site INTEGER NOT NULL,
+        expires INTEGER NOT NULL,
+        created INTEGER NOT NULL,
+        partition TEXT
+    ) STRICT;
 "];
 
 /// The version of the file, or an error if it is newer than this program.

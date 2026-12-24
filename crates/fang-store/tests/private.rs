@@ -55,6 +55,7 @@ fn private_store_never_writes_to_disk() {
         history: true,
         downloads: true,
         sites: true,
+        cookies: true,
     };
     store.clear(all, 0..i64::MAX).unwrap();
     assert!(store.reset().unwrap().store.is_private());
