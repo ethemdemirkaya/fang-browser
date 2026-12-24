@@ -4,12 +4,20 @@ use crate::flow::{Elem, Flow, Kind};
 use fang_css::{Bidi, Case, Display, Float, Lang, Style, Styles};
 use fang_dom::{Document, NodeData, NodeId};
 use fang_text::bidi;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Texts that look different than written, because of `text-transform`.
 pub(crate) type Texts = HashMap<(NodeId, Kind), String>;
-/// End and level of the parts of a text. A box in a line has a single part.
-pub(crate) type Levels = HashMap<(NodeId, Kind), Vec<(usize, u8)>>;
+/// The direction of texts and of boxes in a line.
+#[derive(Default)]
+pub(crate) struct Levels {
+    /// End and level of the parts of a text. A box has a single part. Whatever is missing
+    /// here has the direction of its block.
+    runs: HashMap<(NodeId, Kind), Vec<(usize, u8)>>,
+    /// Elements with anything from right to left inside.
+    special: HashSet<NodeId>,
+}
 
 /// Applies `text-transform` to all texts of a page.
 pub(crate) fn transform(doc: &Document, styles: &Styles) -> Texts {
@@ -82,13 +90,21 @@ fn change_case(text: &str, case: Case, lang: Lang) -> String {
     out
 }
 
+/// A text, a line of it, or a box.
+struct Part {
+    /// Place in the paragraph.
+    range: Range<usize>,
+    key: (NodeId, Kind),
+    /// Where the line starts in its text.
+    start: usize,
+}
+
 /// Text of neighbouring inline elements, which decide together about the direction.
 struct Paragraph {
     /// Of the block around it. `None` lets the first letter decide.
     rtl: Option<bool>,
     text: String,
-    /// Where each text or box starts here, and its length.
-    parts: Vec<(usize, usize, (NodeId, Kind))>,
+    parts: Vec<Part>,
     /// Marks of the elements that are open, and those that close them again.
     open: Vec<(&'static str, &'static str)>,
 }
@@ -103,19 +119,32 @@ impl Paragraph {
         }
     }
 
-    fn add(&mut self, key: (NodeId, Kind), text: &str) {
-        self.parts.push((self.text.len(), text.len(), key));
+    fn add(&mut self, key: (NodeId, Kind), start: usize, text: &str) {
+        let from = self.text.len();
         self.text.push_str(text);
+        self.parts.push(Part {
+            range: from..self.text.len(),
+            key,
+            start,
+        });
     }
 
     fn finish(&mut self, levels: &mut Levels) {
-        let found = bidi::levels(&self.text, self.rtl);
-        for (start, length, key) in self.parts.drain(..) {
-            let part = &found[start..start + length];
-            let runs = levels.entry(key).or_default();
-            // A text with several lines comes here once per line.
-            let mut end = runs.last().map_or(0, |last| last.0);
-            for run in part.chunk_by(|a, b| a == b) {
+        // Most paragraphs go from left to right, even on pages that quote other scripts.
+        let found = if self.rtl == Some(false) && !bidi::has_rtl(&self.text) {
+            self.parts.clear();
+            Vec::new()
+        } else {
+            bidi::levels(&self.text, self.rtl)
+        };
+        for part in self.parts.drain(..) {
+            let runs = levels.runs.entry(part.key).or_default();
+            let mut end = part.start;
+            if runs.last().map_or(0, |last| last.0) < end {
+                // Lines before this one were left out.
+                runs.push((end, 0));
+            }
+            for run in found[part.range].chunk_by(|a, b| a == b) {
                 end += run.len();
                 match runs.last_mut() {
                     Some(last) if last.1 == run[0] => last.0 = end,
@@ -164,10 +193,21 @@ impl<'a> Flow<'a> {
             }
             _ => false,
         };
-        if !doc.ids().any(needed) {
+        // With everything around them, so that the other blocks can be skipped.
+        let mut special = HashSet::new();
+        for id in doc.ids().filter(|id| needed(*id)) {
+            let mut around = Some(id);
+            while let Some(id) = around.filter(|id| special.insert(*id)) {
+                around = doc.parent(id);
+            }
+        }
+        if special.is_empty() {
             return None;
         }
-        let mut levels = Levels::new();
+        let mut levels = Levels {
+            special,
+            ..Levels::default()
+        };
         for root in roots {
             self.block_levels(*root, &mut levels);
         }
@@ -175,6 +215,9 @@ impl<'a> Flow<'a> {
     }
 
     fn block_levels(&self, elem: Elem<'a>, levels: &mut Levels) {
+        if !levels.special.contains(&elem.id) {
+            return;
+        }
         let mut paragraph = Paragraph::new(elem.line_style());
         self.inline_levels(elem, &mut paragraph, levels);
         paragraph.finish(levels);
@@ -183,16 +226,18 @@ impl<'a> Flow<'a> {
     fn inline_levels(&self, elem: Elem<'a>, paragraph: &mut Paragraph, levels: &mut Levels) {
         let own = self.alt(elem).map(|alt| (alt, elem.style));
         if let Some((text, style)) = own.or(elem.text) {
-            for (at, line) in text.split_inclusive('\n').enumerate() {
-                if style.white_space.keeps_lines() {
-                    if at > 0 {
-                        paragraph.finish(levels);
-                    }
-                    paragraph.add((elem.id, elem.kind), line);
-                } else {
-                    // Here, the end of a line is only a space.
-                    paragraph.add((elem.id, elem.kind), &line.replace('\n', " "));
+            let key = (elem.id, elem.kind);
+            if !style.white_space.keeps_lines() {
+                // Here, the end of a line is only a space.
+                return paragraph.add(key, 0, &text.replace('\n', " "));
+            }
+            let mut start = 0;
+            for line in text.split_inclusive('\n') {
+                if start > 0 {
+                    paragraph.finish(levels);
                 }
+                paragraph.add(key, start, line);
+                start += line.len();
             }
             return;
         }
@@ -208,7 +253,7 @@ impl<'a> Flow<'a> {
                 || style.display.is_inline() && style.display != Display::Inline
             {
                 // Counts like a symbol.
-                paragraph.add((kid.id, kid.kind), "\u{fffc}");
+                paragraph.add((kid.id, kid.kind), 0, "\u{fffc}");
                 self.block_levels(kid, levels);
             } else if style.display == Display::Inline {
                 let marks = marks(style);
@@ -231,8 +276,8 @@ impl<'a> Flow<'a> {
     /// Remembers where the letters of a text are, for [`Flow::level_at`].
     pub fn enter_text(&mut self, elem: Elem<'a>, text: &'a str) {
         if let Some(levels) = &self.levels {
-            let runs = levels.get(&(elem.id, elem.kind));
-            self.current = (text, runs.map_or(&[][..], Vec::as_slice).into());
+            let runs = levels.runs.get(&(elem.id, elem.kind));
+            self.current = (text, runs.cloned().unwrap_or_default());
         }
     }
 
@@ -245,9 +290,8 @@ impl<'a> Flow<'a> {
         let (text, runs) = &self.current;
         let at = (part.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
         let next = runs.partition_point(|run| run.0 <= at);
-        match runs.get(next).or(runs.last()) {
-            Some((end, level)) if *end > at => (*level, part.floor_char_boundary(end - at).max(1)),
-            Some((_, level)) => (*level, part.len()),
+        match runs.get(next) {
+            Some((end, level)) => (*level, part.floor_char_boundary(end - at).max(1)),
             None => (self.base_level(), part.len()),
         }
     }
@@ -257,7 +301,7 @@ impl<'a> Flow<'a> {
         let runs = self
             .levels
             .as_ref()
-            .and_then(|levels| levels.get(&(elem.id, elem.kind)));
+            .and_then(|levels| levels.runs.get(&(elem.id, elem.kind)));
         runs.and_then(|runs| runs.first())
             .map_or(self.base_level(), |run| run.1)
     }
@@ -270,6 +314,22 @@ impl<'a> Flow<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembers_only_what_is_special() {
+        let key = (Document::new().root(), Kind::Text);
+        let mut levels = Levels::default();
+        let mut paragraph = Paragraph::new(&Style::initial());
+        for (start, line) in [(0, "abc\n"), (4, "a אב"), (10, "d\n")] {
+            paragraph.add(key, start, line);
+            paragraph.finish(&mut levels);
+        }
+        assert_eq!(levels.runs[&key], [(6, 0), (10, 1)]);
+        paragraph.rtl = Some(true);
+        paragraph.add(key, 12, "x");
+        paragraph.finish(&mut levels);
+        assert_eq!(levels.runs[&key], [(6, 0), (10, 1), (12, 0), (13, 2)]);
+    }
 
     #[test]
     fn changes_letters_by_language() {

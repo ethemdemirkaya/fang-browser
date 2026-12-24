@@ -177,6 +177,13 @@ impl Fonts {
         fits
     }
 
+    /// Closes the fonts if there are many of them. Some pages have a few words in every script
+    /// of the world, and after layout most of them are never seen again. Those that are
+    /// visible open their fonts quickly.
+    pub fn release(&self) {
+        self.engine.borrow_mut().shaper.release();
+    }
+
     pub fn metrics(&self, font: Font) -> Metrics {
         let shaper = &mut self.engine.borrow_mut().shaper;
         let (ascent, descent, gap) = shaper.line(font, self.web.as_ref());

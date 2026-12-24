@@ -114,6 +114,11 @@ fn normal(name: &str) -> String {
     words.join(" ").to_lowercase().replace(',', "")
 }
 
+/// Languages with letters of their own shape in common fonts, or with special capital letters.
+/// Others look the same without a language, and then more elements can share a style.
+const SPECIAL: &str = "ar as az ba be bg bn ca ckb crh cs el fa ga gl gn he hi ja kk km kn ko ks ku lt \
+    lv mk ml mn mo mr mt ne nl or pa pl ps ro sa sd sk sr sv ta te th tr tt ug uk ur vi yi zh";
+
 /// Language of a text, as far as it matters for fonts and capital letters. Up to three
 /// letters with five bits each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -142,7 +147,7 @@ impl Lang {
         let text = text.trim().to_ascii_lowercase();
         let mut parts = text.split(['-', '_']);
         let first = parts.next().unwrap_or("");
-        if !(2..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_lowercase()) {
+        if !SPECIAL.split(' ').any(|known| known == first) {
             return Self::NONE;
         }
         let lang = Self::new(first.as_bytes());
@@ -163,6 +168,11 @@ impl Lang {
             .filter(|letter| *letter > 0)
             .map(|letter| char::from(letter + b'a' - 1))
             .collect()
+    }
+
+    /// Different for every language.
+    pub fn number(self) -> u16 {
+        self.0
     }
 
     /// Turkish and Azerbaijani have an i with a dot and an ı without one.
@@ -333,6 +343,7 @@ mod tests {
         assert_eq!(Lang::parse("zh-CN"), Lang::CHINESE);
         assert_eq!(Lang::parse("ckb").tag(), "ckb");
         assert_eq!(Lang::parse("ja").tag(), "ja");
+        assert_eq!(Lang::parse("fr"), Lang::NONE);
         for bad in ["", "x", "türk", "i-klingon", "abcd"] {
             assert_eq!(Lang::parse(bad), Lang::NONE, "{bad}");
         }

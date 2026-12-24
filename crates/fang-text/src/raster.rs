@@ -1,7 +1,7 @@
 //! Turns glyphs into pixels and remembers them for a while.
 
 use crate::color;
-use crate::face::Face;
+use crate::face::{Face, FaceStyle};
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use fang_css::Color;
 use read_fonts::model::glyph::outline::{DrawMemory, DrawOptions, PathSink};
@@ -47,7 +47,7 @@ impl Bitmap {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
-    face: u32,
+    face: (u32, FaceStyle),
     glyph: u32,
     /// In 1/64 pixels.
     size: u32,

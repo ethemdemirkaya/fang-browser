@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Opened files that are kept ready.
-const MAX_FILES: usize = 64;
+/// Families whose files are remembered.
+const MAX_FAMILIES: usize = 64;
+/// Fonts that stay open after layout. Each one takes up to 100 KB.
+const MAX_FACES: usize = 12;
 
 /// The most used fonts, so that most pages need no look at the list of all fonts:
 /// family, weight, italic, file.
@@ -99,12 +101,20 @@ pub(crate) fn distance(
     (italic != slanted, group, far)
 }
 
+/// A font file that was opened at least once.
+struct File {
+    name: Box<str>,
+    index: u32,
+    id: u32,
+    source: Option<Source>,
+}
+
 pub(crate) struct Installed {
     folder: PathBuf,
     /// Lower case name and file of every font, one per line, read when it is first needed.
     list: Option<String>,
     families: Vec<(Box<str>, Rc<[Variant]>)>,
-    files: Vec<(Box<str>, u32, Source)>,
+    files: Vec<File>,
     faces: Vec<Rc<Face>>,
 }
 
@@ -172,21 +182,43 @@ impl Installed {
         face
     }
 
-    /// Closes fonts that nobody uses any more.
+    /// Forgets fonts that nobody uses any more.
     pub fn clean(&mut self) {
         self.faces.retain(|face| Rc::strong_count(face) > 1);
-        if self.files.len() > MAX_FILES {
-            self.files.clear();
-        }
+    }
+
+    pub fn has_many_faces(&self) -> bool {
+        self.faces.len() > MAX_FACES
+    }
+
+    /// Closes all files.
+    pub fn close(&mut self) {
+        self.faces = Vec::new();
+        self.files.iter_mut().for_each(|file| file.source = None);
     }
 
     fn open(&mut self, file: &str, index: u32) -> Option<Source> {
-        let open = |entry: &&(Box<str>, u32, Source)| &*entry.0 == file && entry.1 == index;
-        if let Some((_, _, source)) = self.files.iter().find(open) {
+        let is_it = |known: &&mut File| &*known.name == file && known.index == index;
+        let known = self.files.iter_mut().find(is_it);
+        if let Some(File {
+            source: Some(source),
+            ..
+        }) = &known
+        {
             return Some(source.clone());
         }
-        let source = map(&self.folder.join(file), index)?;
-        self.files.push((file.into(), index, source.clone()));
+        let mut source = map(&self.folder.join(file), index)?;
+        if let Some(known) = known {
+            source.id = known.id;
+            known.source = Some(source.clone());
+        } else {
+            self.files.push(File {
+                name: file.into(),
+                index,
+                id: source.id,
+                source: Some(source.clone()),
+            });
+        }
         Some(source)
     }
 
@@ -221,7 +253,7 @@ impl Installed {
             })
         };
         let found: Rc<[Variant]> = wanted.into_iter().filter_map(variant).collect();
-        if self.families.len() >= MAX_FILES {
+        if self.families.len() >= MAX_FAMILIES {
             self.families.clear();
         }
         self.families.push((family.into(), found.clone()));
@@ -329,7 +361,10 @@ mod tests {
         assert!(fonts.full_name("arial").is_some());
         assert!(fonts.full_name("arial regular").is_some());
         assert!(fonts.full_name("arial nonsense").is_none());
-        drop(regular);
+        fonts.close();
+        let again = fonts.find("arial", 400, false).unwrap();
+        assert!(!Rc::ptr_eq(&regular, &again) && regular.id == again.id);
+        drop(again);
         fonts.clean();
         assert!(fonts.faces.is_empty());
     }

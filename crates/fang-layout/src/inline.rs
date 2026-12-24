@@ -357,14 +357,24 @@ impl<'a> Flow<'a> {
 
     /// Text that is only broken in an emergency.
     fn part(&mut self, text: &'a str, style: &'a Style) {
-        let width = self.text_width(text, style);
+        let (level, length) = self.level_at(text);
+        let single = length == text.len();
+        let width = if single {
+            self.fonts.width(leveled(style, level), text)
+        } else {
+            self.text_width(text, style)
+        };
         if style.white_space.wraps() && width > self.cx.width + SLACK {
             let wide = width > self.window.width && self.cx.width >= MIN_CUT * style.font_size;
             if wide || style.text().overflow_wrap != OverflowWrap::Normal {
                 return self.long_word(text, style);
             }
         }
-        self.leveled(text, style);
+        if !single {
+            self.leveled(text, style);
+        } else if !text.is_empty() {
+            self.push(Part::Text(text), width, level, style);
+        }
     }
 
     /// Adds text whose parts can have different directions.

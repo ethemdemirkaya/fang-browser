@@ -12,7 +12,6 @@ use fang_css::{
 use fang_dom::{Document, NodeData, NodeId};
 use fang_text::{Font, Fonts};
 use std::collections::HashMap;
-use std::rc::Rc;
 
 /// Deeper tables, flex boxes and similar are laid out as plain blocks. They need much more
 /// stack space than blocks, and hostile pages nest them as deep as the parser allows.
@@ -150,7 +149,7 @@ pub(crate) struct Flow<'a> {
     /// Direction of the texts, if any of them runs from right to left.
     pub levels: Option<Levels>,
     /// The text that is laid out now, with its levels.
-    pub current: (&'a str, Rc<[(usize, u8)]>),
+    pub current: (&'a str, Vec<(usize, u8)>),
     pub window: Rect,
     pub page: Page,
     pub cx: Context<'a>,
@@ -187,7 +186,7 @@ pub(crate) fn run(
         images,
         texts: &texts,
         levels: None,
-        current: ("", Rc::default()),
+        current: ("", Vec::new()),
         window,
         page: Page {
             height: 0.0,
@@ -218,6 +217,7 @@ pub(crate) fn run(
     sort_items(&mut page.items, flow.layers);
     page.height = bottom(&page.items).max(height);
     page.links.shrink_to_fit();
+    fonts.release();
     page
 }
 

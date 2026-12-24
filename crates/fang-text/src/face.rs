@@ -21,7 +21,7 @@ pub(crate) fn unique() -> u32 {
 /// An opened font file.
 #[derive(Clone)]
 pub(crate) struct Source {
-    id: u32,
+    pub id: u32,
     pub font: Font,
     /// Lightest and boldest weight it can show.
     pub weight: (u16, u16),
@@ -29,7 +29,7 @@ pub(crate) struct Source {
 }
 
 /// Which weight a variable font is set to, and what must be imitated.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FaceStyle {
     weight: u16,
     bold: bool,
@@ -72,9 +72,9 @@ impl Source {
 type PlanKey = (Option<Script>, bool, fang_css::Lang, bool);
 
 pub(crate) struct Face {
-    pub id: u32,
-    source: u32,
-    style: FaceStyle,
+    /// Number of the font file, and how it is used. The same after the file was closed and
+    /// opened again.
+    pub id: (u32, FaceStyle),
     pub font: Font,
     /// Some glyphs may have several colours.
     pub has_color: bool,
@@ -90,9 +90,7 @@ impl Face {
             source.font.clone()
         };
         Self {
-            id: unique(),
-            source: source.id,
-            style,
+            id: (source.id, style),
             has_color: !font.color_glyphs().is_empty(),
             font,
             plans: RefCell::default(),
@@ -100,17 +98,17 @@ impl Face {
     }
 
     pub fn is(&self, source: &Source, style: FaceStyle) -> bool {
-        self.source == source.id && self.style == style
+        self.id == (source.id, style)
     }
 
     /// The font has no bold style, so its letters must be thickened.
     pub fn bold(&self) -> bool {
-        self.style.bold
+        self.id.1.bold
     }
 
     /// The font has no italic style, so its letters must be slanted.
     pub fn slanted(&self) -> bool {
-        self.style.slanted
+        self.id.1.slanted
     }
 
     pub fn glyph(&self, char: char) -> Option<GlyphId> {

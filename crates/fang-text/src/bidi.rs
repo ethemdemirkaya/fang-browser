@@ -2,12 +2,12 @@
 
 use unicode_bidi::{BidiInfo, Level};
 
-/// Whether a text has letters that are written from right to left, or marks that change the
+/// Whether a text has letters that are written from right to left, or marks for that
 /// direction. Most pages have none and need no further work.
 pub fn has_rtl(text: &str) -> bool {
     text.contains(|char| {
-        matches!(char, '\u{590}'..='\u{8ff}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
+        matches!(char, '\u{590}'..='\u{8ff}' | '\u{200f}' | '\u{202b}' | '\u{202e}'
+            | '\u{2067}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
             | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
     })
 }

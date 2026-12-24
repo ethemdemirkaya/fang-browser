@@ -79,6 +79,13 @@ impl Stack {
         }
     }
 
+    /// Lets go of the fonts. They are found again when they are needed.
+    pub fn release(&mut self) {
+        self.next = 0;
+        self.entries = Vec::new();
+        self.fallback = Vec::new();
+    }
+
     /// Looks up the next name. Returns whether there was one.
     fn extend(&mut self, web: Option<&WebFonts>, installed: &mut Installed) -> bool {
         let names = self.names.clone();

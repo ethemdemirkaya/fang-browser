@@ -10,7 +10,6 @@ use fang_css::Lang;
 use harfrust::{Buffer, Direction, Language, Script, ShapeOptions, ShaperFont, shape, unicode};
 use icu_properties::CodePointSetData;
 use icu_properties::props::{EmojiPresentation, GraphemeExtend};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,7 +19,10 @@ use std::sync::Arc;
 const MAX_WORD: usize = 256;
 /// Pages use a few different styles, so there are rarely more than ten.
 const MAX_STACKS: usize = 64;
-const WIDTHS: usize = 8192;
+/// Long articles have about ten thousand different words.
+const WIDTHS: usize = 4096;
+/// Words with the same place, the newest one first.
+type Known = [(u32, f32); 4];
 
 /// Lengths are in em.
 pub(crate) struct Glyph {
@@ -56,7 +58,7 @@ pub(crate) struct Shaper {
     pub installed: Installed,
     stacks: Vec<Stack>,
     /// Hash and width in em of words that were measured before.
-    widths: Box<[(u32, f32)]>,
+    widths: Box<[Known; WIDTHS]>,
     pub shaped: Shaped,
     buffer: Buffer,
 }
@@ -69,7 +71,7 @@ impl Shaper {
         Self {
             installed: Installed::new(),
             stacks: Vec::new(),
-            widths: vec![(0, 0.0); WIDTHS].into(),
+            widths: Box::new([Known::default(); WIDTHS]),
             shaped: Shaped::default(),
             buffer: Buffer::new(),
         }
@@ -87,6 +89,15 @@ impl Shaper {
         self.installed.clean();
         self.stacks.push(Stack::new(font, web));
         self.stacks.len() - 1
+    }
+
+    /// See [`crate::Fonts::release`]. Known widths stay.
+    pub fn release(&mut self) {
+        if self.installed.has_many_faces() {
+            self.shaped = Shaped::default();
+            self.stacks.iter_mut().for_each(Stack::release);
+            self.installed.close();
+        }
     }
 
     /// Ascent, descent and line gap in em.
@@ -111,17 +122,18 @@ impl Shaper {
             self.shape(font, stack, word, web);
             return self.shaped.width() + font.word_space(word);
         }
-        let mut hasher = DefaultHasher::new();
-        (self.stacks[stack].id, font.lang, font.rtl, word).hash(&mut hasher);
-        let hash = hasher.finish();
+        let kind = u32::from(font.lang.number()) << 1 | u32::from(font.rtl);
+        let hash = hash(self.stacks[stack].id, kind, word);
         let (at, tag) = (hash as usize % WIDTHS, (hash >> 32) as u32 | 1);
-        let width = match self.widths[at] {
-            (known, width) if known == tag => width,
-            _ => {
+        let known = self.widths[at].iter().find(|known| known.0 == tag);
+        let width = match known {
+            Some((_, width)) => *width,
+            None => {
                 self.shape(font, stack, word, web);
                 let width = self.shaped.width();
-                // The id changes if a font was asked for and found in the meantime.
-                self.widths[at] = (tag, width);
+                let known = &mut self.widths[at];
+                known.rotate_right(1);
+                known[0] = (tag, width);
                 width
             }
         };
@@ -296,6 +308,25 @@ impl Shaped {
     fn width(&self) -> f32 {
         self.glyphs.iter().map(|glyph| glyph.advance).sum()
     }
+}
+
+/// Much faster than the hashes of the standard library. A page that makes collisions only
+/// spoils its own text.
+fn hash(stack: u32, kind: u32, word: &str) -> u64 {
+    let mix = |hash: u64, part: u64| {
+        let product = u128::from(hash ^ part) * 0x9e37_79b9_7f4a_7c15;
+        product as u64 ^ (product >> 64) as u64
+    };
+    let start = u64::from(stack) << 32 | u64::from(kind);
+    let (parts, rest) = word.as_bytes().as_chunks();
+    let hash = parts
+        .iter()
+        .fold(mix(start, word.len() as u64), |hash, part| {
+            mix(hash, u64::from_le_bytes(*part))
+        });
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    mix(hash, u64::from_le_bytes(last))
 }
 
 /// Takes a word or a single space from one end of the text.
