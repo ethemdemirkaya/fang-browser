@@ -262,12 +262,54 @@ fn wants_animations() -> bool {
     on != 0
 }
 
+/// The length of a picture if Windows does not tell, and the longest wait for the next one.
+const FRAME: Duration = Duration::from_millis(16);
+const MAX_FRAME: Duration = Duration::from_millis(50);
+
 /// Waits until the screen shows the next picture, so that movement is even on every screen.
+/// `DwmFlush` would do the same, but on a busy computer it sometimes takes very long, and
+/// the window is frozen until then.
 pub fn wait_for_screen() {
-    // SAFETY: has no arguments.
-    if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-        std::thread::sleep(Duration::from_millis(16));
+    std::thread::sleep(next_picture().unwrap_or(FRAME));
+}
+
+fn next_picture() -> Option<Duration> {
+    use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    // SAFETY: the structure and the numbers are plain data, for which zero is valid, and the
+    // calls only write to them. Without a window, the first one is about the whole screen.
+    let (known, info, now, second) = unsafe {
+        let mut info: DWM_TIMING_INFO = std::mem::zeroed();
+        info.cbSize = size_of::<DWM_TIMING_INFO>() as u32;
+        let known = DwmGetCompositionTimingInfo(std::ptr::null_mut(), &raw mut info) >= 0;
+        let (mut now, mut second) = (0, 0);
+        QueryPerformanceCounter(&raw mut now);
+        QueryPerformanceFrequency(&raw mut second);
+        (known, info, now, second)
+    };
+    let (period, last) = (info.qpcRefreshPeriod, info.qpcVBlank);
+    if !known {
+        return None;
     }
+    until_next(now.try_into().ok()?, last, period, second.try_into().ok()?)
+}
+
+/// The time from `now` to the next picture, if there was one at `last` and there is one every
+/// `period`. `last` can also be in the future. A second has `second` ticks.
+fn until_next(now: u64, last: u64, period: u64, second: u64) -> Option<Duration> {
+    if period == 0 || second == 0 {
+        return None;
+    }
+    let left = if last > now {
+        // Zero would mean two pictures at once.
+        (last - now - 1) % period + 1
+    } else {
+        period - (now - last) % period
+    };
+    let left = Duration::try_from_secs_f64(left as f64 / second as f64).ok()?;
+    Some(left.min(MAX_FRAME))
 }
 
 impl App {
@@ -535,5 +577,27 @@ impl App {
             self.motion.scroll = Some(scroll);
         }
         moving
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_for_the_next_picture() {
+        let wait = |now, last, period| until_next(now, last, period, 1000);
+        let ms = |ms| Some(Duration::from_millis(ms));
+        assert_eq!(wait(105, 100, 16), ms(11));
+        // The last one that is known can be long ago, or still to come.
+        assert_eq!(wait(100 + 16 * 50 + 1, 100, 16), ms(15));
+        assert_eq!(wait(100, 107, 16), ms(7));
+        assert_eq!(wait(100, 100 + 16 * 3, 16), ms(16));
+        assert_eq!(wait(100, 100, 16), ms(16));
+        // Never long, and never nothing, whatever Windows says.
+        assert_eq!(wait(0, u64::MAX, u64::MAX), Some(MAX_FRAME));
+        assert_eq!(wait(5, 0, 0), None);
+        assert_eq!(until_next(5, 0, 10, 0), None);
+        assert!(next_picture().is_none_or(|time| time > Duration::ZERO && time <= MAX_FRAME));
     }
 }
