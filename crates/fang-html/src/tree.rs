@@ -82,10 +82,8 @@ pub fn parse(input: &str) -> Document {
 }
 
 fn element(name: &str, attrs: Vec<(Box<str>, Box<str>)>) -> NodeData {
-    NodeData::Element(Element {
-        name: name.into(),
-        attrs,
-    })
+    let attrs = attrs.into_iter().map(|(key, value)| (key.into(), value));
+    NodeData::Element(Element::new(name, attrs.collect()))
 }
 
 impl Builder {
@@ -143,7 +141,7 @@ impl Builder {
         if let NodeData::Element(element) = self.doc.data_mut(id) {
             for (key, value) in attrs {
                 if element.attr(&key).is_none() {
-                    element.attrs.push((key, value));
+                    element.set_attr(&key, &value);
                 }
             }
         }
