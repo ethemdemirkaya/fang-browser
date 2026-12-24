@@ -18,7 +18,7 @@ pub const DIM: Color = Color::rgb(0xa5a5a9);
 const DISABLED: Color = Color::rgb(0x6c6c70);
 pub const SELECTION: Color = Color::rgb(0x2f5fb3);
 pub const ACCENT: Color = Color::rgb(0xe5432d);
-const WARNING: Color = Color::rgb(0xf0b45a);
+pub const WARNING: Color = Color::rgb(0xf0b45a);
 const CLOSE_HOVER: Color = Color::rgb(0xc42b1c);
 pub const HOVER: Color = Color {
     a: 26,
@@ -62,7 +62,18 @@ impl Pen<'_, '_> {
         }
     }
 
-    fn ring(&mut self, center: (f32, f32), radius: f32, part: Option<(f32, f32)>, color: Color) {
+    pub fn dot(&mut self, (x, y): (f32, f32), radius: f32, color: Color) {
+        let size = 2.0 * radius;
+        self.rounded(rect(x - radius, y - radius, size, size), radius, color);
+    }
+
+    pub fn ring(
+        &mut self,
+        center: (f32, f32),
+        radius: f32,
+        part: Option<(f32, f32)>,
+        color: Color,
+    ) {
         let s = self.scale;
         let center = (center.0 * s, center.1 * s);
         self.canvas.ring(center, radius * s, 1.5 * s, part, color);
@@ -158,6 +169,29 @@ pub fn fit<'a>(fonts: &Fonts, font: Font, text: &'a str, width: f32) -> std::bor
     format!("{}…", text[..end].trim_end()).into()
 }
 
+/// Shortens the name of a file in the middle. Its ending is the part that tells what it is.
+pub fn fit_file<'a>(
+    fonts: &Fonts,
+    font: Font,
+    name: &'a str,
+    width: f32,
+) -> std::borrow::Cow<'a, str> {
+    if fonts.width(font, name) <= width {
+        return name.into();
+    }
+    let mut from = name.len().saturating_sub(12);
+    while !name.is_char_boundary(from) {
+        from += 1;
+    }
+    let rest = &name[from..];
+    let room = width - fonts.width(font, rest) - fonts.advance(font, '…');
+    if room <= 0.0 {
+        return fit(fonts, font, name, width);
+    }
+    let (end, _) = fonts.fit(font, &name[..from], room);
+    format!("{}…{rest}", &name[..end]).into()
+}
+
 pub fn draw(state: &State, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
     let mut pen = Pen {
         canvas,
@@ -174,6 +208,7 @@ pub fn draw(state: &State, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
     tabs(state, &mut pen);
     controls(state, &mut pen);
     toolbar(state, &mut pen);
+    crate::downloads::draw(state, &mut pen);
     address(state, &mut pen);
     bar(state, &mut pen);
 }

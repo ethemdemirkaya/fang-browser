@@ -4,6 +4,7 @@
 //! All positions are in logical pixels. The caller owns the state; this crate only
 //! draws it and says what is under the mouse.
 
+mod downloads;
 mod draw;
 mod field;
 pub mod icons;
@@ -13,6 +14,7 @@ mod palette;
 mod panel;
 mod shields;
 
+pub use downloads::{DownloadsView, FOLDER, PAUSE, PLAY};
 pub use draw::{address_offset, draw};
 use fang_image::Image;
 use fang_layout::Rect;
@@ -63,6 +65,7 @@ pub enum Hit {
     /// At the right end of the address bar.
     Shields,
     Bookmark,
+    Downloads,
     Menu,
     /// Bookmark on the bar.
     BarItem(usize),
@@ -162,6 +165,8 @@ pub struct State<'a> {
     pub shields: Option<ShieldsView>,
     /// The panel under the button is open.
     pub shields_open: bool,
+    /// `None` hides the button.
+    pub downloads: Option<DownloadsView>,
     pub bar: Option<Bar<'a>>,
     /// Tab that is being moved, and its left edge.
     pub dragged: Option<(usize, f32)>,
@@ -343,6 +348,7 @@ impl State<'_> {
             Hit::Address => Some(self.address()),
             Hit::Site => self.site_button(fonts),
             Hit::Shields => self.shields_button(),
+            Hit::Downloads => self.downloads_button(),
             _ => {
                 let mut places = self.bar_places(fonts).into_iter();
                 places
@@ -399,6 +405,10 @@ impl State<'_> {
         {
             return Some(Hit::Shields);
         }
+        let downloads = self.downloads_button();
+        if downloads.is_some_and(|rect| rect.contains(x, y)) {
+            return Some(Hit::Downloads);
+        }
         let buttons = [
             (self.button(20.0), Hit::Back),
             (self.button(50.0), Hit::Forward),
@@ -445,6 +455,7 @@ mod tests {
             menu_open: false,
             shields: None,
             shields_open: false,
+            downloads: None,
             bar: None,
             dragged: None,
             moving: Moving::default(),
@@ -544,6 +555,26 @@ mod tests {
         });
         assert_eq!(widths[..2], [None, Some(PRIVATE_SIGN)]);
         assert!(widths[3] > Some(PRIVATE_SIGN) && widths[3] == widths[4]);
+    }
+
+    #[test]
+    fn the_downloads_are_left_of_the_menu() {
+        let fonts = Fonts::new();
+        let address = TextField::default();
+        for width in [330.0, 400.0, 1100.0, 3000.0] {
+            let mut state = state(&[TAB], width, &address);
+            let hit = |state: &State| state.hit(&fonts, width - 50.0, 60.0);
+            assert_eq!(hit(&state), Some(Hit::Nothing), "{width}");
+            state.downloads = Some(DownloadsView {
+                progress: Some(0.5),
+                alert: false,
+                open: false,
+            });
+            assert_eq!(hit(&state), Some(Hit::Downloads), "{width}");
+            let button = state.area(Hit::Downloads, &fonts).unwrap();
+            assert!(state.address().x + state.address().width <= button.x);
+            assert!(button.x + button.width <= state.menu_button().x);
+        }
     }
 
     #[test]

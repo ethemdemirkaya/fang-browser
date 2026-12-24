@@ -1,7 +1,9 @@
 //! Simple parts that menus, dialogs and the browser's own pages are made of. Text is only ever
 //! drawn, never interpreted, so titles from the web cannot do anything here.
 
-use crate::draw::{ACCENT, DIM, FIELD, ICON, Pen, SELECTION, TEXT, center, draw_field, fit, lit};
+use crate::draw::{
+    ACCENT, DIM, FIELD, ICON, Pen, SELECTION, TEXT, center, draw_field, fit, fit_file, lit,
+};
 use crate::icons::Icon;
 use crate::{TextField, rect};
 use fang_css::{Color, Family};
@@ -130,6 +132,10 @@ pub enum Look<'a> {
         kind: Type,
         dim: bool,
     },
+    /// The name of a file. It keeps its ending when there is no room.
+    File(Cow<'a, str>),
+    /// How much of something is done, from 0 to 1.
+    Progress(f32),
     /// Text in a color of its own.
     Colored {
         text: Cow<'a, str>,
@@ -252,6 +258,17 @@ fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
         }
         Look::Card => pen.rounded(area, 10.0, CARD),
         Look::Blank => {}
+        Look::File(name) => {
+            let font = Type::Normal.font();
+            let name = fit_file(pen.fonts, font, name, area.width);
+            pen.text(x, middle + font.size * 0.35, &name, font, TEXT);
+        }
+        Look::Progress(part) => {
+            pen.rounded(area, area.height / 2.0, Color::rgb(0x4a4a4d));
+            let width = area.width * part.clamp(0.0, 1.0);
+            let done = rect(x, area.y, width.max(area.height), area.height);
+            pen.rounded(done, area.height / 2.0, ACCENT);
+        }
         Look::Shade(color) => pen.rounded(area, 10.0, *color),
         Look::Colored { text, kind, color } => label(pen, x, text, *kind, area.width, *color),
         Look::Sign(icon, color) => {
@@ -525,6 +542,8 @@ mod tests {
                     label: "a".into(),
                 },
                 Look::ChosenRow,
+                Look::File("x".repeat(200).into()),
+                Look::Progress(2.0),
                 Look::Site(None),
                 Look::Site(Some(&picture)),
                 Look::Marked {
