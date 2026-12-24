@@ -1,3 +1,5 @@
+<img src="assets/brand/icon.png" width="96" alt="">
+
 # Fang
 
 A web browser for Windows with its own engine, written from scratch in Rust. The goal is to use as little RAM as possible.
