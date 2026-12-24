@@ -68,45 +68,67 @@ impl WebFonts {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The fonts to download now, as the number of the rule and the address. Each one is
-    /// returned only once.
-    pub fn wanted(&self) -> Vec<(usize, Box<str>)> {
-        let mut wanted = Vec::new();
-        for (rule, slot) in self.slots().list.iter_mut().enumerate() {
-            if matches!(slot.state, State::Wanted)
-                && let Some(FontSource::Url(url)) = self.rules[rule].sources.get(slot.source)
+    /// For new rules, with the fonts that are already there. A page that is still arriving
+    /// gets more rules from time to time.
+    pub fn update(&self, rules: Vec<FontFace>) -> Self {
+        let new = Self::new(rules);
+        let old = self.slots();
+        let mut slots = new.slots();
+        for (rule, slot) in new.rules.iter().zip(&mut slots.list) {
+            if let Some(at) = self.rules.iter().position(|known| known == rule)
+                && let State::Ready(source) = &old.list[at].state
             {
-                slot.state = State::Loading;
-                wanted.push((rule, url.clone()));
+                slot.state = State::Ready(source.clone());
+            }
+        }
+        slots.size = old.size;
+        drop(slots);
+        new
+    }
+
+    /// The fonts to download now: addresses, and the rules that need them. Each one is
+    /// returned only once.
+    pub fn wanted(&self) -> Vec<(Box<str>, Vec<usize>)> {
+        let mut wanted: Vec<(Box<str>, Vec<usize>)> = Vec::new();
+        for (rule, slot) in self.slots().list.iter_mut().enumerate() {
+            if !matches!(slot.state, State::Wanted) {
+                continue;
+            }
+            let Some(FontSource::Url(url)) = self.rules[rule].sources.get(slot.source) else {
+                continue;
+            };
+            slot.state = State::Loading;
+            match wanted.iter_mut().find(|(known, _)| known == url) {
+                Some((_, rules)) => rules.push(rule),
+                None => wanted.push((url.clone(), vec![rule])),
             }
         }
         wanted
     }
 
     /// Takes the result of a download, unpacked by [`unpack`]. After a failure the next
-    /// source of the rule is tried. Returns whether the page has to be laid out again.
-    pub fn add(&self, rule: usize, data: Option<Vec<u8>>) -> bool {
-        let mut slots = self.slots();
-        let room = MAX_PAGE - slots.size;
+    /// source of the rules is tried. In any case the page has to be laid out again.
+    pub fn add(&self, rules: &[usize], data: Option<Vec<u8>>) {
         let size = data.as_ref().map_or(0, Vec::len);
-        let source = data
-            .filter(|data| data.len() <= room)
-            .and_then(|data| Source::new(Blob::Shared(Arc::new(data)), 0));
-        let Some(slot) = slots.list.get_mut(rule) else {
-            return false;
-        };
-        match source {
-            Some(source) => {
-                slot.state = State::Ready(source);
-                slots.size += size;
-                self.stamp.store(unique(), Ordering::Relaxed);
-            }
-            None => {
-                slot.source += 1;
-                slot.state = State::Idle;
-            }
+        let source = data.and_then(|data| Source::new(Blob::Shared(Arc::new(data)), 0));
+        let slots = &mut *self.slots();
+        let source = source.filter(|_| slots.size + size <= MAX_PAGE);
+        for rule in rules {
+            let Some(slot) = slots.list.get_mut(*rule) else {
+                continue;
+            };
+            slot.state = match &source {
+                Some(source) => State::Ready(source.clone()),
+                None => {
+                    slot.source += 1;
+                    State::Idle
+                }
+            };
         }
-        true
+        if source.is_some() {
+            slots.size += size;
+            self.stamp.store(unique(), Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn stamp(&self) -> u32 {

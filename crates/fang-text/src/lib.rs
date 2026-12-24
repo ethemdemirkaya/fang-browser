@@ -125,7 +125,7 @@ impl Fonts {
     pub fn with(&self, web: &Arc<WebFonts>) -> Self {
         Self {
             engine: self.engine.clone(),
-            web: Some(web.clone()),
+            web: (!web.rules().is_empty()).then(|| web.clone()),
         }
     }
 

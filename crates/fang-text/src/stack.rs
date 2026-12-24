@@ -216,6 +216,9 @@ const LAST: &[&str] = &[
     "malgun gothic",
     "yu gothic",
     "segoe ui historic",
+    // Punctuation that several scripts of India share.
+    "nirmala ui",
+    "ebrima",
     "simsun-extb",
     "simsun-extg",
 ];

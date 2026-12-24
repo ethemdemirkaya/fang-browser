@@ -91,6 +91,8 @@ fn shapes_scripts() {
     assert_eq!((glyphs[0].2, &glyphs[0].3), (single[0].2, &single[0].3));
     // A mark has no width of its own.
     assert!((width("e\u{301}") - width("é")).abs() < 0.01);
+    // A font without the character would show a box.
+    assert_ne!(draw(&fonts, FONT, "।"), draw(&fonts, FONT, "\u{10ffff}"));
     // Every script has a real font, which is wider than nothing.
     for text in ["हिन्दी", "ไทย", "漢字", "かな", "한국어", "தமிழ்", "★"]
     {
@@ -184,23 +186,27 @@ fn loads_page_fonts_when_needed() {
     let font = Font::new(Family::parse("Page, Consolas").unwrap(), 16.0);
     assert!(web.wanted().is_empty());
     let before = fonts.width(font, "iiii");
-    assert_eq!(web.wanted(), [(0, "latin".into())]);
+    assert_eq!(web.wanted(), [("latin".into(), vec![0])]);
     assert!(web.wanted().is_empty());
     // The first address fails, the second works.
-    assert!(web.add(0, None));
+    web.add(&[0], None);
     fonts.width(font, "other");
-    assert_eq!(web.wanted(), [(0, "second".into())]);
-    assert!(web.add(0, unpack(arial())));
+    assert_eq!(web.wanted(), [("second".into(), vec![0])]);
+    web.add(&[0], unpack(arial()));
     assert!(fonts.width(font, "iiii") < before / 2.0);
     // Consolas has this letter, but the page prefers its own font.
     fonts.width(font, "α");
-    assert_eq!(web.wanted(), [(1, "greek".into())]);
-    web.add(1, Some(b"no font".to_vec()));
+    assert_eq!(web.wanted(), [("greek".into(), vec![1])]);
+    web.add(&[1], Some(b"no font".to_vec()));
     fonts.width(font, "α β");
-    web.add(1, None);
+    web.add(&[1], None);
     fonts.width(font, "αβγ");
     assert!(web.wanted().is_empty());
-    assert!(!web.add(9, None));
+    web.add(&[9], None);
+    // More rules arrive, and what is there stays.
+    let more = web.rules().iter().cloned().chain([rule("x", Vec::new())]);
+    let more = Arc::new(web.update(more.collect()));
+    assert!(fonts.with(&more).width(font, "iiii") < before / 2.0);
     // Installed fonts can be used by their full name.
     let local = FontFace {
         sources: vec![FontSource::Local("arial".into())],
@@ -235,7 +241,7 @@ fn use_font(data: Vec<u8>) {
     };
     fonts.width(font, "a");
     web.wanted();
-    web.add(0, Some(data));
+    web.add(&[0], Some(data));
     for text in ["Affine fi Te\u{301}st", "سلام", "हिन्दी", "😀👩‍💻"] {
         let width = fonts.width(font, text);
         assert!(width.is_finite() && width >= 0.0);
