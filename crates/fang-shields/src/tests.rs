@@ -30,6 +30,10 @@ fn shields() -> Shields {
 }
 
 fn ask(shields: &Shields, kind: Kind, text: &str, top: &str) -> Decision {
+    ask_for(shields, None, kind, text, top)
+}
+
+fn ask_for(shields: &Shields, log: Option<&Log>, kind: Kind, text: &str, top: &str) -> Decision {
     let top = url(top);
     shields.decide(&Request {
         url: &url(text),
@@ -37,6 +41,7 @@ fn ask(shields: &Shields, kind: Kind, text: &str, top: &str) -> Decision {
         source: (kind != Kind::Document).then_some(&top),
         kind,
         method: "GET",
+        log,
     })
 }
 
@@ -77,29 +82,97 @@ fn leaves_own_files_unless_aggressive() {
     assert_eq!(ask(), Decision::Allow);
 }
 
+/// Changes the rules of the site of `top`.
+fn change(shields: &Shields, top: &str, change: impl FnOnce(&mut SiteRules)) {
+    let top = url(top);
+    let mut rules = shields.site_rules(&top);
+    change(&mut rules);
+    shields.set_site_rules(site(&top), rules);
+}
+
 #[test]
-fn counts_and_turns_off_by_site() {
+fn counts_for_every_page() {
+    let shields = shields();
+    let (first, second) = (shields.start_page(), shields.start_page());
+    let block = |log: Option<&Log>| {
+        let tracker = "https://tracker.test/";
+        let decision = ask_for(&shields, log, Kind::Image, tracker, "https://a.test/");
+        assert_eq!(decision, Decision::Block);
+    };
+    block(Some(&first));
+    block(Some(&first));
+    block(Some(&second));
+    block(None);
+    assert_eq!((first.count(), second.count()), (2, 1));
+    assert_eq!(shields.blocked(), 3);
+    assert_eq!(
+        first.entries(),
+        [Entry {
+            kind: Kind::Image,
+            address: "https://tracker.test/".into(),
+            count: 2
+        }]
+    );
+    let id = first.id();
+    assert_eq!(shields.log(id).unwrap().count(), 2);
+    drop(first);
+    assert!(shields.log(id).is_none());
+    shields.start_page();
+    assert_eq!(shields.logs().len(), 2);
+}
+
+#[test]
+fn turns_off_by_site() {
     let shields = shields();
     let ask = |top: &str| ask(&shields, Kind::Script, "https://tracker.test/", top);
-    ask("https://a.test/");
-    ask("https://www.a.test/2");
-    ask("https://b.test/");
-    let a = url("https://a.test/");
-    assert_eq!((shields.blocked(), shields.blocked_on(&a)), (3, 2));
-    shields.start_page(&a);
-    assert_eq!((shields.blocked(), shields.blocked_on(&a)), (3, 0));
-
-    shields.set_enabled(&url("https://www.a.test/"), false);
-    assert_eq!(ask("https://a.test/"), Decision::Allow);
-    assert_eq!(ask("https://b.test/"), Decision::Block);
-    assert_eq!(open(&shields, "http://a.test/?fbclid=1"), Decision::Allow);
-    assert_eq!(shields.disabled_sites(), ["a.test"]);
-    shields.set_enabled(&a, true);
-    assert_eq!(ask("https://a.test/"), Decision::Block);
-    for i in 0..MAX_COUNTERS + 10 {
-        ask(&format!("https://s{i}.test/"));
+    change(&shields, "https://www.a.test/", |rules| rules.off = true);
+    for top in [
+        "https://a.test/",
+        "http://x.a.test./",
+        "https://a.test:8443/",
+    ] {
+        assert_eq!(ask(top), Decision::Allow, "{top}");
     }
-    assert_eq!(shields.counts().sites.len(), MAX_COUNTERS);
+    assert_eq!(ask("https://b.test/"), Decision::Block);
+    assert_eq!(ask("https://xa.test/"), Decision::Block);
+    assert_eq!(open(&shields, "http://a.test/?fbclid=1"), Decision::Allow);
+    let sites = shields.sites();
+    assert_eq!((sites.len(), sites[0].0.as_str()), (1, "a.test"));
+    change(&shields, "https://a.test/", |rules| rules.off = false);
+    assert_eq!(ask("https://a.test/"), Decision::Block);
+    assert!(shields.sites().is_empty());
+    shields.restore_sites(sites);
+    assert_eq!(ask("https://a.test/"), Decision::Allow);
+}
+
+#[test]
+fn blocks_scripts_where_the_person_wants_it() {
+    let shields = shields();
+    change(&shields, "https://a.test/", |rules| {
+        rules.no_scripts = Some(true)
+    });
+    let own = |top: &str| ask(&shields, Kind::Script, &format!("{top}x.js"), top);
+    assert_eq!(own("https://a.test/"), Decision::Block);
+    assert_eq!(own("https://b.test/"), Decision::Allow);
+    let image = ask(&shields, Kind::Image, "https://a.test/x", "https://a.test/");
+    assert_eq!(image, Decision::Allow);
+}
+
+#[test]
+fn only_blocks_ads_if_wanted() {
+    let shields = shields();
+    shields.set_settings(Settings {
+        only_ads: true,
+        ..Settings::default()
+    });
+    assert_eq!(open(&shields, "http://a.test/?fbclid=1"), Decision::Allow);
+    let ad = ask(
+        &shields,
+        Kind::Image,
+        "https://ads.test/",
+        "https://a.test/",
+    );
+    assert_eq!(ad, Decision::Block);
 }
 
 #[test]
@@ -107,10 +180,11 @@ fn cleans_addresses() {
     let shields = shields();
     let to = |text: &str| Decision::Replace(url(text));
     let page = |text| open(&shields, text);
+    let guess = |text: &str| Decision::Guess(url(text));
     assert_eq!(page("https://a.test/?q=1"), Decision::Allow);
     // Bounce, tracking and http in one step.
     let bounce = "https://l.facebook.com/l.php?u=http%3A%2F%2Fa.test%2F%3Futm_source%3Dx";
-    assert_eq!(page(bounce), to("https://a.test/"));
+    assert_eq!(page(bounce), guess("https://a.test/"));
     // Rules of a list.
     assert_eq!(
         page("https://app.test/?ref=1&b=2"),
@@ -126,6 +200,7 @@ fn cleans_addresses() {
         source: Some(&from),
         kind: Kind::Document,
         method: "GET",
+        log: None,
     };
     assert_eq!(shields.decide(&request), Decision::Allow);
     request.source = None;
@@ -140,7 +215,7 @@ fn upgrades_to_https() {
     let old = "http://old.test/";
     assert_eq!(
         open(&shields, old),
-        Decision::Replace(url("https://old.test/"))
+        Decision::Guess(url("https://old.test/"))
     );
     let image = |top| ask(&shields, Kind::Image, old, top);
     assert_eq!(
@@ -149,8 +224,88 @@ fn upgrades_to_https() {
     );
     // On an insecure page the image could be meant to be insecure.
     assert_eq!(image("http://a.test/"), Decision::Allow);
-    shields.allow_http(&url(old));
+    change(&shields, old, |rules| rules.https = Some(Https::Off));
     assert_eq!(open(&shields, old), Decision::Allow);
+}
+
+/// Asks for a page like a load that can see redirects.
+fn visit(shields: &Shields, log: &Log, text: &str) -> Decision {
+    ask_for(shields, Some(log), Kind::Document, text, text)
+}
+
+#[test]
+fn goes_back_to_http_when_https_does_not_work() {
+    let shields = shields();
+    let log = shields.start_page();
+    let old = "http://old.test/";
+    // Nothing was tried, so there is nothing to go back to.
+    assert_eq!(
+        visit(&shields, &log, "https://start.test/"),
+        Decision::Allow
+    );
+    assert!(!shields.upgrade_failed(&log));
+    // The page redirects to an old server.
+    visit(&shields, &log, old);
+    assert_eq!(log.trying().unwrap().as_str(), old);
+    assert!(shields.upgrade_failed(&log));
+    shields.restart_page(&log);
+    assert_eq!(visit(&shields, &log, old), Decision::Allow);
+    assert!(!shields.upgrade_failed(&log));
+    // Another host still gets its chance, and strict sites never go back.
+    change(&shields, "http://bank.test/", |rules| {
+        rules.https = Some(Https::Strict)
+    });
+    visit(&shields, &log, "http://bank.test/");
+    assert!(!shields.upgrade_failed(&log));
+    shields.forget_http();
+    assert_ne!(visit(&shields, &log, old), Decision::Allow);
+}
+
+#[test]
+fn does_not_run_in_circles() {
+    let shields = shields();
+    let log = shields.start_page();
+    let page = "http://a.test/";
+    // The secure server sends people back to http.
+    assert_eq!(
+        visit(&shields, &log, page),
+        Decision::Guess(url("https://a.test/"))
+    );
+    assert_eq!(visit(&shields, &log, page), Decision::Allow);
+    change(&shields, page, |rules| rules.https = Some(Https::Strict));
+    let log = shields.start_page();
+    assert_eq!(
+        visit(&shields, &log, page),
+        Decision::Guess(url("https://a.test/"))
+    );
+    assert_eq!(visit(&shields, &log, page), Decision::Insecure);
+}
+
+#[test]
+fn strict_pages_need_the_person_for_http() {
+    let shields = shields();
+    shields.set_settings(Settings {
+        https: Https::Strict,
+        ..Settings::default()
+    });
+    assert_eq!(
+        open(&shields, "http://a.test/"),
+        Decision::Guess(url("https://a.test/"))
+    );
+    // Nobody knows where https would be for these.
+    for page in ["http://a.test:8080/", "http://8.8.8.8/"] {
+        assert_eq!(open(&shields, page), Decision::Insecure);
+        shields.accept_http(&url(page));
+        assert_eq!(open(&shields, page), Decision::Allow);
+    }
+    assert_eq!(open(&shields, "http://a.test/"), Decision::Allow);
+    for page in [
+        "http://localhost:3000/",
+        "http://192.168.1.1/",
+        "http://router/",
+    ] {
+        assert_eq!(open(&shields, page), Decision::Allow);
+    }
 }
 
 #[test]
@@ -169,35 +324,107 @@ fn hides_elements() {
         hiding_css(&page.hide),
         ".sidebar-ad { display: none !important; }\n"
     );
-    shields.set_enabled(&url("https://a.test/"), false);
+    change(&shields, "https://a.test/", |rules| rules.off = true);
     assert!(shields.cosmetics(&url("https://a.test/")).hide.is_empty());
 }
 
 #[test]
-fn updates_all_or_nothing() {
+fn keeps_the_old_rules_when_the_new_ones_are_bad() {
     let shields = shields();
     let blocks = || {
         let ad = "https://ads.test/";
         ask(&shields, Kind::Image, ad, "https://a.test/") == Decision::Block
     };
-    let broken = shields.update(LISTS, |list| match list.name {
-        "EasyList" => Ok("! Title: x\n||new.test^\n".to_owned()),
-        _ => Err("no network"),
-    });
-    assert!(matches!(broken, Err(ListError::Download(name, _)) if name == "EasyPrivacy"));
+    let page = shields.load(["! x".to_owned(), "<!DOCTYPE html>".to_owned()]);
+    assert_eq!(page, Err(ListError::NotAList));
     for page in ["<!DOCTYPE html>", "", "Please log in"] {
-        let result = shields.update(&LISTS[..1], |_| Ok::<_, String>(page.to_owned()));
-        assert!(result.is_err());
+        assert!(check_download(page).is_err());
     }
     assert!(blocks());
 
-    let saved = shields.save().unwrap();
-    shields
-        .update(&LISTS[..1], |_| Ok::<_, String>("! nothing".into()))
-        .unwrap();
+    let saved = compile([RULES.to_owned()]).unwrap();
+    shields.load(["! nothing".to_owned()]).unwrap();
     assert!(!blocks());
-    assert_eq!(shields.restore(&saved[..50]), Err(ListError::DamagedData));
-    shields.restore(&saved).unwrap();
+    assert_eq!(
+        shields.restore(saved[..50].to_vec()),
+        Err(ListError::DamagedData)
+    );
+    shields.restore(saved).unwrap();
     assert!(blocks());
     assert_eq!(update_interval(RULES).as_secs(), 2 * 24 * 60 * 60);
+}
+
+#[test]
+fn does_not_trust_the_structure_of_saved_rules() {
+    let shields = shields();
+    let saved = compile([RULES.to_owned()]).unwrap();
+    let broken = |change: &dyn Fn(&mut [u8])| {
+        let mut data = saved.clone();
+        change(&mut data[32..]);
+        // Whoever changes the data can also make the checksum fit.
+        let hash = seahash::hash(&data[32..]).to_le_bytes();
+        data[8..16].copy_from_slice(&hash);
+        data
+    };
+    assert!(shields.restore(broken(&|_| {})).is_ok());
+    // The start of the data says where everything else is.
+    let far = broken(&|data| data[..4].copy_from_slice(&0x7fff_fff0_u32.to_le_bytes()));
+    assert_eq!(shields.restore(far), Err(ListError::DamagedData));
+    // Other changes are refused, harmless, or end in a panic because something is not sorted.
+    // They never lead out of the data, which would end the whole test program.
+    for at in (0..saved.len() - 32).step_by(5) {
+        let data = broken(&|data| data[at] ^= 0xff);
+        let _ = std::panic::catch_unwind(|| {
+            let shields = Shields::default();
+            if shields.restore(data).is_ok() {
+                ask(
+                    &shields,
+                    Kind::Image,
+                    "https://x.ads.test/1.png",
+                    "https://a.test/",
+                );
+            }
+        });
+    }
+    let mut damaged = saved.clone();
+    damaged[40] ^= 1;
+    assert!(shields.restore(damaged).is_err());
+    assert!(shields.restore(vec![0; 20]).is_err());
+    assert!(shields.restore(Vec::new()).is_err());
+}
+
+#[test]
+fn knows_rules_from_other_text() {
+    for rule in [
+        "||ads.test^",
+        "@@||a.test^$script",
+        "a.test##.ad",
+        "/banner/*",
+    ] {
+        assert!(is_rule(rule), "{rule}");
+    }
+    for text in [
+        "",
+        "! comment",
+        "a.test##.x\n||b.test^",
+        "||a.test^$nosuchoption",
+    ] {
+        assert!(!is_rule(text), "{text}");
+    }
+}
+
+#[test]
+fn chooses_lists_by_language() {
+    let names = |locale| {
+        let lists = LISTS.iter().filter(move |list| list.is_default(locale));
+        lists.map(|list| list.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names("en-US"), ["EasyList", "EasyPrivacy"]);
+    assert_eq!(
+        names("tr-TR"),
+        ["EasyList", "EasyPrivacy", "AdGuard Turkish"]
+    );
+    for list in LISTS {
+        assert!(list.url.starts_with("https://") && !list.licence.is_empty());
+    }
 }

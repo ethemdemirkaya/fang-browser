@@ -6,19 +6,22 @@
 
 mod clean;
 mod lists;
+mod log;
+mod rules;
 
-pub use clean::{debounce, strip_tracking, trim_referrer, upgrade};
-pub use lists::{LISTS, List, ListError, update_interval};
+pub use clean::{debounce, is_local, strip_tracking, trim_referrer, upgrade};
+pub use lists::{LISTS, List, ListError, check_download, is_rule, update_interval};
+pub use log::{Entry, Log};
+pub use rules::{Cookies, Https, Settings, SiteRules};
 
 use adblock::engine::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request as AdRequest;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use url::Url;
 
-/// Pages with a counter. The oldest are not worth the memory.
-const MAX_COUNTERS: usize = 256;
 const MAX_HTTP_HOSTS: usize = 1000;
 
 /// What a request is for. The filter rules make a difference.
@@ -65,6 +68,8 @@ pub struct Request<'a> {
     pub source: Option<&'a Url>,
     pub kind: Kind,
     pub method: &'a str,
+    /// The page that this is counted for. Without one, nothing is counted.
+    pub log: Option<&'a Log>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +78,11 @@ pub enum Decision {
     Block,
     /// Load this address instead. It was checked already.
     Replace(Url),
+    /// Load this address instead, but nobody knows if a server is there. If it does not work,
+    /// call [`Shields::upgrade_failed`].
+    Guess(Url),
+    /// The page has no secure connection, and the person wants to be asked first.
+    Insecure,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -85,52 +95,34 @@ pub enum Blocking {
     Aggressive,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Settings {
-    pub blocking: Blocking,
-    /// Try `https` first. If that fails, the program can ask the person or call
-    /// [`Shields::allow_http`] and load the page again.
-    pub upgrade_https: bool,
-    /// Remove parameters like `utm_source` and `fbclid`.
-    pub strip_tracking: bool,
-    /// Skip redirect pages that only count clicks.
-    pub debounce: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            blocking: Blocking::Standard,
-            upgrade_https: true,
-            strip_tracking: true,
-            debounce: true,
-        }
-    }
-}
-
 /// The shields of one profile.
 #[derive(Default)]
 pub struct Shields {
     engine: RwLock<Option<Arc<Engine>>>,
     rules: RwLock<Rules>,
-    counts: Mutex<Counts>,
+    /// Blocked requests on all pages.
+    total: AtomicU64,
+    /// By number.
+    logs: Mutex<HashMap<u64, Weak<Log>>>,
+    next: AtomicU64,
 }
 
 #[derive(Default)]
 struct Rules {
     settings: Settings,
-    /// Sites where a person turned the shields off.
-    off: BTreeSet<String>,
+    /// By registrable domain, like cookies, so that all subdomains are meant.
+    sites: BTreeMap<String, SiteRules>,
     /// Hosts that do not work with https.
     http: HashSet<String>,
+    /// Hosts that the person wants to visit without https.
+    accepted: HashSet<String>,
 }
 
-#[derive(Default)]
-struct Counts {
-    total: u64,
-    /// Blocked requests and the time of the last change, for every top-level site.
-    sites: HashMap<String, (u32, u64)>,
-    clock: u64,
+impl Rules {
+    fn on(&self, url: &Url) -> Settings {
+        let own = self.sites.get(site(url));
+        own.copied().unwrap_or_default().with(&self.settings)
+    }
 }
 
 impl Shields {
@@ -148,36 +140,87 @@ impl Shields {
         write(&self.rules).settings = settings;
     }
 
-    /// Turns the shields on or off for the site of `url`.
-    pub fn set_enabled(&self, url: &Url, enabled: bool) {
-        let site = site(url).to_owned();
-        let mut rules = write(&self.rules);
-        if enabled {
-            rules.off.remove(&site);
+    /// The rules that count on the page `url`.
+    pub fn rules_on(&self, url: &Url) -> Settings {
+        read(&self.rules).on(url)
+    }
+
+    /// What the person chose for the site of `url`.
+    pub fn site_rules(&self, url: &Url) -> SiteRules {
+        let own = read(&self.rules).sites.get(site(url)).copied();
+        own.unwrap_or_default()
+    }
+
+    /// Changes the rules of a site, which has to be a name from [`site`].
+    pub fn set_site_rules(&self, site: &str, rules: SiteRules) {
+        let mut all = write(&self.rules);
+        if rules.is_empty() {
+            all.sites.remove(site);
         } else {
-            rules.off.insert(site);
+            all.sites.insert(site.to_owned(), rules);
         }
     }
 
-    pub fn is_enabled(&self, url: &Url) -> bool {
-        !read(&self.rules).off.contains(site(url))
+    /// All sites with their own rules, by name.
+    pub fn sites(&self) -> Vec<(String, SiteRules)> {
+        let rules = read(&self.rules);
+        let sites = rules.sites.iter();
+        sites.map(|(site, own)| (site.clone(), *own)).collect()
     }
 
-    /// Sites without shields, for the settings store.
-    pub fn disabled_sites(&self) -> Vec<String> {
-        read(&self.rules).off.iter().cloned().collect()
+    /// Replaces the rules of all sites with those from the profile.
+    pub fn restore_sites(&self, sites: impl IntoIterator<Item = (String, SiteRules)>) {
+        let mut sites: BTreeMap<_, _> = sites.into_iter().collect();
+        sites.retain(|_, rules| !rules.is_empty());
+        write(&self.rules).sites = sites;
     }
 
-    pub fn restore_disabled_sites(&self, sites: impl IntoIterator<Item = String>) {
-        write(&self.rules).off = sites.into_iter().collect();
+    /// Whether cookies and files of any site have to be deleted when it is closed.
+    pub fn forgets(&self) -> bool {
+        let rules = read(&self.rules);
+        let mut sites = rules.sites.values();
+        rules.settings.forget || sites.any(|own| own.forget == Some(true))
     }
 
-    /// Stops upgrading this host until the program ends.
-    pub fn allow_http(&self, url: &Url) {
+    /// Whether this registrable domain has to be forgotten when it is closed.
+    pub fn forgets_site(&self, site: &str) -> bool {
+        let rules = read(&self.rules);
+        let own = rules.sites.get(site).copied();
+        own.unwrap_or_default().with(&rules.settings).forget
+    }
+
+    /// The page of this log could not be opened over https. Returns whether to load it again,
+    /// which then uses http. In strict mode only the person can decide that, see
+    /// [`Self::accept_http`].
+    pub fn upgrade_failed(&self, log: &Log) -> bool {
+        let Some(url) = log.trying() else {
+            return false;
+        };
         let mut rules = write(&self.rules);
-        if rules.http.len() < MAX_HTTP_HOSTS {
-            rules.http.insert(url.host_str().unwrap_or("").into());
+        let host = host(&url);
+        let new = rules.on(&url).https != Https::Strict
+            && !rules.http.contains(host)
+            && rules.http.len() < MAX_HTTP_HOSTS;
+        if new {
+            rules.http.insert(host.to_owned());
         }
+        new
+    }
+
+    /// The person wants to visit this host without a secure connection, until the program
+    /// ends.
+    pub fn accept_http(&self, url: &Url) {
+        let mut rules = write(&self.rules);
+        if rules.accepted.len() < MAX_HTTP_HOSTS {
+            rules.accepted.insert(host(url).into());
+        }
+    }
+
+    /// Forgets which hosts were visited without a secure connection.
+    pub fn forget_http(&self) {
+        let mut rules = write(&self.rules);
+        rules.http = HashSet::new();
+        rules.accepted = HashSet::new();
     }
 
     /// The main question: what to do with this request?
@@ -188,47 +231,80 @@ impl Shields {
         let is_page = request.kind == Kind::Document;
         let top = if is_page { request.url } else { request.top };
         let rules = read(&self.rules);
-        let settings = &rules.settings;
-        if rules.off.contains(site(top)) {
-            return Decision::Allow;
-        }
+        let mut on = rules.on(top);
 
         let mut url = request.url.clone();
         let safe = request.method.eq_ignore_ascii_case("GET");
-        if safe && is_page && settings.debounce {
-            url = debounce(&url).unwrap_or(url);
-            if rules.off.contains(site(&url)) {
-                return Decision::Replace(url);
-            }
+        if let Some(log) = request.log.filter(|_| is_page) {
+            log.asked(safe);
+        }
+        if safe
+            && is_page
+            && on.debounce
+            && let Some(target) = debounce(&url)
+        {
+            on = rules.on(&target);
+            url = target;
         }
         let from_outside = request.source.is_none_or(|from| site(from) != site(&url));
         if safe
             && from_outside
-            && settings.strip_tracking
+            && on.strip_tracking
             && matches!(request.kind, Kind::Document | Kind::Frame)
         {
             url = strip_tracking(&url).unwrap_or(url);
         }
-        let needs_https = is_page || top.scheme() == "https";
-        if settings.upgrade_https
-            && needs_https
-            && !rules.http.contains(url.host_str().unwrap_or(""))
-        {
-            url = upgrade(&url).unwrap_or(url);
+        let (mut guess, mut tried) = (false, false);
+        let is_plain = matches!(url.scheme(), "http" | "ws");
+        if is_plain && on.https != Https::Off && (is_page || top.scheme() == "https") {
+            let strict = is_page && on.https == Https::Strict && !is_local(&url);
+            let plain =
+                rules.accepted.contains(host(&url)) || (!strict && rules.http.contains(host(&url)));
+            let secure = upgrade(&url).filter(|_| !plain);
+            let looped = is_page
+                && secure.is_some()
+                && request.log.is_some_and(|log| !log.follow(Some(&url)));
+            if strict && !plain && (looped || secure.is_none()) {
+                if let Some(log) = request.log {
+                    log.follow(Some(&url));
+                }
+                return Decision::Insecure;
+            }
+            if let Some(secure) = secure.filter(|_| !looped) {
+                url = secure;
+                tried = is_page;
+                // A form gets all the time it needs, because it cannot be sent again after a
+                // timeout.
+                guess = is_page && safe;
+            }
         }
-        let blocking = settings.blocking;
+        if is_page
+            && !tried
+            && let Some(log) = request.log
+        {
+            log.follow(None);
+        }
         drop(rules);
 
-        let top = if is_page { &url } else { request.top };
-        match self.check_lists(request, &url, top, blocking) {
-            Verdict::Block => {
-                self.count(top);
-                return Decision::Block;
+        let block = || {
+            if let Some(log) = request.log {
+                self.total.fetch_add(1, Ordering::Relaxed);
+                log.blocked(request.kind, &url);
             }
-            Verdict::Allow(Some(shorter)) => url = shorter,
-            Verdict::Allow(None) => {}
+            Decision::Block
+        };
+        if on.no_scripts && request.kind == Kind::Script {
+            return block();
         }
-        if url == *request.url {
+        let top = if is_page { &url } else { request.top };
+        let shorter = match self.check_lists(request, &url, top, on.blocking) {
+            Verdict::Block => return block(),
+            Verdict::Allow(shorter) => shorter,
+        };
+        let url = shorter.unwrap_or(url);
+        if guess {
+            Decision::Guess(url)
+        } else if url == *request.url {
             Decision::Allow
         } else {
             Decision::Replace(url)
@@ -263,9 +339,7 @@ impl Shields {
 
     /// What to hide on a page.
     pub fn cosmetics(&self, page: &Url) -> Cosmetics {
-        let rules = read(&self.rules);
-        let on = rules.settings.blocking != Blocking::Off && !rules.off.contains(site(page));
-        drop(rules);
+        let on = self.rules_on(page).blocking != Blocking::Off;
         let Some(engine) = self.engine().filter(|_| on) else {
             return Cosmetics::default();
         };
@@ -298,86 +372,86 @@ impl Shields {
 
     /// Requests blocked since the program started.
     pub fn blocked(&self) -> u64 {
-        self.counts().total
+        self.total.load(Ordering::Relaxed)
     }
 
-    /// Requests blocked on the site of `top` since [`Shields::start_page`].
-    pub fn blocked_on(&self, top: &Url) -> u32 {
-        self.counts().sites.get(site(top)).map_or(0, |(n, _)| *n)
+    fn logs(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Weak<Log>>> {
+        self.logs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the counter of the site back, when its page is loaded again.
-    pub fn start_page(&self, top: &Url) {
-        self.counts().sites.remove(site(top));
+    /// Starts to count for a page that is being loaded. The counting ends when nobody has the
+    /// log any more.
+    pub fn start_page(&self) -> Arc<Log> {
+        let log = Arc::new(Log::new(self.next.fetch_add(1, Ordering::Relaxed) + 1));
+        let mut logs = self.logs();
+        logs.retain(|_, log| log.strong_count() > 0);
+        logs.insert(log.id(), Arc::downgrade(&log));
+        log
     }
 
-    fn count(&self, top: &Url) {
-        let mut counts = self.counts();
-        counts.total += 1;
-        counts.clock += 1;
-        let now = counts.clock;
-        if counts.sites.len() >= MAX_COUNTERS && !counts.sites.contains_key(site(top)) {
-            let oldest = counts.sites.iter().min_by_key(|(_, (_, time))| *time);
-            if let Some(oldest) = oldest.map(|(site, _)| site.clone()) {
-                counts.sites.remove(&oldest);
-            }
-        }
-        let entry = counts.sites.entry(site(top).to_owned()).or_default();
-        *entry = (entry.0.saturating_add(1), now);
+    /// The log with this number, if its page is still open.
+    pub fn log(&self, id: u64) -> Option<Arc<Log>> {
+        self.logs().get(&id)?.upgrade()
     }
 
-    fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
-        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The page of this log is loaded again from its first address.
+    pub fn restart_page(&self, log: &Log) {
+        log.restart();
+    }
+
+    /// The host of `url` wanted to set cookies, but the rules did not allow it.
+    pub fn cookies_refused(&self, log: &Log, url: &Url) {
+        log.cookies_refused(host(url));
     }
 
     /// Replaces all rules with these list texts. If one of them is not a filter list, for
     /// example an error page, the old rules stay.
     pub fn load(&self, texts: impl IntoIterator<Item = String>) -> Result<(), ListError> {
-        let mut set = FilterSet::new(false);
-        for text in texts {
-            lists::check(&text)?;
-            set.add_filter_list(text, ParseOptions::default());
-        }
-        let engine = Engine::new_with_filter_set(set);
-        *write(&self.engine) = Some(Arc::new(engine));
+        *write(&self.engine) = Some(Arc::new(engine(texts)?));
         Ok(())
     }
 
-    /// Gets every list with `download` and then uses them. Call this from a background
-    /// thread. Nothing changes if one list fails.
-    pub fn update<E: std::fmt::Display>(
-        &self,
-        lists: &[List],
-        mut download: impl FnMut(&List) -> Result<String, E>,
-    ) -> Result<(), ListError> {
-        let mut texts = Vec::with_capacity(lists.len());
-        for list in lists {
-            let failed = |why: String| ListError::Download(list.name.into(), why);
-            let text = download(list).map_err(|error| failed(error.to_string()))?;
-            lists::check_download(&text).map_err(|error| failed(error.to_string()))?;
-            texts.push(text);
+    /// Uses rules that [`compile`] made. That is fast and needs much less memory than reading
+    /// the lists. Data of another version may be refused.
+    pub fn restore(&self, mut data: Vec<u8>) -> Result<(), ListError> {
+        // The data may come from a process that was taken over, or from a changed file. The
+        // engine only checks its structure if it seems to be from another version.
+        if let Some(version) = data.get_mut(DATA_VERSION) {
+            version.fill(0);
         }
-        self.load(texts)
-    }
-
-    /// The rules in the form of the engine. Loading them back is fast and needs much less
-    /// memory than reading the lists. Other versions of Fang may refuse the data.
-    pub fn save(&self) -> Option<Vec<u8>> {
-        self.engine().map(|engine| engine.serialize())
-    }
-
-    pub fn restore(&self, data: &[u8]) -> Result<(), ListError> {
         let mut engine = Engine::default();
         engine
-            .deserialize(data)
+            .deserialize(&data)
             .map_err(|_| ListError::DamagedData)?;
         *write(&self.engine) = Some(Arc::new(engine));
         Ok(())
     }
 
+    /// Whether there are rules for ads and trackers.
+    pub fn has_rules(&self) -> bool {
+        read(&self.engine).is_some()
+    }
+
     fn engine(&self) -> Option<Arc<Engine>> {
         read(&self.engine).clone()
     }
+}
+
+/// Where the engine keeps the version of its crate in saved data.
+const DATA_VERSION: std::ops::Range<usize> = 16..32;
+
+/// Turns lists into the form of the engine. Needs much memory for a short time.
+pub fn compile(texts: impl IntoIterator<Item = String>) -> Result<Vec<u8>, ListError> {
+    Ok(engine(texts)?.serialize())
+}
+
+fn engine(texts: impl IntoIterator<Item = String>) -> Result<Engine, ListError> {
+    let mut set = FilterSet::new(false);
+    for text in texts {
+        lists::check(&text)?;
+        set.add_filter_list(text, ParseOptions::default());
+    }
+    Ok(Engine::new_with_filter_set(set))
 }
 
 enum Verdict {
@@ -410,12 +484,17 @@ fn is_plain_selector(selector: &str) -> bool {
     !selector.contains(['{', '}', '<', '\0']) && !selector.contains("/*")
 }
 
-/// The registrable domain, or the host if there is none.
-fn site(url: &Url) -> &str {
+/// The host without the dot that may end it, because `a.test.` is the same host.
+fn host(url: &Url) -> &str {
     let host = url.host_str().unwrap_or("");
+    host.strip_suffix('.').unwrap_or(host)
+}
+
+/// The registrable domain, or the host if there is none. Rules of sites are stored by it.
+pub fn site(url: &Url) -> &str {
     match url.host() {
-        Some(url::Host::Domain(name)) => psl::domain_str(name).unwrap_or(name),
-        _ => host,
+        Some(url::Host::Domain(_)) => psl::domain_str(host(url)).unwrap_or(host(url)),
+        _ => host(url),
     }
 }
 

@@ -5,11 +5,14 @@
 //! `--profile-dir folder` in front of them keeps bookmarks, history and settings there, and
 //! `--no-sandbox` before that turns the protection off, for developers.
 //!
-//! The same program also runs as a page process, see `renderer`.
+//! The same program also runs as a page process, see `renderer`, and as a filter process, see
+//! `compile`.
 
 mod app;
 mod backdrop;
+mod compile;
 mod content;
+mod filters;
 mod find;
 mod fonts;
 mod forms;
@@ -54,7 +57,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: &[&str] = &args.iter().map(String::as_str).collect::<Vec<_>>();
     // Before everything else: a page process must not even look for the profile.
-    if let Some(result) = page::page_process(args) {
+    let helper = page::page_process(args).or_else(|| compile::filter_process(args));
+    if let Some(result) = helper {
         // There is nobody to tell why. The browser process sees that the pipe is closed.
         return result.map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
     }
@@ -106,10 +110,10 @@ fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
             let mut profile = Profile::open(&dir)?;
             // A profile that did not open is left alone completely.
             if matches!(profile.trouble, None | Some(Trouble::MovedAside)) {
-                let cookies = std::mem::take(&mut profile.cookies);
                 Start {
                     folder: Some(dir),
-                    cookies,
+                    cookies: std::mem::take(&mut profile.cookies),
+                    secure_hosts: std::mem::take(&mut profile.secure_hosts),
                 }
                 .set();
             }

@@ -54,12 +54,11 @@ impl App {
         let loader = Loader::shared();
         loader.forget_cookies(&bubble.url);
         bubble.cookies = loader.count_cookies(&bubble.url);
-        self.worker
-            .run(|store| store.save_cookies(Loader::shared().cookies()));
+        self.worker.run(|store| Loader::shared().save(store));
     }
 
     /// Splits text into lines that fit.
-    fn wrap<'a>(&self, text: &'a str, width: f32) -> Vec<&'a str> {
+    pub fn wrap<'a>(&self, text: &'a str, width: f32) -> Vec<&'a str> {
         let (mut lines, mut start, mut end) = (Vec::new(), 0, 0);
         for (at, _) in text.match_indices(' ').chain([(text.len(), "")]) {
             if end > start && text_width(&self.fonts, Type::Small, &text[start..at]) > width {

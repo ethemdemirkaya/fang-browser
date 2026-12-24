@@ -135,14 +135,12 @@ impl App {
         self.tabs.current().loaded.as_ref()?.link.as_ref()
     }
 
-    /// Whether the mouse is over the button of the page about a problem.
-    pub fn over_notice_button(&self) -> bool {
+    /// The button under the mouse on the page about a problem.
+    pub fn over_notice_button(&self) -> Option<usize> {
         let (width, height) = self.size;
         let place = (self.mouse.0, self.mouse.1 - self.top());
-        self.over == Over::Page
-            && self.problem().is_some_and(|notice| {
-                notice.over_button(&self.fonts, (width, height - self.top()), place)
-            })
+        let notice = self.problem().filter(|_| self.over == Over::Page)?;
+        notice.over_button(&self.fonts, (width, height - self.top()), place)
     }
 
     /// Where the mouse is on the page, if nothing lies over it there.
@@ -252,7 +250,9 @@ impl App {
             window.set_cursor(match self.resize_edge() {
                 Some(edge) => edge.into(),
                 None if text => CursorIcon::Text,
-                None if self.link().is_some() || self.over_notice_button() => CursorIcon::Pointer,
+                None if self.link().is_some() || self.over_notice_button().is_some() => {
+                    CursorIcon::Pointer
+                }
                 None => CursorIcon::Default,
             });
         }
@@ -357,6 +357,7 @@ impl App {
         // A click next to a menu only closes it.
         let popup = matches!(self.overlay, Overlay::Popup(_));
         let bubble = matches!(self.overlay, Overlay::Site(_));
+        let shields = matches!(self.overlay, Overlay::Shields(_));
         self.leave_overlay();
         if self.over != Over::Chrome(Hit::Address) && self.focus != Focus::Page {
             self.focus = Focus::Page;
@@ -365,6 +366,7 @@ impl App {
         match self.over {
             Over::Chrome(Hit::Menu) if popup => {}
             Over::Chrome(Hit::Site) if bubble => {}
+            Over::Chrome(Hit::Shields) if shields => {}
             Over::Chrome(hit) => self.chrome_pressed(hit, double),
             Over::Scrollbar => {
                 let y = self.page_mouse().1;
@@ -381,8 +383,8 @@ impl App {
                 }
             }
             Over::Page if !popup => {
-                if self.over_notice_button() {
-                    return self.press_notice_button();
+                if let Some(button) = self.over_notice_button() {
+                    return self.press_notice_button(button);
                 }
                 self.look_under_mouse();
                 self.drag = match self.link() {
@@ -453,7 +455,7 @@ impl App {
                 self.redraw();
             }
             Hit::Site => self.open_site_bubble(),
-            Hit::Shields => {}
+            Hit::Shields => self.open_shields(),
             Hit::Address => self.click_field(Focus::Address, double),
             Hit::Bookmark => self.act(Action::Bookmark),
             Hit::Menu => self.open_main_menu(),
@@ -557,8 +559,20 @@ impl App {
     }
 
     /// Stops a page that hangs, or loads a page again after a problem.
-    pub fn press_notice_button(&mut self) {
+    pub fn press_notice_button(&mut self, button: usize) {
         match &mut self.tabs.current_mut().loaded {
+            Some(loaded) if let Some(Problem::Insecure(url)) = &loaded.problem => {
+                if button == 0 {
+                    return self.leave_insecure();
+                }
+                Loader::shared().shields().accept_http(url);
+                // Nothing was sent yet if there is still a form, see `Feed::load`.
+                if self.tabs.current().would_send() {
+                    self.send_again();
+                } else {
+                    self.load(self.tabs.active(), None, Reload::Page);
+                }
+            }
             Some(loaded) if loaded.problem.is_none() => {
                 loaded.stop();
                 self.sync();
@@ -568,6 +582,18 @@ impl App {
             }
             _ => self.reload(self.tabs.active(), Reload::Page),
         }
+    }
+
+    /// Goes back from a page without a secure connection, or closes its tab.
+    fn leave_insecure(&mut self) {
+        if self.tabs.current().can_travel(false) {
+            return self.travel(false);
+        }
+        let index = self.tabs.active();
+        if self.tabs.list().len() == 1 {
+            self.tabs.open(None, false);
+        }
+        self.close_tab(index);
     }
 
     pub fn mouse_up(&mut self) {
@@ -594,7 +620,10 @@ impl App {
 
     /// Turns the wheel by `steps`; more than zero is up.
     pub fn wheel(&mut self, steps: f32) {
-        if self.scroll_popup(-steps).is_some() || self.scroll_folders(-steps) {
+        if self.scroll_popup(-steps).is_some()
+            || self.scroll_folders(-steps)
+            || self.scroll_shields(-steps)
+        {
             return;
         }
         if self.modifiers.control_key() {
@@ -698,10 +727,10 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => match (&self.overlay, self.action()) {
                 (Overlay::Editor(_), _) => self.save_mark(),
-                (Overlay::Popup(_) | Overlay::Site(_), Some(action)) => {
+                (Overlay::Popup(_) | Overlay::Site(_) | Overlay::Shields(_), Some(action)) => {
                     self.press_action(action, control);
                 }
-                (Overlay::Popup(_) | Overlay::Site(_), None) => {}
+                (Overlay::Popup(_) | Overlay::Site(_) | Overlay::Shields(_), None) => {}
                 (_, Some(Action::Cancel)) if self.over_button() => self.close_overlay(),
                 _ if self.is_dialog_new() => {}
                 _ => self.act(Action::Confirm),
@@ -766,7 +795,10 @@ impl App {
     /// Shortcuts that work everywhere. Returns whether the key was one.
     fn shortcut(&mut self, key: &Key, control: bool) -> bool {
         let (shift, alt) = (self.modifiers.shift_key(), self.modifiers.alt_key());
-        if matches!(self.overlay, Overlay::Editor(_) | Overlay::Engine(_)) {
+        if matches!(
+            self.overlay,
+            Overlay::Editor(_) | Overlay::Engine(_) | Overlay::Filter(_)
+        ) {
             return false;
         }
         let letter = match key {

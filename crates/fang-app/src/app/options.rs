@@ -1,14 +1,16 @@
 //! The page with the settings: chapters at the left, and cards with rows at the right.
 //! It only has what works.
 
+use super::shields::{Do, describe, list_state};
 use super::view::{GROUND, Panel, rect};
 use super::{Action, App, Focus};
 use crate::backdrop;
+use crate::loader::Loader;
 use crate::profile::{Backdrop, BarMode, Settings};
 use crate::strings::strings;
 use crate::tabs::zoom_step;
 use fang_paint::Flat;
-use fang_shields::Blocking;
+use fang_shields::{Blocking, Cookies, Https, LISTS};
 use fang_store::fold;
 use fang_ui::{Button, CARD, Look, TextField, Type, icons, text_width};
 use std::borrow::Cow;
@@ -20,6 +22,8 @@ const ROW: f32 = 60.0;
 const ENGINE: f32 = 42.0;
 const CHAPTER_ROW: f32 = 44.0;
 const GAP: f32 = 24.0;
+/// Sites with their own shields in the settings.
+const MAX_SITES: usize = 500;
 /// Width of everything together, if there is room.
 const WIDTH: f32 = 1000.0;
 /// Size of a small background picture.
@@ -36,17 +40,19 @@ pub enum Chapter {
     Start,
     Search,
     Shields,
+    Filters,
     Privacy,
     About,
 }
 
 impl Chapter {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Tabs,
         Self::Look,
         Self::Start,
         Self::Search,
         Self::Shields,
+        Self::Filters,
         Self::Privacy,
         Self::About,
     ];
@@ -59,6 +65,7 @@ impl Chapter {
             Self::Start => text.start_page,
             Self::Search => text.search,
             Self::Shields => text.shields,
+            Self::Filters => text.filter_lists,
             Self::Privacy => text.privacy,
             Self::About => text.about,
         }
@@ -71,6 +78,7 @@ impl Chapter {
             Self::Start => icons::PLUS,
             Self::Search => icons::SEARCH,
             Self::Shields => icons::SHIELD,
+            Self::Filters => icons::STOP,
             Self::Privacy => icons::LOCK,
             Self::About => icons::GLOBE,
         }
@@ -120,7 +128,9 @@ struct Row {
 }
 
 enum Control {
-    Switch(bool, Settings),
+    Switch(bool, Action),
+    /// Something that can be taken away.
+    Remove(Action),
     /// Buttons of which one is chosen.
     Choice(Vec<(&'static str, Settings)>),
     Zoom,
@@ -161,7 +171,7 @@ impl App {
                     chapter,
                     $label,
                     $detail,
-                    Control::Switch(now.$field, change),
+                    Control::Switch(now.$field, Action::Set(change)),
                 );
             };
         }
@@ -214,13 +224,24 @@ impl App {
             text.blocking_off => Blocking::Off,
             text.blocking_standard => Blocking::Standard,
             text.blocking_aggressive => Blocking::Aggressive);
-        switch!(upgrade_https, text.upgrade_https, text.upgrade_https_detail);
+        choice!(https, text.upgrade_https, text.upgrade_https_detail,
+            text.blocking_off => Https::Off,
+            text.blocking_standard => Https::Standard,
+            text.https_strict => Https::Strict);
+        choice!(cookies, text.cookies, text.cookies_detail,
+            text.cookies_allow => Cookies::Allow,
+            text.cookies_third => Cookies::BlockThirdParty,
+            text.cookies_all => Cookies::BlockAll);
+        switch!(forget, text.forget_site, text.forget_detail);
+        switch!(no_scripts, text.no_scripts, text.scripts_note);
+        switch!(hide_fingerprint, text.hide_fingerprint, text.scripts_note);
         switch!(
             strip_tracking,
             text.strip_tracking,
             text.strip_tracking_detail
         );
         switch!(debounce, text.debounce, text.debounce_detail);
+        switch!(only_ads, text.only_ads, text.only_ads_detail);
 
         chapter = Chapter::Privacy;
         choice!(history_days, text.keep_history, "",
@@ -253,7 +274,53 @@ impl App {
             },
         });
         rows.splice(place..place, engines);
+        self.shields_rows(&mut rows);
         rows
+    }
+
+    /// Sites with their own shields, and everything about filter lists.
+    fn shields_rows(&self, rows: &mut Vec<Row>) {
+        let text = strings();
+        let mut add = |chapter, label: String, detail: String, control| {
+            rows.push(Row {
+                chapter,
+                label: label.into(),
+                detail: detail.into(),
+                control,
+            });
+        };
+        let sites = Loader::shared().shields().sites();
+        for (index, (site, rules)) in sites.into_iter().enumerate().take(MAX_SITES) {
+            let remove = Control::Remove(Action::Shields(Do::RemoveSite(index)));
+            add(Chapter::Shields, site, describe(&rules), remove);
+        }
+        for (index, list) in LISTS.iter().enumerate() {
+            let on = self.filters.is_on(list);
+            let mut detail = list.licence.to_owned();
+            if on {
+                detail = format!("{} · {detail}", list_state(list.url));
+            }
+            let switch = Control::Switch(on, Action::Shields(Do::FilterList(index)));
+            add(Chapter::Filters, list.name.into(), detail, switch);
+        }
+        let button = |label, action| Control::Button(label, Action::Shields(action));
+        let (label, detail) = (text.update_lists, text.update_lists_detail);
+        let update = button(text.update, Do::UpdateLists);
+        add(Chapter::Filters, label.into(), detail.into(), update);
+        let (label, detail) = (text.own_lists, text.own_lists_detail);
+        let new = button(text.add, Do::AddList);
+        add(Chapter::Filters, label.into(), detail.into(), new);
+        for (index, url) in self.filters.lists.iter().enumerate() {
+            let remove = Control::Remove(Action::Shields(Do::RemoveList(index)));
+            add(Chapter::Filters, url.clone(), list_state(url), remove);
+        }
+        let (label, detail) = (text.own_rules, text.own_rules_detail);
+        let new = button(text.add, Do::AddRule);
+        add(Chapter::Filters, label.into(), detail.into(), new);
+        for (index, rule) in self.filters.rules.iter().enumerate() {
+            let remove = Control::Remove(Action::Shields(Do::RemoveRule(index)));
+            add(Chapter::Filters, rule.clone(), String::new(), remove);
+        }
     }
 
     pub fn open_source(&mut self) {
@@ -288,6 +355,7 @@ impl App {
                 "{} {} {} {}",
                 match row.control {
                     Control::Engine { .. } => strings().search_engine,
+                    Control::Remove(Action::Shields(Do::RemoveSite(_))) => strings().site_rules,
                     _ => "",
                 },
                 row.chapter.name(),
@@ -367,9 +435,9 @@ impl App {
     ) {
         let (left, end) = (area.x + 18.0, area.x + area.width - 18.0);
         let head = rect(area.x, area.y, area.width, ROW);
-        if let Control::Switch(_, change) = row.control {
+        if let Control::Switch(_, action) = row.control {
             let inside = rect(area.x + 4.0, area.y + 4.0, area.width - 8.0, ROW - 8.0);
-            panel.add(inside, Look::Row, Some(Action::Set(change)));
+            panel.add(inside, Look::Row, Some(action));
         }
         if let Control::Engine { index, chosen, own } = row.control {
             return self.engine_row(row, (index, chosen, own), area, panel);
@@ -401,7 +469,8 @@ impl App {
             );
             let detail = rect(label, middle + 1.0, width, 18.0);
             let room = match row.control {
-                Control::Switch(..) | Control::Button(..) => width - 60.0,
+                Control::Switch(..) | Control::Remove(_) => width - 60.0,
+                Control::Button(name, _) => width - self.button_width(name) - 16.0,
                 _ => width,
             };
             panel.dim(
@@ -442,6 +511,10 @@ impl App {
                 panel.button(area, *name, Button::Plain, *action);
             }
             Control::Engine { .. } => {}
+            Control::Remove(action) => {
+                let bin = rect(end - 28.0, middle - 14.0, 28.0, 28.0);
+                panel.icon(bin, icons::BIN, 0, *action);
+            }
             Control::Backdrops => self.backdrops(page, left, area.y + ROW, end, panel),
             Control::Fact(fact) => {
                 let width = text_width(&self.fonts, Type::Normal, fact) + 1.0;

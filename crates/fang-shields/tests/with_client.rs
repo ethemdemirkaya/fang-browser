@@ -26,11 +26,14 @@ impl Guard for ShieldGuard {
             source: request.initiator.as_ref(),
             kind,
             method: &request.method,
+            log: self.0.log(request.page).as_deref(),
         });
         match decision {
             Decision::Allow => Verdict::Allow,
             Decision::Block => Verdict::Block,
             Decision::Replace(url) => Verdict::Replace(url),
+            Decision::Guess(url) => Verdict::Try(url),
+            Decision::Insecure => Verdict::Insecure,
         }
     }
 }
@@ -84,7 +87,12 @@ fn guards_the_client() {
 
     // The tracker hides behind a redirect.
     let top = home.join("/page").unwrap();
-    let image = Request::resource(Kind::Image, home.join("/pixel").unwrap(), &top);
+    let log = shields.start_page();
+    let pixel = home.join("/pixel").unwrap();
+    let image = Request {
+        page: log.id(),
+        ..Request::resource(Kind::Image, pixel, &top)
+    };
     assert_eq!(client.send(&image).unwrap_err(), Error::Blocked);
-    assert_eq!(shields.blocked_on(&top), 1);
+    assert_eq!(log.count(), 1);
 }

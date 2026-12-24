@@ -2,9 +2,10 @@
 //! history never holds up the interface.
 
 use crate::app::{App, Event, SendEvent};
-use fang_shields::Blocking;
+use crate::filters::Filters;
+use fang_shields::{Blocking, Cookies, Https};
 use fang_store::{
-    Clear, Cookie, Engines, Error, Key, LastSession, Result, Store, Value, keys, now,
+    Clear, Cookie, Engines, Error, Key, LastSession, Result, SecureHost, Store, Value, keys, now,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -62,22 +63,6 @@ impl Backdrop {
     }
 }
 
-fn blocking(text: &str) -> Blocking {
-    match text {
-        "off" => Blocking::Off,
-        "aggressive" => Blocking::Aggressive,
-        _ => Blocking::Standard,
-    }
-}
-
-fn blocking_name(blocking: Blocking) -> String {
-    match blocking {
-        Blocking::Off => "off".into(),
-        Blocking::Standard => "standard".into(),
-        Blocking::Aggressive => "aggressive".into(),
-    }
-}
-
 /// The settings that the interface needs all the time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -94,7 +79,12 @@ pub struct Settings {
     pub sites: bool,
     pub numbers: bool,
     pub blocking: Blocking,
-    pub upgrade_https: bool,
+    pub https: Https,
+    pub cookies: Cookies,
+    pub no_scripts: bool,
+    pub hide_fingerprint: bool,
+    pub forget: bool,
+    pub only_ads: bool,
     pub strip_tracking: bool,
     pub debounce: bool,
     // Where the suggestions in the address bar come from.
@@ -124,8 +114,17 @@ impl Settings {
             clock: store.setting(&keys::START_CLOCK)?,
             sites: store.setting(&keys::START_SITES)?,
             numbers: store.setting(&keys::START_NUMBERS)?,
-            blocking: blocking(&store.setting(&keys::BLOCKING)?),
-            upgrade_https: store.setting(&keys::UPGRADE_HTTPS)?,
+            blocking: Blocking::from_name(&store.setting(&keys::BLOCKING)?).unwrap_or_default(),
+            https: match Https::from_name(&store.setting(&keys::HTTPS)?) {
+                Some(https) => https,
+                None if store.setting(&keys::UPGRADE_HTTPS)? => Https::Standard,
+                None => Https::Off,
+            },
+            cookies: Cookies::from_name(&store.setting(&keys::COOKIES)?).unwrap_or_default(),
+            no_scripts: store.setting(&keys::NO_SCRIPTS)?,
+            hide_fingerprint: store.setting(&keys::HIDE_FINGERPRINT)?,
+            forget: store.setting(&keys::FORGET)?,
+            only_ads: store.setting(&keys::ONLY_ADS)?,
             strip_tracking: store.setting(&keys::STRIP_TRACKING)?,
             debounce: store.setting(&keys::DEBOUNCE)?,
             suggest_history: store.setting(&keys::SUGGEST_HISTORY)?,
@@ -139,7 +138,12 @@ impl Settings {
     pub fn shields(self) -> fang_shields::Settings {
         fang_shields::Settings {
             blocking: self.blocking,
-            upgrade_https: self.upgrade_https,
+            https: self.https,
+            cookies: self.cookies,
+            no_scripts: self.no_scripts,
+            hide_fingerprint: self.hide_fingerprint,
+            forget: self.forget,
+            only_ads: self.only_ads,
             strip_tracking: self.strip_tracking,
             debounce: self.debounce,
         }
@@ -191,17 +195,26 @@ impl Settings {
             old.backdrop.name(),
             self.backdrop.name(),
         )?;
-        put(
-            store,
-            &keys::BLOCKING,
-            blocking_name(old.blocking),
-            blocking_name(self.blocking),
-        )?;
+        let names = [
+            (&keys::BLOCKING, old.blocking.name(), self.blocking.name()),
+            (&keys::HTTPS, old.https.name(), self.https.name()),
+            (&keys::COOKIES, old.cookies.name(), self.cookies.name()),
+        ];
+        for (key, old, new) in names {
+            put(store, key, old.to_owned(), new.to_owned())?;
+        }
         let switches = [
             (&keys::START_CLOCK, old.clock, self.clock),
             (&keys::START_SITES, old.sites, self.sites),
             (&keys::START_NUMBERS, old.numbers, self.numbers),
-            (&keys::UPGRADE_HTTPS, old.upgrade_https, self.upgrade_https),
+            (&keys::NO_SCRIPTS, old.no_scripts, self.no_scripts),
+            (
+                &keys::HIDE_FINGERPRINT,
+                old.hide_fingerprint,
+                self.hide_fingerprint,
+            ),
+            (&keys::FORGET, old.forget, self.forget),
+            (&keys::ONLY_ADS, old.only_ads, self.only_ads),
             (
                 &keys::STRIP_TRACKING,
                 old.strip_tracking,
@@ -240,8 +253,12 @@ pub struct Profile {
     pub engines: Engines,
     /// Zoom in percent by host, for sites that have their own.
     pub zooms: HashMap<String, u32>,
+    /// The settings of all sites.
+    pub sites: Vec<(String, String, String)>,
+    pub filters: Filters,
     pub last: LastSession,
     pub cookies: Vec<Cookie>,
+    pub secure_hosts: Vec<SecureHost>,
     /// Requests that were blocked in all earlier sessions.
     pub blocked: i64,
     /// The tabs of the last time crashed Fang twice in a row.
@@ -289,7 +306,6 @@ impl Profile {
 
     fn read(mut store: Store) -> Result<Self> {
         let settings = Settings::read(&store)?;
-        let zooms = zooms(store.sites()?);
         let last = store.begin_session()?;
         let crashes_again = last.crashed && store.setting(&keys::RECOVERING)?;
         store.set_setting(&keys::RECOVERING, &last.crashed)?;
@@ -297,12 +313,16 @@ impl Profile {
             // The crash was an exit too.
             erased(clear_on_exit(&mut store))?;
         }
+        let sites = store.sites()?;
         Ok(Self {
             cookies: store.cookies()?,
+            secure_hosts: store.secure_hosts()?,
+            filters: Filters::read(&store)?,
             blocked: store.setting(&keys::BLOCKED)?,
             engines: store.search_engines()?,
             settings,
-            zooms,
+            zooms: zooms(&sites),
+            sites,
             last,
             crashes_again,
             trouble: None,
@@ -312,10 +332,10 @@ impl Profile {
 }
 
 /// Zoom in percent by host, from the settings of all sites.
-pub fn zooms(sites: Vec<(String, String, String)>) -> HashMap<String, u32> {
-    let zooms = sites.into_iter().filter(|(_, name, _)| name == "zoom");
+pub fn zooms(sites: &[(String, String, String)]) -> HashMap<String, u32> {
+    let zooms = sites.iter().filter(|(_, name, _)| name == "zoom");
     zooms
-        .filter_map(|(site, _, value)| Some((site, value.parse().ok()?)))
+        .filter_map(|(site, _, value)| Some((site.clone(), value.parse().ok()?)))
         .collect()
 }
 

@@ -14,3 +14,5 @@ url = "2.5"
 
 [dev-dependencies]
 fang-net.workspace = true
+# The checksum of the engine, to test data that somebody changed on purpose.
+seahash = "4.1"

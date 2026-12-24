@@ -1,7 +1,7 @@
 //! The window: passes on what Windows says to the app, and puts its picture on the screen.
 
 use crate::app::{App, Bounds, Button, Event, Part, SendEvent, wait_for_screen};
-use crate::loader::Loader;
+
 use crate::profile::Profile;
 use fang_net::Url;
 use fang_paint::Canvas;
@@ -56,13 +56,13 @@ impl Events {
 
     /// Opens the window and runs until it is closed.
     pub fn run(self, profile: Profile, url: Option<Url>) -> Result<(), Box<dyn Error>> {
-        std::thread::spawn(|| Loader::shared().update_lists());
         let mut shell = Shell {
             app: App::new(profile, url, self.sender()),
             surface: None,
             next_spin: Instant::now(),
             error: None,
         };
+        shell.app.update_filters(false);
         self.0.run_app(&mut shell)?;
         shell.error.map_or(Ok(()), Err)
     }

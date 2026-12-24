@@ -1,18 +1,16 @@
 //! Connects the network client with the shields.
 
 use fang_net::{
-    CacheMode, Cancel, Certificate, Client, Config, Cookie, Error, Guard, Kind, Partial, Request,
-    Response, SameSite, Site, Url, Verdict,
+    CacheMode, Cancel, Certificate, Client, Config, Cookie, CookiePolicy, Error, Guard, Kind,
+    Partial, Request, Response, SameSite, SecureHost, Site, Url, Verdict,
 };
-use fang_shields::{Decision, LISTS, Shields};
+use fang_shields::{Cookies, Decision, Log, Shields, SiteRules};
 use fang_store::Time;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fs, io};
-
-/// The authors of the lists ask people not to download them more often.
-const LIST_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 
 /// Large files need a while on a slow line.
 const UPLOAD_TIME: Duration = Duration::from_secs(10 * 60);
@@ -22,6 +20,8 @@ const CACHE: usize = 256 << 20;
 
 const MAX_ICON: u64 = 1 << 20;
 const MAX_PHRASES: u64 = 64 << 10;
+/// Hosts without https on the way to one page.
+const MAX_RETRIES: usize = 5;
 
 /// Shared by all tabs.
 static SHARED: LazyLock<Loader> = LazyLock::new(|| {
@@ -32,13 +32,15 @@ static SHARED: LazyLock<Loader> = LazyLock::new(|| {
         config.cache_dir = Some(folder.join("cache"));
     }
     let loader = Loader {
-        rules: start.folder.map(|folder| folder.join("filters.dat")),
+        folder: start.folder,
         ..Loader::with(config)
     };
-    if let Some(data) = loader.rules.as_ref().and_then(|file| fs::read(file).ok()) {
-        // Rules of another version are refused and downloaded again.
-        let _ = loader.shields.restore(&data);
+    if let Some(data) = loader.rules().and_then(|file| fs::read(file).ok()) {
+        // Rules of another version are refused and made again.
+        let _ = loader.shields.restore(data);
     }
+    let hosts = start.secure_hosts.into_iter().filter_map(secure_host);
+    loader.client.hsts().import(hosts);
     let cookies = start.cookies.into_iter().filter_map(from_saved);
     loader.client.cookies().import(cookies);
     loader
@@ -48,6 +50,7 @@ static SHARED: LazyLock<Loader> = LazyLock::new(|| {
 static START: Mutex<Start> = Mutex::new(Start {
     folder: None,
     cookies: Vec::new(),
+    secure_hosts: Vec::new(),
 });
 
 #[derive(Default)]
@@ -55,6 +58,7 @@ pub struct Start {
     /// The folder of the profile. Without it, nothing is read from the disk or written to it.
     pub folder: Option<PathBuf>,
     pub cookies: Vec<fang_store::Cookie>,
+    pub secure_hosts: Vec<fang_store::SecureHost>,
 }
 
 impl Start {
@@ -66,8 +70,21 @@ impl Start {
 pub struct Loader {
     client: Client,
     shields: Arc<Shields>,
-    /// Where the filter rules are kept.
-    rules: Option<PathBuf>,
+    /// The folder of the profile, for the filter rules.
+    folder: Option<PathBuf>,
+}
+
+/// A page to load.
+pub struct Visit<'a> {
+    pub url: &'a Url,
+    /// The page with the link, if there was one.
+    pub from: Option<&'a Url>,
+    /// What a form sends, with its type.
+    pub post: Option<(&'a str, Vec<u8>)>,
+    pub cache: CacheMode,
+    pub cancel: &'a Cancel,
+    /// Notes what is blocked.
+    pub log: &'a Log,
 }
 
 struct ShieldGuard(Arc<Shields>);
@@ -91,11 +108,32 @@ impl Guard for ShieldGuard {
             source: request.initiator.as_ref(),
             kind,
             method: &request.method,
+            log: self.0.log(request.page).as_deref(),
         });
         match decision {
             Decision::Allow => Verdict::Allow,
             Decision::Block => Verdict::Block,
             Decision::Replace(url) => Verdict::Replace(url),
+            Decision::Guess(url) => Verdict::Try(url),
+            Decision::Insecure => Verdict::Insecure,
+        }
+    }
+
+    fn cookies(&self, request: &Request) -> Option<CookiePolicy> {
+        let top = match request.kind {
+            Kind::Document => &request.url,
+            _ => request.top.as_ref().unwrap_or(&request.url),
+        };
+        Some(match self.0.rules_on(top).cookies {
+            Cookies::Allow => CookiePolicy::PartitionThirdParty,
+            Cookies::BlockThirdParty => CookiePolicy::BlockThirdParty,
+            Cookies::BlockAll => CookiePolicy::BlockAll,
+        })
+    }
+
+    fn cookies_refused(&self, request: &Request) {
+        if let Some(log) = self.0.log(request.page) {
+            self.0.cookies_refused(&log, &request.url);
         }
     }
 }
@@ -110,12 +148,14 @@ impl Loader {
         let shields = Arc::new(Shields::default());
         let client = Client::new(Config {
             guard: Some(Arc::new(ShieldGuard(shields.clone()))),
+            // For everything that does not ask the guard.
+            cookies: CookiePolicy::BlockThirdParty,
             ..config
         });
         Self {
             client,
             shields,
-            rules: None,
+            folder: None,
         }
     }
 
@@ -123,8 +163,46 @@ impl Loader {
         &SHARED
     }
 
-    pub fn set_shields(&self, settings: fang_shields::Settings) {
-        self.shields.set_settings(settings);
+    pub fn shields(&self) -> &Shields {
+        &self.shields
+    }
+
+    /// Takes over the rules of sites from the settings of all sites in the profile.
+    pub fn restore_sites(&self, sites: &[(String, String, String)]) {
+        let sites = sites.iter().filter(|(_, name, _)| name == "shields");
+        self.shields
+            .restore_sites(sites.map(|(site, _, value)| (site.clone(), SiteRules::parse(value))));
+    }
+
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// Where the filter rules are kept.
+    fn rules(&self) -> Option<PathBuf> {
+        Some(self.folder()?.join("filters.dat"))
+    }
+
+    pub fn has_rules(&self) -> bool {
+        self.shields.has_rules()
+    }
+
+    /// Uses new filter rules, also after the next start. Returns `false` if they are damaged.
+    pub fn use_rules(&self, rules: Vec<u8>) -> bool {
+        if let Some(file) = self.rules() {
+            // Without the file, the next start makes the rules again.
+            let _ = replace_file(&file, &rules);
+        }
+        self.shields.restore(rules).is_ok()
+    }
+
+    /// Sends a request that belongs to no page.
+    pub fn send(&self, request: &Request) -> Result<Response, Error> {
+        self.client.send(request)
+    }
+
+    pub fn close_idle(&self) {
+        self.client.close_idle();
     }
 
     /// Ads and trackers that were blocked since the start.
@@ -132,40 +210,76 @@ impl Loader {
         self.shields.blocked()
     }
 
-    /// Loads a page. `from` is the page with the link, if there was one, and `post` is what a
-    /// form sends. `watch` sees the page while it arrives, and must be quick.
-    pub fn page(
-        &self,
-        url: &Url,
-        from: Option<&Url>,
-        post: Option<(&str, Vec<u8>)>,
-        cache: CacheMode,
-        cancel: &Cancel,
-        watch: &mut dyn FnMut(Partial),
-    ) -> Result<Response, Error> {
+    /// Loads a page. `watch` sees it while it arrives, and must be quick.
+    pub fn page(&self, visit: Visit, watch: &mut dyn FnMut(Partial)) -> Result<Response, Error> {
+        let Visit {
+            url,
+            from,
+            post,
+            cache,
+            cancel,
+            log,
+        } = visit;
         let mut request = match from {
             Some(from) => Request::link(url.clone(), from),
             None => Request::page(url.clone()),
         };
         request.cache = cache;
         request.cancel = cancel.clone();
-        let sends = post.is_some();
         if let Some((kind, body)) = post {
             request.method = "POST".into();
             request.headers.push(("Content-Type".into(), kind.into()));
             request.timeout = request.timeout.max(UPLOAD_TIME);
             request.body = body;
         }
-        self.shields.start_page(url);
-        let result = self.client.send_watched(&request, watch);
-        match result {
+        request.page = log.id();
+        self.with_retries(request, log, |request| {
+            let mut answered = false;
+            let result = self.client.send_watched(request, &mut |partial| {
+                answered = true;
+                watch(partial);
+            });
+            (result, answered)
+        })
+    }
+
+    /// Calls `send` until the page has come over https, or over http where that is allowed.
+    /// `send` also tells whether a part of the page has arrived already.
+    fn with_retries(
+        &self,
+        mut request: Request,
+        log: &Log,
+        mut send: impl FnMut(&Request) -> (Result<Response, Error>, bool),
+    ) -> Result<Response, Error> {
+        for _ in 0..MAX_RETRIES {
+            self.shields.restart_page(log);
+            let (result, answered) = send(&request);
             // The shields tried https first, but some old servers only speak http.
-            Err(error) if url.scheme() == "http" && allows_http(&error, sends) => {
-                self.shields.allow_http(url);
-                self.client.send_watched(&request, watch)
+            let Some(plain) = log.trying().filter(|_| !answered) else {
+                return result;
+            };
+            let sends = request.method != "GET";
+            // The first server already has the form. It must not get it again, but the answer
+            // to which it leads can be asked for alone.
+            let only_answer = sends && log.redirected();
+            let sent = sends && !log.is_safe();
+            let failed = result
+                .as_ref()
+                .is_err_and(|error| allows_http(error, sent) && !(only_answer && sent));
+            if !failed {
+                return result;
             }
-            result => result,
+            if !self.shields.upgrade_failed(log) {
+                return Err(Error::Insecure);
+            }
+            if only_answer {
+                request.method = "GET".into();
+                request.headers.clear();
+                request.body = Vec::new();
+                request.url = plain;
+            }
         }
+        Err(Error::Insecure)
     }
 
     /// Loads something that the page `top` needs.
@@ -173,11 +287,12 @@ impl Loader {
         &self,
         kind: Kind,
         url: Url,
-        top: &Url,
+        (top, page): (&Url, &Log),
         cancel: &Cancel,
         cache: CacheMode,
     ) -> Result<Response, Error> {
         self.client.send(&Request {
+            page: page.id(),
             cache,
             cancel: cancel.clone(),
             ..Request::resource(kind, url, top)
@@ -189,11 +304,12 @@ impl Loader {
     pub fn icon(
         &self,
         url: Url,
-        top: &Url,
+        (top, page): (&Url, &Log),
         cancel: &Cancel,
         cache: CacheMode,
     ) -> Result<Response, Error> {
         self.client.send(&Request {
+            page: page.id(),
             credentials: Site::of(&url) == Site::of(top),
             cache,
             max_body: Some(MAX_ICON),
@@ -243,48 +359,6 @@ impl Loader {
         fang_shields::hiding_css(found.hide.iter().chain(&named))
     }
 
-    /// Downloads the filter lists again if they are old. If that fails, the old ones stay
-    /// and the next start tries again.
-    pub fn update_lists(&self) {
-        let saved = self.rules.as_ref().and_then(|file| {
-            let changed = fs::metadata(file).ok()?.modified().ok()?;
-            changed.elapsed().ok()
-        });
-        let fresh = saved.is_some_and(|age| age < LIST_AGE);
-        if fresh && self.shields.save().is_some() {
-            return;
-        }
-        let turkish = sys_locale::get_locale().is_some_and(|locale| locale.starts_with("tr"));
-        let lists: Vec<_> = LISTS
-            .iter()
-            .filter(|list| list.default || (turkish && list.name == "AdGuard Turkish"))
-            .copied()
-            .collect();
-        let updated = self.shields.update(&lists, |list| {
-            let url = Url::parse(list.url).map_err(|error| error.to_string())?;
-            let request = Request {
-                credentials: false,
-                cache: CacheMode::Off,
-                ..Request::page(url)
-            };
-            let response = self
-                .client
-                .send(&request)
-                .map_err(|error| error.to_string())?;
-            if response.status != 200 {
-                return Err(format!("status {}", response.status));
-            }
-            String::from_utf8(response.body).map_err(|error| error.to_string())
-        });
-        if updated.is_ok()
-            && let Some(file) = &self.rules
-            && let Some(data) = self.shields.save()
-        {
-            let _ = replace_file(file, &data);
-        }
-        self.client.close_idle();
-    }
-
     pub fn certificate(&self, url: &Url) -> Option<Certificate> {
         self.client.certificate(url)
     }
@@ -297,6 +371,31 @@ impl Loader {
     /// Deletes the cookies of a site, and those of others on its pages.
     pub fn forget_cookies(&self, url: &Url) {
         self.client.cookies().clear_site(url);
+    }
+
+    /// Deletes everything that sites have stored here which are not open any more, if the
+    /// person wants that. `open` and `closed` are registrable domains, and `closed` are those
+    /// that may have files here but no cookies.
+    pub fn forget_closed(&self, open: &BTreeSet<String>, closed: &BTreeSet<String>) {
+        let mut sites = self.client.cookies().domains();
+        sites.extend(closed.iter().cloned());
+        let own = self.shields.sites().into_iter();
+        sites.extend(own.map(|(site, _)| site));
+        for site in sites.difference(open) {
+            if self.shields.forgets_site(site)
+                && let Ok(url) = Url::parse(&format!("https://{site}/"))
+            {
+                self.client.clear_site(&url);
+            }
+        }
+    }
+
+    /// Writes the cookies that outlive the session, and the hosts that only want secure
+    /// connections.
+    pub fn save(&self, store: &mut fang_store::Store) -> fang_store::Result<()> {
+        store.save_cookies(self.cookies())?;
+        let hosts = self.client.hsts().export().into_iter();
+        store.save_secure_hosts(hosts.filter_map(stored_host).collect())
     }
 
     /// The cookies that outlive the session.
@@ -312,6 +411,12 @@ impl Loader {
         old.retain(|cookie| (cookie.created as Time) < since / 1000);
         jar.clear();
         jar.import(old);
+        let hsts = self.client.hsts();
+        let mut hosts = hsts.export();
+        hosts.retain(|host| (host.created as Time) < since / 1000);
+        hsts.clear();
+        hsts.import(hosts);
+        self.shields.forget_http();
         self.client.clear_cache();
     }
 }
@@ -321,9 +426,27 @@ impl Loader {
 fn allows_http(error: &Error, sends: bool) -> bool {
     match error {
         Error::Connect(_) | Error::Certificate(_) | Error::Tls(_) => true,
-        Error::Timeout | Error::Io(_) => !sends,
+        Error::Timeout | Error::Io(_) | Error::TooManyRedirects => !sends,
         _ => false,
     }
+}
+
+fn secure_host(host: fang_store::SecureHost) -> Option<SecureHost> {
+    Some(SecureHost {
+        host: host.host,
+        subdomains: host.subdomains,
+        expires: host.expires.try_into().ok()?,
+        created: host.created.try_into().ok()?,
+    })
+}
+
+fn stored_host(host: SecureHost) -> Option<fang_store::SecureHost> {
+    Some(fang_store::SecureHost {
+        host: host.host,
+        subdomains: host.subdomains,
+        expires: host.expires.try_into().ok()?,
+        created: host.created.try_into().ok()?,
+    })
 }
 
 /// `None` for a cookie that ends with the session.
@@ -370,7 +493,7 @@ fn from_saved(cookie: fang_store::Cookie) -> Option<Cookie> {
 }
 
 /// A crash in the middle leaves the old file.
-fn replace_file(file: &Path, data: &[u8]) -> io::Result<()> {
+pub fn replace_file(file: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }

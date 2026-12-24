@@ -204,6 +204,7 @@ impl App {
         let editor = match &mut self.overlay {
             Overlay::Editor(editor) => editor,
             Overlay::Engine(dialog) => return Some(dialog.field(self.focus)),
+            Overlay::Filter(dialog) => return Some(&mut dialog.field),
             _ => return None,
         };
         match self.focus {
@@ -218,7 +219,7 @@ impl App {
             (Overlay::Editor(editor), Focus::Name) if editor.link.is_some() => Focus::Link,
             (Overlay::Engine(_), Focus::Name) => Focus::Keyword,
             (Overlay::Engine(_), Focus::Keyword) => Focus::Link,
-            (Overlay::Editor(_) | Overlay::Engine(_), _) => Focus::Name,
+            (Overlay::Editor(_) | Overlay::Engine(_) | Overlay::Filter(_), _) => Focus::Name,
             _ => return false,
         };
         if let Some(field) = self.editor_field() {

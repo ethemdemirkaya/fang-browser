@@ -1141,7 +1141,7 @@ fn a_page_that_stopped_can_be_loaded_again() {
     let mut places = (0..500).map(|y| (230.0, top + y as f32));
     let button = places.find(|(x, y)| {
         browser.app.mouse_moved(*x, *y);
-        browser.app.over_notice_button()
+        browser.app.over_notice_button().is_some()
     });
     browser.click(button.unwrap(), Button::Left);
     assert!(browser.app.tabs.current().has_page());

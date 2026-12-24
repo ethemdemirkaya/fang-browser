@@ -6,7 +6,7 @@
 
 use crate::content::{is_html, mime};
 use crate::fonts::{self, MAX_DOWNLOADS, MAX_INSTALLED};
-use crate::loader::Loader;
+use crate::loader::{Loader, Visit};
 use crate::pictures::MAX_PICTURES;
 use crate::post::Post;
 use crate::renderer;
@@ -14,12 +14,13 @@ use crate::strings::strings;
 use crate::tabs::is_web;
 use fang_forms::File;
 use fang_image::Format;
-use fang_net::{CacheMode, Cancel, Kind, Response, Url};
+use fang_net::{CacheMode, Cancel, Error, Kind, Response, Url};
 use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
 use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::{Frame, Mode, Process};
+use fang_shields::Log;
 use fang_store::icon_site;
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
@@ -64,6 +65,8 @@ pub fn memory() -> u64 {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {
     Load(String),
+    /// There is no secure connection to this http address, and the settings want one.
+    Insecure(Url),
     /// A type of file that cannot be shown.
     Unsupported(String),
     Crashed,
@@ -211,12 +214,16 @@ struct State {
     reported: bool,
     /// An [`Event::News`] is on its way, so a flood of messages does not flood the window.
     notified: bool,
+    /// As much of the log as the window was told about.
+    logged: usize,
 }
 
 /// What the threads of a page share with the window.
 struct Link {
     id: u64,
     process: OnceLock<Process>,
+    /// What the shields blocked on this page.
+    log: Arc<Log>,
     closed: AtomicBool,
     /// Stops the downloads of files for the page.
     files: Cancel,
@@ -268,9 +275,17 @@ impl Link {
         if std::mem::replace(&mut state.reported, true) {
             return;
         }
-        let loaded = Loaded::new(&state, side);
+        let loaded = Loaded::new(&state, side, self.log.clone());
         drop(state);
         (self.notify)(Event::Page(self.id, Box::new(loaded)));
+    }
+
+    /// Tells the window if more was blocked.
+    fn tell_blocked(&self) {
+        let changes = self.log.changes();
+        if std::mem::replace(&mut self.state().logged, changes) != changes {
+            self.change(|_| {});
+        }
     }
 
     fn fail(&self, problem: Problem) {
@@ -315,6 +330,7 @@ fn load_with(
     let link = Arc::new(Link {
         id,
         process: OnceLock::new(),
+        log: loader.shields().start_page(),
         closed: AtomicBool::new(false),
         files: Cancel::new(),
         state: Mutex::new(State {
@@ -335,6 +351,7 @@ fn load_with(
             problem: None,
             reported: false,
             notified: false,
+            logged: 0,
         }),
         answer: Condvar::new(),
         notify,
@@ -412,8 +429,16 @@ impl Feed<'_> {
         } else {
             order.reload.page()
         };
-        let from = order.from.as_ref();
-        let result = loader.page(&order.url, from, post, cache, cancel, &mut |partial| {
+        let log = self.link.log.clone();
+        let visit = Visit {
+            url: &order.url,
+            from: order.from.as_ref(),
+            post,
+            cache,
+            cancel,
+            log: &log,
+        };
+        let result = loader.page(visit, &mut |partial| {
             let kind = kind_of(partial.headers);
             self.posted = partial.method == "POST";
             if is_supported(&kind) {
@@ -439,7 +464,22 @@ impl Feed<'_> {
             Err(_) if self.link.state().reported => {
                 let _ = self.send.send(ToPage::End);
             }
-            Err(error) => self.link.fail(Problem::Load(error.to_string())),
+            Err(error) => {
+                let plain = log.trying().filter(|_| error == Error::Insecure);
+                let Some(url) = plain else {
+                    return self.link.fail(Problem::Load(error.to_string()));
+                };
+                if order.post.is_some() {
+                    self.link.change(|state| {
+                        // The form is only kept for later if no server has it yet.
+                        state.posted = !log.redirected();
+                        if log.redirected() {
+                            state.url = url.clone();
+                        }
+                    });
+                }
+                self.link.fail(Problem::Insecure(url));
+            }
         }
     }
 
@@ -696,7 +736,8 @@ impl Files {
                 let top = link.state().url.clone();
                 // Writes to the pipe itself, so that a page that does not read its files
                 // gets no more of them, and they do not fill the RAM here.
-                let answer = fetch(loader, (kind, url), &top, &link.files, cache);
+                let answer = fetch(loader, (kind, url), (&top, &link.log), &link.files, cache);
+                link.tell_blocked();
                 let (kind, body) = answer.map_or((String::new(), None), |(kind, body)| {
                     (short(&kind), Some(body))
                 });
@@ -710,7 +751,7 @@ impl Files {
 fn fetch(
     loader: &Loader,
     (kind, url): (Wanted, Url),
-    top: &Url,
+    top: (&Url, &Log),
     cancel: &Cancel,
     cache: CacheMode,
 ) -> Option<(String, Vec<u8>)> {
@@ -772,6 +813,10 @@ pub struct Loaded {
     used: Option<Option<u32>>,
     /// The files that the person chose on this page. The page only knows their numbers.
     pub files: Vec<PathBuf>,
+    /// What the shields blocked on this page.
+    pub log: Arc<Log>,
+    /// How much of it the window has shown.
+    logged: usize,
     /// There are new pixels, or something else is new. Kept until the window asks.
     painted: bool,
     changed: bool,
@@ -841,7 +886,7 @@ impl Side {
 }
 
 impl Loaded {
-    fn new(state: &State, side: Option<Side>) -> Self {
+    fn new(state: &State, side: Option<Side>, log: Arc<Log>) -> Self {
         Self {
             url: state.url.clone(),
             title: state.title.clone(),
@@ -859,6 +904,8 @@ impl Loaded {
             active: true,
             used: None,
             files: Vec::new(),
+            logged: log.changes(),
+            log,
             painted: true,
             changed: true,
             side,
@@ -884,6 +931,8 @@ impl Loaded {
             active: true,
             used: None,
             files: Vec::new(),
+            log: Arc::default(),
+            logged: 0,
             painted: true,
             changed: true,
             side: None,
@@ -1005,6 +1054,12 @@ impl Loaded {
     /// Whether there are new pixels since the last call.
     pub fn take_painted(&mut self) -> bool {
         std::mem::take(&mut self.painted)
+    }
+
+    /// Whether more was blocked since the last call.
+    pub fn take_blocked(&mut self) -> bool {
+        let changes = self.log.changes();
+        std::mem::replace(&mut self.logged, changes) != changes
     }
 
     /// Whether the title, the size or something else is new since the last call.

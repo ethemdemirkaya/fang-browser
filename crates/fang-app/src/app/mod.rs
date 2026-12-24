@@ -15,12 +15,14 @@ mod omnibox;
 mod options;
 mod phrases;
 mod popup;
+mod shields;
 mod site;
 mod start;
 #[cfg(test)]
 mod tests;
 mod view;
 
+use crate::filters::Filters;
 use crate::loader::Loader;
 use crate::notice;
 use crate::page::{self, Order, Reload};
@@ -49,6 +51,7 @@ pub use motion::{Part, wait_for_screen};
 use omnibox::{Omnibox, Target};
 use options::{Chapter, SettingsPage};
 use popup::Popup;
+use shields::{Do, FilterDialog, Leaving, ShieldsPanel};
 use site::SiteBubble;
 use start::{Drawing, StartPage};
 use std::cell::{Cell, RefCell};
@@ -134,6 +137,7 @@ pub enum Action {
     /// Deletes the cookies of the open site.
     ForgetCookies,
     AlwaysAsk,
+    Shields(Do),
     /// Opens a row under the address bar.
     OpenSuggestion(usize),
     OpenSuggestionInTab(usize),
@@ -185,6 +189,10 @@ enum Overlay {
     Resend,
     /// Asks before a secure page sends this over a connection that others can read.
     Insecure(Box<Outgoing>),
+    /// What the shields do on the open site.
+    Shields(ShieldsPanel),
+    /// Asks for a filter list or rule.
+    Filter(FilterDialog),
 }
 
 /// The content of one of the browser's own pages. It only exists while it is visible.
@@ -246,6 +254,12 @@ pub struct App {
     drawing: RefCell<Drawing>,
     next_drawing: usize,
     engines: Engines,
+    filters: Filters,
+    /// When to look whether the filter lists are old.
+    lists_at: Option<Instant>,
+    leaving: Leaving,
+    /// The panel of the shields shows all controls.
+    advanced: bool,
     /// Zoom in percent by host.
     zooms: HashMap<String, u32>,
     bar: Vec<Bookmark>,
@@ -315,6 +329,8 @@ impl App {
             settings,
             engines,
             zooms,
+            sites,
+            filters,
             last,
             crashes_again,
             trouble,
@@ -365,6 +381,10 @@ impl App {
             // Not the same one after every start.
             next_drawing: now().rem_euclid(997) as usize,
             engines,
+            filters,
+            lists_at: None,
+            leaving: Leaving::default(),
+            advanced: false,
             zooms,
             bar: Vec::new(),
             icons: Icons::default(),
@@ -403,7 +423,13 @@ impl App {
         if let Some(trouble) = trouble {
             app.trouble(&trouble);
         }
-        Loader::shared().set_shields(settings.shields());
+        let shields = Loader::shared().shields();
+        shields.set_settings(settings.shields());
+        Loader::shared().restore_sites(&sites);
+        if last.crashed && shields.forgets() {
+            // The crash closed all sites that do not come back now.
+            app.forget_closed();
+        }
         app.worker.run(|store| store.expire_history(now()));
         app.marks_changed();
         if load {
@@ -523,6 +549,7 @@ impl App {
 
     /// Notes that the open tabs should be saved soon.
     fn changed(&mut self) {
+        self.follow_sites();
         if self.save_at.is_none() {
             self.save_at = Some(Instant::now() + SAVE_DELAY);
         }
@@ -535,6 +562,7 @@ impl App {
         let times = self.save_at.into_iter().chain(hung);
         let times = times.chain(self.motion.card_due());
         let times = times.chain(self.omnibox.ask_at());
+        let times = times.chain(self.shields_due());
         times.chain(self.next_minute()).min()
     }
 
@@ -562,6 +590,7 @@ impl App {
         if self.omnibox.ask_at().is_some_and(|at| at <= Instant::now()) {
             self.ask_engine();
         }
+        self.tick_shields();
     }
 
     fn save(&mut self) {
@@ -576,7 +605,7 @@ impl App {
             if recovered {
                 store.set_setting(&keys::RECOVERING, &false)?;
             }
-            store.save_cookies(Loader::shared().cookies())?;
+            Loader::shared().save(store)?;
             store.save_session(&windows)
         });
     }
@@ -620,13 +649,14 @@ impl App {
         self.save_blocked();
         let clear = self.settings.clear_on_exit;
         let window = self.session(self.settings.restore && !clear);
+        self.forget_all_closed();
         self.worker.run(move |store| {
             if clear {
                 // Closing the database, which comes next, also removes the last traces.
                 erased(clear_on_exit(store))?;
                 Loader::shared().forget(fang_store::Time::MIN);
             } else {
-                store.save_cookies(Loader::shared().cookies())?;
+                Loader::shared().save(store)?;
             }
             store.save_session(&[window])?;
             store.end_session()
@@ -863,10 +893,13 @@ impl App {
             return;
         };
         let (painted, jump) = (loaded.take_painted(), loaded.jump.take());
+        let blocked = loaded.take_blocked();
         if loaded.take_changed() {
             self.sync();
-        } else if painted {
+        } else if painted || (blocked && matches!(self.overlay, Overlay::Shields(_))) {
             self.redraw();
+        } else if blocked {
+            self.redraw_top();
         }
         if let Some(place) = jump {
             self.show_match(place);
@@ -962,6 +995,7 @@ impl App {
             self.reset_omnibox();
         }
         self.close_old_bubble();
+        self.follow_shields();
         self.name_window();
         let tab = self.tabs.current();
         let target = tab.target.unwrap_or(tab.scroll);
@@ -1116,7 +1150,8 @@ impl App {
     fn set(&mut self, settings: Settings) {
         let old = std::mem::replace(&mut self.settings, settings);
         if settings.shields() != old.shields() {
-            Loader::shared().set_shields(settings.shields());
+            Loader::shared().shields().set_settings(settings.shields());
+            self.follow_sites();
         }
         self.worker.run(move |store| {
             settings.write(old, store)?;
@@ -1226,6 +1261,7 @@ impl App {
                 self.choose_clear(action);
             }
             Action::ForgetCookies => self.forget_cookies(),
+            Action::Shields(what) => self.do_shields(what),
             Action::AlwaysAsk => {
                 if let Overlay::Close(dialog) = &mut self.overlay {
                     dialog.always_ask = !dialog.always_ask;
@@ -1280,6 +1316,7 @@ impl App {
             Overlay::Engine(dialog) => self.save_engine(dialog),
             Overlay::Resend => self.send_again(),
             Overlay::Insecure(form) => self.send_form(*form),
+            Overlay::Filter(dialog) => self.save_filter(dialog),
             Overlay::Close(dialog) => {
                 if !dialog.always_ask {
                     self.set(Settings {

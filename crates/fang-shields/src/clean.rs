@@ -83,18 +83,39 @@ pub fn trim_referrer(from: &Url, to: &Url) -> Option<Url> {
     Some(from)
 }
 
-/// The same address over https. Gives nothing for local addresses, where nobody can get
-/// a certificate, and for unusual ports, where https would need another port.
+/// Whether an address belongs to this computer or the network at home, where nobody can get a
+/// certificate.
+pub fn is_local(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(host)) => {
+            let host = host.trim_end_matches('.');
+            !host.contains('.')
+                || [".localhost", ".local", ".internal", ".home.arpa", ".onion"]
+                    .iter()
+                    .any(|end| host.ends_with(end))
+        }
+        Some(Host::Ipv4(ip)) => is_local_v4(ip),
+        Some(Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => is_local_v4(ip),
+            None => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        },
+        None => true,
+    }
+}
+
+fn is_local_v4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+}
+
+/// The same address over https. Gives nothing for local addresses and numbers, where nobody
+/// can get a certificate, and for unusual ports, where https would need another port.
 pub fn upgrade(url: &Url) -> Option<Url> {
-    let Some(Host::Domain(host)) = url.host() else {
-        return None;
-    };
-    let host = host.trim_end_matches('.');
-    let local = !host.contains('.')
-        || [".localhost", ".local", ".internal", ".home.arpa", ".onion"]
-            .iter()
-            .any(|end| host.ends_with(end));
-    if local || url.port().is_some() {
+    if !matches!(url.host(), Some(Host::Domain(_))) || is_local(url) || url.port().is_some() {
         return None;
     }
     let secure = match url.scheme() {
@@ -234,6 +255,28 @@ mod tests {
             "http://a.test:8080/",
         ] {
             assert_eq!(check(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn knows_local_addresses() {
+        for local in [
+            "localhost",
+            "router",
+            "a.local.",
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "169.254.1.1",
+            "[::1]",
+            "[fd00::1]",
+            "[fe80::1]",
+            "[::ffff:10.0.0.1]",
+        ] {
+            assert!(is_local(&url(&format!("http://{local}/"))), "{local}");
+        }
+        for public in ["a.test", "8.8.8.8", "[2001:db8::1]", "[::ffff:8.8.8.8]"] {
+            assert!(!is_local(&url(&format!("http://{public}/"))), "{public}");
         }
     }
 

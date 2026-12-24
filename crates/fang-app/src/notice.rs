@@ -12,13 +12,15 @@ const BACKGROUND: Color = Color::rgb(0xffffff);
 const TEXT: Color = Color::rgb(0x202020);
 const DIM: Color = Color::rgb(0x555555);
 const BUTTON: Color = Color::rgb(0x2b5bd7);
+const OTHER_BUTTON: Color = Color::rgb(0x5f6368);
 const WARNING: Color = Color::rgb(0xb3261e);
 const BUTTON_HEIGHT: f32 = 36.0;
 
 pub struct Notice<'a> {
     pub title: &'a str,
     pub lines: Vec<String>,
-    pub button: &'a str,
+    /// The first one is what most people want.
+    pub buttons: Vec<&'a str>,
 }
 
 pub fn font(size: f32, bold: bool) -> Font {
@@ -60,6 +62,7 @@ impl Notice<'static> {
         let detail = |text: &str| text.to_owned();
         let (title, detail) = match &page.problem {
             Some(Problem::Load(why)) => (text.load_failed, detail(why)),
+            Some(Problem::Insecure(_)) => (text.insecure, detail(text.insecure_detail)),
             Some(Problem::Unsupported(kind)) => {
                 (text.unsupported, format!("{} {kind}", text.file_type))
             }
@@ -72,21 +75,23 @@ impl Notice<'static> {
             None if page.is_hung() => (text.hung, detail(text.hung_detail)),
             None => return None,
         };
+        let (url, buttons) = match &page.problem {
+            Some(Problem::Insecure(url)) => (url, vec![text.go_back, text.continue_insecure]),
+            Some(Problem::Resend(true)) => (&page.url, vec![text.send_again]),
+            Some(_) => (&page.url, vec![text.reload]),
+            None => (&page.url, vec![text.stop_page]),
+        };
         Some(Self {
             title,
-            lines: vec![page.url.as_str().to_owned(), detail],
-            button: match &page.problem {
-                Some(Problem::Resend(true)) => text.send_again,
-                Some(_) => text.reload,
-                None => text.stop_page,
-            },
+            lines: vec![url.as_str().to_owned(), detail],
+            buttons,
         })
     }
 }
 
 impl Notice<'_> {
-    /// The lines with their font and baseline, and the button. In logical pixels.
-    fn place(&self, fonts: &Fonts, (width, height): (f32, f32)) -> (Vec<Line>, Rect) {
+    /// The lines with their font and baseline, and the buttons. In logical pixels.
+    fn place(&self, fonts: &Fonts, (width, height): (f32, f32)) -> (Vec<Line>, Vec<Rect>) {
         let left = (width * 0.2).min(200.0);
         let room = (width - 2.0 * left).max(50.0);
         let mut y = height * 0.15;
@@ -102,36 +107,56 @@ impl Notice<'_> {
         for line in &self.lines {
             add(line, font(15.0, false), DIM);
         }
-        let button = Rect {
-            x: left,
-            y: y + 14.0,
-            width: fonts.width(font(15.0, false), self.button) + 36.0,
-            height: BUTTON_HEIGHT,
-        };
-        (placed, button)
+        let (mut x, mut y) = (left, y + 14.0);
+        let buttons = self.buttons.iter().map(|button| {
+            let width = fonts.width(font(15.0, false), button) + 36.0;
+            // Below each other in a narrow window.
+            if x > left && x + width > left + room {
+                (x, y) = (left, y + BUTTON_HEIGHT + 10.0);
+            }
+            let area = Rect {
+                x,
+                y,
+                width,
+                height: BUTTON_HEIGHT,
+            };
+            x += width + 12.0;
+            area
+        });
+        (placed, buttons.collect())
     }
 
-    pub fn over_button(&self, fonts: &Fonts, size: (f32, f32), (x, y): (f32, f32)) -> bool {
-        self.place(fonts, size).1.contains(x, y)
+    /// The number of the button at a position.
+    pub fn over_button(
+        &self,
+        fonts: &Fonts,
+        size: (f32, f32),
+        (x, y): (f32, f32),
+    ) -> Option<usize> {
+        let (_, buttons) = self.place(fonts, size);
+        buttons.iter().position(|button| button.contains(x, y))
     }
 
     pub fn draw(&self, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
         canvas.pixels.fill(0x00ff_ffff);
         let size = (canvas.width as f32 / scale, canvas.height as f32 / scale);
-        let (lines, button) = self.place(fonts, size);
+        let (lines, buttons) = self.place(fonts, size);
         for (text, x, y, font, color) in lines {
             draw_text(fonts, canvas, scale, (&text, x, y, font, color));
         }
-        let area = Rect {
-            x: button.x * scale,
-            y: button.y * scale,
-            width: button.width * scale,
-            height: button.height * scale,
-        };
-        canvas.rounded(area, 6.0 * scale, BUTTON);
-        let place = (button.x + 18.0, button.y + 23.5);
-        let label = (self.button, place.0, place.1, font(15.0, false), BACKGROUND);
-        draw_text(fonts, canvas, scale, label);
+        for (index, (label, button)) in self.buttons.iter().zip(buttons).enumerate() {
+            let area = Rect {
+                x: button.x * scale,
+                y: button.y * scale,
+                width: button.width * scale,
+                height: button.height * scale,
+            };
+            let color = if index == 0 { BUTTON } else { OTHER_BUTTON };
+            canvas.rounded(area, 6.0 * scale, color);
+            let place = (button.x + 18.0, button.y + 23.5);
+            let label = (*label, place.0, place.1, font(15.0, false), BACKGROUND);
+            draw_text(fonts, canvas, scale, label);
+        }
     }
 }
 
@@ -189,14 +214,16 @@ mod tests {
         let notice = Notice {
             title: "Problem",
             lines: vec!["https://a.test/".into()],
-            button: "Reload",
+            buttons: vec!["Back", "Go on"],
         };
         let fonts = Fonts::new();
         for size in [(1100.0, 700.0), (100.0, 50.0)] {
-            let (_, button) = notice.place(&fonts, size);
-            let middle = (button.x + 5.0, button.y + 5.0);
-            assert!(notice.over_button(&fonts, size, middle));
-            assert!(!notice.over_button(&fonts, size, (0.0, 0.0)));
+            let (_, buttons) = notice.place(&fonts, size);
+            for (index, button) in buttons.into_iter().enumerate() {
+                let middle = (button.x + 5.0, button.y + 5.0);
+                assert_eq!(notice.over_button(&fonts, size, middle), Some(index));
+            }
+            assert_eq!(notice.over_button(&fonts, size, (0.0, 0.0)), None);
         }
     }
 }

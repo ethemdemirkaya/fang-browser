@@ -261,7 +261,7 @@ fn asks_before_sending_again() {
     assert_eq!(browser.title(), "GET /buy");
     browser.app.travel(false);
     browser.settle();
-    browser.app.press_notice_button();
+    browser.app.press_notice_button(0);
     browser.settle();
     assert_eq!(sent_posts(&log), 3);
     // A copy of the tab does not send either.
@@ -294,7 +294,7 @@ fn forgets_passwords_when_their_page_is_left() {
     browser.settle();
     assert!(!browser.app.tabs.current().would_send());
     assert!(browser.app.problem().is_some());
-    browser.app.press_notice_button();
+    browser.app.press_notice_button(0);
     browser.settle();
     assert_eq!(paths(&log), ["POST /in", "GET /in"]);
 }

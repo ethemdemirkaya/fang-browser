@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release -p fang-shields --example memory -- easylist.txt easyprivacy.txt`
 
-use fang_shields::{Kind, Request, Shields};
+use fang_shields::{Kind, Log, Request, Shields, compile};
 use std::process::Command;
 use url::Url;
 
@@ -10,6 +10,8 @@ fn main() {
     let files: Vec<String> = std::env::args().skip(1).collect();
     let start = private_memory("start");
     let shields = Shields::default();
+    let log = shields.start_page();
+    let used = |shields: &Shields| use_rules(shields, &log);
     let read = |path: &String| std::fs::read_to_string(path).expect("the list can be read");
     let time = std::time::Instant::now();
     // A file with compiled rules is much smaller work than the lists.
@@ -17,7 +19,7 @@ fn main() {
         && path.ends_with(".dat")
     {
         let data = std::fs::read(path).expect("the file can be read");
-        shields.restore(&data).expect("the data is valid");
+        shields.restore(data).expect("the data is valid");
     } else {
         shields
             .load(files.iter().map(read))
@@ -26,18 +28,18 @@ fn main() {
     println!("loaded in {} ms", time.elapsed().as_millis());
     let end = private_memory("engine loaded");
     println!("the engine needs {:.1} MB", end - start);
-    use_rules(&shields);
-    let used = private_memory("after 20000 requests");
-    println!("the engine in use needs {:.1} MB", used - start);
+    used(&shields);
+    let end = private_memory("after 20000 requests");
+    println!("the engine in use needs {:.1} MB", end - start);
     if !files.iter().any(|path| path.ends_with(".dat")) {
-        let data = shields.save().expect("the engine is loaded");
+        let data = compile(files.iter().map(read)).expect("these are filter lists");
         println!("compiled rules: {:.1} MB", data.len() as f64 / 1048576.0);
         std::fs::write("target/shields.dat", data).expect("target exists");
     }
 }
 
 /// Rules with patterns are compiled when they are used first, so use many.
-fn use_rules(shields: &Shields) {
+fn use_rules(shields: &Shields, log: &Log) {
     let page = Url::parse("https://www.example.com/news/").expect("a valid address");
     let words = [
         "ads", "banner", "pixel", "track", "photo", "app", "stats", "lib",
@@ -59,6 +61,7 @@ fn use_rules(shields: &Shields) {
             source: Some(&page),
             kind: kinds[i % 4],
             method: "GET",
+            log: Some(log),
         });
     }
     let each = time.elapsed().as_micros() / 20_000;

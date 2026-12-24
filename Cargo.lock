@@ -636,6 +636,7 @@ dependencies = [
  "adblock",
  "fang-net",
  "psl",
+ "seahash",
  "url",
 ]
 

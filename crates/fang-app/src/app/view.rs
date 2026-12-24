@@ -198,8 +198,8 @@ impl App {
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
             glow: &glow,
             menu_open: matches!(&self.overlay, Overlay::Popup(popup) if popup.main),
-            shields: None,
-            shields_open: false,
+            shields: self.shields_view(),
+            shields_open: matches!(&self.overlay, Overlay::Shields(_)),
             bar: self.bar_shown().then_some(Bar {
                 items: &items,
                 other: self.has_other.then_some(text.other_folder),
@@ -276,6 +276,8 @@ impl App {
             Overlay::DeleteFolder(_, count) => self.delete_folder_panel(*count, &mut panel),
             Overlay::Site(bubble) => self.site_panel(bubble, &mut panel),
             Overlay::Engine(dialog) => self.engine_panel(dialog, &mut panel),
+            Overlay::Shields(shields) => self.shields_panel(shields, &mut panel),
+            Overlay::Filter(dialog) => self.filter_panel(dialog, &mut panel),
         }
         panel.elements
     }
