@@ -36,7 +36,7 @@ pub use search::{BUILT_IN_ENGINES, SearchEngine};
 pub use session::{LastSession, Tab, Window};
 pub use settings::{Key, Value, keys};
 pub use sites::{Decision, Permission};
-pub use suggest::Suggestion;
+pub use suggest::{Suggestion, TopSite};
 
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
 use std::ops::Range;

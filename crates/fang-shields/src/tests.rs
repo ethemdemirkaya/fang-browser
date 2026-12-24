@@ -70,7 +70,7 @@ fn leaves_own_files_unless_aggressive() {
     assert_eq!(ask(), Decision::Allow);
     let mut settings = shields.settings();
     settings.blocking = Blocking::Aggressive;
-    shields.set_settings(settings.clone());
+    shields.set_settings(settings);
     assert_eq!(ask(), Decision::Block);
     settings.blocking = Blocking::Off;
     shields.set_settings(settings);

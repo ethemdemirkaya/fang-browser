@@ -76,6 +76,20 @@ pub mod keys {
         /// Empty for the Downloads folder of Windows.
         DOWNLOAD_FOLDER: String = "download.folder", String::new();
         DOWNLOAD_ASK: bool = "download.ask", false;
+        /// Background of the new tab page: `rotate`, `plain` or the number of a picture.
+        START_PICTURE: String = "start.picture", "rotate".into();
+        START_CLOCK: bool = "start.clock", true;
+        START_SITES: bool = "start.sites", true;
+        START_NUMBERS: bool = "start.numbers", true;
+        /// Hosts that must not be shown on the new tab page, one per line.
+        START_HIDDEN: String = "start.hidden", String::new();
+        /// Requests that were blocked in all sessions together.
+        BLOCKED: i64 = "shields.blocked", 0;
+        /// `off`, `standard` or `aggressive`.
+        BLOCKING: String = "shields.blocking", "standard".into();
+        UPGRADE_HTTPS: bool = "shields.upgrade_https", true;
+        STRIP_TRACKING: bool = "shields.strip_tracking", true;
+        DEBOUNCE: bool = "shields.debounce", true;
         /// RAM limit for all tabs in MB; 0 is no limit (RAM-04).
         RAM_LIMIT_MB: i64 = "ram.limit_mb", 0;
         /// Zoom in percent for sites without their own.

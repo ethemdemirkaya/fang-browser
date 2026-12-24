@@ -101,3 +101,31 @@ fn remembers_settings_and_engines() {
         assert!(store.add_search_engine("x", keyword, url).is_err());
     }
 }
+
+#[test]
+fn finds_the_sites_that_are_used_most() {
+    let mut store = Store::private().unwrap();
+    let mut visit = |url: &str, times: i64| {
+        for _ in 0..times {
+            store.add_visit(url, url, DAY, false).unwrap();
+        }
+    };
+    visit("https://www.a.example/x", 2);
+    visit("https://a.example/y", 3);
+    visit("https://b.example/", 4);
+    let hosts = |store: &Store| -> Vec<_> {
+        let sites = store.top_sites(DAY, 5).unwrap();
+        sites
+            .into_iter()
+            .map(|site| (site.host, site.url))
+            .collect()
+    };
+    let (a, b) = (
+        ("a.example".to_owned(), "https://a.example/y".to_owned()),
+        ("b.example".to_owned(), "https://b.example/".to_owned()),
+    );
+    assert_eq!(hosts(&store), [a.clone(), b]);
+    store.hide_top_site("b.example").unwrap();
+    store.hide_top_site("b.example").unwrap();
+    assert_eq!(hosts(&store), [a]);
+}

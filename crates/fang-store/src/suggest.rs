@@ -52,7 +52,50 @@ const BOOKMARKS: &str = concat!(
     " ORDER BY score DESC, added DESC LIMIT :limit"
 );
 
+/// A site for the new tab page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopSite {
+    pub host: String,
+    /// The page of the site that is used most.
+    pub url: String,
+    pub title: String,
+}
+
+/// The pages that are looked at to find the best sites.
+const TOP_PAGES: i64 = 400;
+
 impl Store {
+    /// The sites that are used most, without those that a person removed.
+    pub fn top_sites(&self, now: Time, limit: usize) -> Result<Vec<TopSite>> {
+        let hidden = self.setting(&keys::START_HIDDEN)?;
+        let hidden: Vec<_> = hidden.lines().collect();
+        let mut sites: Vec<(i64, TopSite)> = Vec::new();
+        for (url, title, score) in self.matches(PAGES, &words(""), TOP_PAGES, Some(now))? {
+            let Some(host) = site_host(&url).filter(|host| !hidden.contains(&host.as_str())) else {
+                continue;
+            };
+            // The first page of a site is its best one.
+            match sites.iter_mut().find(|(_, site)| site.host == host) {
+                Some((sum, _)) => *sum = sum.saturating_add(score),
+                None => sites.push((score, TopSite { host, url, title })),
+            }
+        }
+        sites.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        sites.truncate(limit);
+        Ok(sites.into_iter().map(|(_, site)| site).collect())
+    }
+
+    /// Never shows this site on the new tab page again.
+    pub fn hide_top_site(&mut self, host: &str) -> Result<()> {
+        let mut hidden = self.setting(&keys::START_HIDDEN)?;
+        if !hidden.lines().any(|line| line == host) {
+            hidden.push_str(host);
+            hidden.push('\n');
+            self.set_setting(&keys::START_HIDDEN, &hidden)?;
+        }
+        Ok(())
+    }
+
     /// Pages and bookmarks for the address bar, the best first. An empty `text` gives the pages
     /// that are used most. Follows the settings that turn each source off.
     pub fn suggest(&self, text: &str, now: Time, limit: usize) -> Result<Vec<Suggestion>> {
@@ -97,6 +140,12 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn site_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(host.strip_prefix("www.").unwrap_or(host).to_owned())
 }
 
 fn add(

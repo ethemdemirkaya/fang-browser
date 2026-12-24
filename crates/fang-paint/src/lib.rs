@@ -1,10 +1,13 @@
 //! Draws a laid out page into a buffer of `0x00RRGGBB` pixels.
 
+mod flat;
+
 use fang_css::Color;
 use fang_dom::NodeId;
 use fang_image::Image;
 use fang_layout::{Item, Page, Rect};
 use fang_text::{Font, Fonts};
+pub use flat::Flat;
 use std::sync::Arc;
 
 pub struct Canvas<'a> {

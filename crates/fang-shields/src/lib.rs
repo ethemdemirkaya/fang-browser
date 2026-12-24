@@ -85,7 +85,7 @@ pub enum Blocking {
     Aggressive,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub blocking: Blocking,
     /// Try `https` first. If that fails, the program can ask the person or call
@@ -141,7 +141,7 @@ impl Shields {
     }
 
     pub fn settings(&self) -> Settings {
-        read(&self.rules).settings.clone()
+        read(&self.rules).settings
     }
 
     pub fn set_settings(&self, settings: Settings) {
