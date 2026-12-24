@@ -1,0 +1,19 @@
+[package]
+name = "fang-image"
+description = "Image decoding with strict limits and a small cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "ico"] }
+image-webp = "0.2"
+png = "0.18"
+zune-core = { version = "0.5", default-features = false }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86"] }
+
+[dev-dependencies]
+flate2 = "1.1"
+gif = "0.14"
