@@ -387,7 +387,7 @@ pub(crate) const PROTO: &[Item] = &[
         if v.as_num().is_some_and(|n| !n.is_finite()) {
             return Ok(Value::NULL);
         }
-        let key = vm.heap.key("toISOString");
+        let key = vm.key("toISOString");
         vm.invoke_method(Value::obj(o), key, &[])
     }),
     m("toLocaleDateString", 0, |vm, a| {

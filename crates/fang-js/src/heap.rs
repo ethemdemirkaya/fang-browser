@@ -1251,6 +1251,8 @@ impl Marker<'_> {
                     match f.key {
                         FieldKey::Public(k) => self.key(k),
                         FieldKey::Private(s) => self.value(Value::sym(s)),
+                        // A static block has no name.
+                        FieldKey::PrivateMethod(SymId::NONE, ..) => {}
                         FieldKey::PrivateMethod(s, v, _) => {
                             self.value(Value::sym(s));
                             self.value(v);

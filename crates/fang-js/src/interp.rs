@@ -2118,7 +2118,9 @@ impl Vm {
                     };
                     let new = proto.is_none() && seen.is_empty() || seen.insert(k);
                     if new && p.attrs & attr::E != 0 {
-                        keys.push(self.key_value(k));
+                        let k = self.key_value(k);
+                        // A proxy further up can run scripts.
+                        keys.push(self.hold(k));
                     }
                 }
                 cur = proto;

@@ -38,7 +38,7 @@ pub(crate) const ITEMS: &[Item] = &[
         }
         parse(vm, Value::str(s), None)?;
         let o = vm.object_of(ObjId::NONE, Kind::Ordinary);
-        let key = vm.heap.key("rawJSON");
+        let key = vm.key("rawJSON");
         vm.heap.add_prop(o, key, Value::str(s), attr::ALL);
         // A mark that scripts cannot see.
         let mark = Key::Sym(vm.syms.raw_json);
@@ -59,7 +59,7 @@ fn raw(vm: &mut Vm, v: Value) -> Option<StrId> {
     }
     let mark = Key::Sym(vm.syms.raw_json);
     vm.own_stored(o, mark)?;
-    let key = vm.heap.key("rawJSON");
+    let key = vm.key("rawJSON");
     vm.own_stored(o, key)?.value.as_str()
 }
 

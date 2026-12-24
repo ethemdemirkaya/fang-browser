@@ -55,7 +55,7 @@ fn options(vm: &mut Vm, v: Value) -> Res<Option<ObjId>> {
 /// An option that is one of a few words. Gives its number.
 fn word(vm: &mut Vm, o: Option<ObjId>, name: &str, words: &[&str]) -> Res<usize> {
     let Some(o) = o else { return Ok(0) };
-    let key = vm.heap.key(name);
+    let key = vm.key(name);
     let v = vm.get(o, key)?;
     if v.is_undefined() {
         return Ok(0);
@@ -214,7 +214,7 @@ fn store(vm: &mut Vm, o: ObjId, d: Decoded) -> Res<Value> {
     }
     let r = vm.object();
     for (name, n) in [("read", d.read), ("written", n)] {
-        let key = vm.heap.key(name);
+        let key = vm.key(name);
         vm.create(r, key, Value::num(n as f64))?;
     }
     Ok(Value::obj(r))
@@ -274,7 +274,7 @@ pub(crate) const PROTO: &[Item] = &[
         let url = word(vm, opts, "alphabet", &["base64", "base64url"])? == 1;
         let mut pad = true;
         if let Some(o) = opts {
-            let key = vm.heap.key("omitPadding");
+            let key = vm.key("omitPadding");
             let v = vm.get(o, key)?;
             pad = !vm.to_bool(v);
         }

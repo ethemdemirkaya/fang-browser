@@ -711,7 +711,7 @@ pub(crate) const BASE_PROTO: &[Item] = &[
             }
             let v = elem(vm, o, i);
             if !v.is_undefined() {
-                let key = vm.heap.key("toLocaleString");
+                let key = vm.key("toLocaleString");
                 let s = vm.invoke_method(v, key, &[])?;
                 let s = vm.to_string(s)?;
                 string::append(vm, &mut out, s)?;

@@ -850,7 +850,7 @@ fn join_all(vm: &mut Vm, o: ObjId, n: f64, by: StrId, local: bool) -> Res<Buf> {
         let v = get(vm, o, i)?;
         if !v.is_nullish() {
             let v = if local {
-                let key = vm.heap.key("toLocaleString");
+                let key = vm.key("toLocaleString");
                 vm.invoke_method(v, key, &[])?
             } else {
                 v

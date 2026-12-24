@@ -329,7 +329,8 @@ impl Vm {
 
     /// The key for a property name. `"3"` gives the same key as the number 3.
     pub fn key(&mut self, name: &str) -> Key {
-        self.heap.key(name)
+        let key = self.heap.key(name);
+        self.hold_key(key)
     }
 
     /// The text of a string without a copy, for those that are not a chain of parts.
@@ -371,13 +372,13 @@ impl Vm {
 
     /// Adds a property that `for in` does not show, as built-in functions have.
     pub fn define_hidden(&mut self, o: ObjId, name: &str, v: Value) -> Res<()> {
-        let key = self.heap.key(name);
+        let key = self.key(name);
         self.define(o, key, crate::props::Desc::data(v, attr::HIDDEN))
     }
 
     /// Adds an accessor property.
     pub fn define_accessor(&mut self, o: ObjId, name: &str, get: Value, set: Value) -> Res<()> {
-        let key = self.heap.key(name);
+        let key = self.key(name);
         let attrs = attr::E | attr::C;
         self.define(
             o,

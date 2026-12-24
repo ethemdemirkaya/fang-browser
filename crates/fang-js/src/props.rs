@@ -61,7 +61,14 @@ impl Vm {
     pub fn to_key(&mut self, v: Value) -> Res<Key> {
         match v.unpack() {
             Unpacked::Int(i) if i >= 0 => Ok(Key::Index(i as u32)),
-            Unpacked::Str(s) => Ok(self.heap.key_of(s)),
+            Unpacked::Str(s) => {
+                let key = self.heap.key_of(s);
+                Ok(if key == Key::Str(s) {
+                    key
+                } else {
+                    self.hold_key(key)
+                })
+            }
             Unpacked::Sym(s) => Ok(Key::Sym(s)),
             Unpacked::Obj(_) => {
                 let p = self.to_primitive(v, crate::convert::Hint::String)?;
@@ -69,9 +76,19 @@ impl Vm {
             }
             _ => {
                 let s = self.to_string(v)?;
-                Ok(self.heap.key_of(s))
+                let key = self.heap.key_of(s);
+                Ok(self.hold_key(key))
             }
         }
+    }
+
+    /// Keeps the text of a new key until the native function ends. The first thing that is
+    /// done with it can be a trap of a proxy, which can run long enough for a collection.
+    pub(crate) fn hold_key(&mut self, k: Key) -> Key {
+        if let Key::Str(s) = k {
+            self.temp.push(Value::str(s));
+        }
+        k
     }
 
     /// The value of a key: a string or a symbol.
@@ -433,7 +450,7 @@ impl Vm {
     }
 
     pub fn get_name(&mut self, id: ObjId, name: &str) -> Res<Value> {
-        let key = self.heap.key(name);
+        let key = self.key(name);
         self.get(id, key)
     }
 
@@ -709,7 +726,7 @@ impl Vm {
     }
 
     pub fn put_name(&mut self, id: ObjId, name: &str, value: Value) -> Res<()> {
-        let key = self.heap.key(name);
+        let key = self.key(name);
         self.put(id, key, value)
     }
 
@@ -1221,7 +1238,8 @@ impl Vm {
             return Key::Index(i as u32);
         }
         let s = self.heap.str(&crate::number::to_string(i));
-        self.heap.key_of(s)
+        let key = self.heap.key_of(s);
+        self.hold_key(key)
     }
 
     /// The elements of an array that has no holes and nothing special about it.
@@ -1240,7 +1258,10 @@ impl Vm {
     pub(crate) fn text_key(&mut self, t: Text) -> Key {
         match t.array_index() {
             Some(i) => Key::Index(i),
-            None => Key::Str(self.heap.intern_text(t)),
+            None => {
+                let s = self.heap.intern_text(t);
+                self.hold_key(Key::Str(s))
+            }
         }
     }
 

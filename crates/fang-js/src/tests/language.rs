@@ -1,6 +1,31 @@
 use super::{check, run};
 
 #[test]
+fn static_blocks() {
+    check(
+        "var n = 0; class A { static #x = 2; static { for (let i = 0; i < 3; i++) n += this.#x } } n",
+        "6",
+    );
+}
+
+#[test]
+fn values_that_callbacks_drop() {
+    // The functions take away what the native code still works with.
+    check(
+        "let a = ['a1', 'a2', 'a3'].map(x => x + x); a.sort((x, y) => { a.length = 0; for (let i = 0; i < 3; i++) ({}); return x < y ? 1 : -1 }).join()",
+        "a3a3,a2a2,a1a1",
+    );
+    check(
+        "let a = [{ valueOf() { a.length = 0; for (;;) { ({}); return 1 } } }, { valueOf: () => 2 }]; new Uint8Array(a).join()",
+        "1,2",
+    );
+    check(
+        "let m = new Map([[{ a: 1 }, 'x' + 1], [{ a: 2 }, 'x' + 2]]), s = ''; m.forEach((v, k) => { m.clear(); for (let i = 0; i < 2; i++) ({}); s += v + k.a }); s",
+        "x11",
+    );
+}
+
+#[test]
 fn expressions() {
     check("1 + 2 * 3", "7");
     check("'a' + 1 + 2", "a12");
