@@ -45,7 +45,7 @@ fn same_attributes(a: &[Attribute], b: &[Attribute]) -> bool {
     sorted(a) == sorted(b)
 }
 
-impl Parser<'_> {
+impl Parser {
     pub fn push_marker(&mut self) {
         self.push_entry(Entry::Marker);
     }

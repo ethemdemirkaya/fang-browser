@@ -6,11 +6,10 @@
 //!   the memory or the time of later stages.
 //! - Parse errors are not reported.
 //! - Declarative shadow roots and `<template for>` are kept as normal templates.
-//! - The whole input must be there at the start. There is no `document.write` yet.
 
 mod entities;
 mod tokenizer;
 mod tree;
 
 pub use tokenizer::{DoctypeToken, State, Tag, Token, Tokenizer};
-pub use tree::{MAX_DEPTH, parse, parse_fragment, parse_with_scripting};
+pub use tree::{MAX_DEPTH, Parser, Progress, parse, parse_fragment, parse_with_scripting};

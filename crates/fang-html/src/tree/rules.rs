@@ -23,7 +23,7 @@ const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
 const TABLE_SECTIONS: &[&str] = &["tbody", "tfoot", "thead"];
 
 /// Start and end of a page.
-impl Parser<'_> {
+impl Parser {
     fn no_doctype(&mut self) {
         self.doc.quirks = QuirksMode::Quirks;
         self.mode = Mode::BeforeHtml;
@@ -89,7 +89,7 @@ impl Parser<'_> {
 }
 
 /// Text.
-impl Parser<'_> {
+impl Parser {
     /// Handles a run of text. Some modes treat spaces differently from other
     /// characters, so there the run is split.
     pub fn text(&mut self, mut text: &str) {
@@ -223,7 +223,7 @@ impl Parser<'_> {
 }
 
 /// Start tags.
-impl Parser<'_> {
+impl Parser {
     pub fn start_tag(&mut self, mut tag: Tag) {
         let html = self.adjusted_current().is_none_or(|open| {
             open.namespace == Namespace::Html
@@ -442,7 +442,7 @@ impl Parser<'_> {
             | "template" | "title" => {
                 // These belong in the head even if they come after it.
                 if let Some(head) = self.head {
-                    self.push(head, self.stack.len() + 1);
+                    self.push_open(head, self.stack.len() + 1);
                     self.start_in_head(tag);
                     self.stack.retain(|open| open.id != head);
                 }
@@ -524,7 +524,7 @@ impl Parser<'_> {
             "plaintext" => {
                 self.close_p();
                 self.open(tag);
-                self.tokens.set_state(State::Plaintext);
+                self.tokens.state = State::Plaintext;
             }
             "button" => {
                 if let Some(at) = self.find_in_scope("button") {
@@ -738,7 +738,7 @@ impl Parser<'_> {
 }
 
 /// Closing table parts. The functions return whether there was something to close.
-impl Parser<'_> {
+impl Parser {
     /// Closes everything inside the nearest table part from `names`.
     fn clear_to(&mut self, names: &[&str]) {
         self.pop_while(|open| !open.is_any(names) && !open.is_any(&["template", "html"]));
@@ -811,7 +811,7 @@ impl Parser<'_> {
 }
 
 /// End tags.
-impl Parser<'_> {
+impl Parser {
     pub fn end_tag(&mut self, name: &Name) {
         let foreign = self
             .adjusted_current()
@@ -819,7 +819,7 @@ impl Parser<'_> {
         if foreign && !self.foreign_end(name) {
             return;
         }
-        while self.end(self.mode, name) == Flow::Again {}
+        while self.end_in(self.mode, name) == Flow::Again {}
     }
 
     /// Returns true if the tag must be handled as HTML.
@@ -845,7 +845,7 @@ impl Parser<'_> {
         false
     }
 
-    fn end(&mut self, mode: Mode, name: &str) -> Flow {
+    fn end_in(&mut self, mode: Mode, name: &str) -> Flow {
         // End tags that imply the missing start tags of the page.
         let page_tag = matches!(name, "head" | "body" | "html" | "br");
         match mode {
@@ -887,6 +887,10 @@ impl Parser<'_> {
             Mode::InHead | Mode::InHeadNoscript | Mode::AfterHead => {}
             Mode::InBody => return self.end_in_body(name),
             Mode::Text => {
+                self.script = self
+                    .current()
+                    .filter(|open| open.is("script"))
+                    .map(|open| open.id);
                 self.pop();
                 self.mode = self.original_mode;
             }

@@ -1,4 +1,4 @@
-use super::MAX_DEPTH;
+use super::{MAX_DEPTH, Parser, Progress};
 use crate::{parse, parse_fragment};
 use fang_dom::{Document, Element, NodeId, NodeKind, QuirksMode};
 
@@ -280,10 +280,98 @@ fn random_input_never_panics() {
             }
         }
         let mut doc = parse(&input);
+        let pieces = dump(&in_pieces(&input, &mut random));
+        assert!(
+            input.len() > 600 || dump(&doc) == pieces,
+            "{input}\n{pieces}\n{}",
+            dump(&doc)
+        );
         assert!(deepest(&doc) <= 2 * (MAX_DEPTH + 1), "{input}");
         assert!(doc.find("html").is_some() && doc.find("head").is_some());
         let context = CONTEXTS[random(CONTEXTS.len())];
         let context = doc.create_element(Element::new(context, Vec::new()));
         parse_fragment(&mut doc, context, &input, round % 2 == 0);
     }
+}
+
+fn dump(doc: &Document) -> String {
+    let mut out = String::new();
+    for id in doc.ids() {
+        let depth = std::iter::successors(Some(id), |id| doc.parent(*id)).count();
+        out.push_str(&format!("{depth} {:?}\n", doc.kind(id)));
+    }
+    out
+}
+
+/// Parses text that arrives in small pieces, where every second one is written by scripts.
+fn in_pieces(input: &str, random: &mut impl FnMut(usize) -> usize) -> Document {
+    let mut doc = Document::new();
+    let mut parser = Parser::new(false);
+    let mut rest = input;
+    while !rest.is_empty() {
+        let (piece, more) = rest.split_at(rest.ceil_char_boundary(1 + random(rest.len().min(30))));
+        rest = more;
+        // Scripts write exactly where the parser stopped.
+        if random(2) == 0 || !parser.rest().is_empty() {
+            parser.push(piece);
+        } else {
+            let before = parser.enter_script();
+            parser.write(piece);
+            while let Progress::Script(_) = parser.run(&mut doc) {}
+            parser.leave_script(before);
+        }
+        while let Progress::Script(_) = parser.run(&mut doc) {}
+    }
+    parser.end();
+    while parser.run(&mut doc) != Progress::Done {}
+    doc
+}
+
+#[test]
+fn stops_at_scripts() {
+    let mut doc = Document::new();
+    let mut parser = Parser::new(true);
+    parser.push("<p>a<script>one()</scr");
+    assert_eq!(parser.run(&mut doc), Progress::Wait);
+    assert_eq!(doc.text(doc.root()), "a");
+    parser.push("ipt>>b<script>two()</script>c");
+    let Progress::Script(first) = parser.run(&mut doc) else {
+        panic!("no script");
+    };
+    assert_eq!(doc.text(first), "one()");
+    // What a script writes comes before the rest, also from a script that it wrote.
+    let outer = parser.enter_script();
+    parser.write("<b>x</b><script>in()</script>y");
+    let Progress::Script(inner) = parser.run(&mut doc) else {
+        panic!("no script");
+    };
+    assert_eq!(doc.text(inner), "in()");
+    let before = parser.enter_script();
+    parser.write("[z");
+    parser.write("]<i");
+    assert_eq!(parser.run(&mut doc), Progress::Wait);
+    parser.leave_script(before);
+    assert_eq!(parser.run(&mut doc), Progress::Wait);
+    parser.leave_script(outer);
+    assert!(matches!(parser.run(&mut doc), Progress::Script(_)));
+    parser.end();
+    assert_eq!(parser.run(&mut doc), Progress::Done);
+    let body = doc.find("body").unwrap();
+    assert_eq!(doc.text(body), "aone()xin()[z]btwo()c");
+    assert!(doc.find("iy").is_some());
+}
+
+#[test]
+fn survives_scripts_that_move_open_elements() {
+    let mut doc = Document::new();
+    let mut parser = Parser::new(true);
+    parser.push("<b><table><script></script>");
+    assert!(matches!(parser.run(&mut doc), Progress::Script(_)));
+    let [b, table] = ["b", "table"].map(|name| doc.find(name).unwrap());
+    doc.detach(table);
+    doc.insert_before(table, b, None).unwrap();
+    assert!(parser.holds().any(|id| id == b));
+    parser.push("<p>x</b>y<div>z</table>");
+    parser.end();
+    assert_eq!(parser.run(&mut doc), Progress::Done);
 }

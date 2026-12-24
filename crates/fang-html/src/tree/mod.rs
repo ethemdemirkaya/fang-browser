@@ -10,6 +10,7 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+use crate::tokenizer::Memory;
 use crate::{State, Tag, Token, Tokenizer};
 use fang_dom::{Document, Element, Name, Namespace, NodeData, NodeId, QuirksMode};
 use formatting::Entry;
@@ -92,9 +93,31 @@ struct Place {
     before: Option<NodeId>,
 }
 
-struct Parser<'a> {
+/// What [`Parser::run`] stopped for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Everything that is there was used.
+    Wait,
+    /// This `<script>` is complete. Its turn is now, before the rest.
+    Script(NodeId),
+    /// The page is complete.
+    Done,
+}
+
+/// Parses a page while it arrives.
+pub struct Parser {
+    /// Only here while the parser runs. In between it belongs to the caller.
     doc: Document,
-    tokens: Tokenizer<'a>,
+    input: String,
+    /// The end was announced.
+    ended: bool,
+    done: bool,
+    /// Distance from the end of the input to the place where a script writes. Nothing after it
+    /// is used meanwhile.
+    point: Option<usize>,
+    /// The script that was just completed.
+    script: Option<NodeId>,
+    tokens: Memory,
     mode: Mode,
     /// Mode to return to after `Text` and `InTableText`.
     original_mode: Mode,
@@ -125,18 +148,24 @@ pub fn parse(input: &str) -> Document {
 
 /// With `scripting`, the content of `<noscript>` is only text.
 pub fn parse_with_scripting(input: &str, scripting: bool) -> Document {
-    let mut parser = Parser::new(Document::new(), input, scripting);
-    parser.run();
-    parser.doc.shrink_to_fit();
-    parser.doc
+    let mut doc = Document::new();
+    let mut parser = Parser::new(scripting);
+    parser.push(input);
+    parser.end();
+    while parser.run(&mut doc) != Progress::Done {}
+    doc.shrink_to_fit();
+    doc
 }
 
 /// Parses `input` as the inner HTML of `context`, which is an element of `doc` and is not
 /// changed. Returns a detached fragment with the new nodes.
 pub fn parse_fragment(doc: &mut Document, context: NodeId, input: &str, scripting: bool) -> NodeId {
-    let mut parser = Parser::new(std::mem::take(doc), input, scripting);
+    let mut parser = Parser::new(scripting);
+    parser.push(input);
+    parser.end();
+    std::mem::swap(&mut parser.doc, doc);
     let fragment = parser.fragment(context);
-    *doc = parser.doc;
+    std::mem::swap(&mut parser.doc, doc);
     fragment
 }
 
@@ -144,11 +173,17 @@ fn known_name(name: &str) -> &'static str {
     Name::from(name).as_static().unwrap_or("")
 }
 
-impl<'a> Parser<'a> {
-    fn new(doc: Document, input: &'a str, scripting: bool) -> Self {
+impl Parser {
+    /// With `scripting`, the content of `<noscript>` is only text.
+    pub fn new(scripting: bool) -> Self {
         Self {
-            doc,
-            tokens: Tokenizer::new(input),
+            doc: Document::new(),
+            input: String::new(),
+            ended: false,
+            done: false,
+            point: None,
+            script: None,
+            tokens: Memory::default(),
             mode: Mode::Initial,
             original_mode: Mode::Initial,
             template_modes: Vec::new(),
@@ -156,7 +191,7 @@ impl<'a> Parser<'a> {
             formatting: Vec::new(),
             // Plenty for real pages. Without it, "<b>" tags followed by many paragraphs
             // could turn each input byte into kilobytes of nodes.
-            copy_budget: (1 << 20) + 8 * input.len(),
+            copy_budget: 1 << 20,
             head: None,
             form: None,
             context: None,
@@ -168,18 +203,112 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn run(&mut self) {
+    /// Adds text at the end of the input.
+    pub fn push(&mut self, text: &str) {
+        self.copy_budget += 8 * text.len();
+        self.input.push_str(text);
+        self.point = self.point.map(|point| point + text.len());
+    }
+
+    /// No more text comes.
+    pub fn end(&mut self) {
+        self.ended = true;
+    }
+
+    /// A script begins that can write into the page here. Give the result to
+    /// [`Parser::leave_script`] after it.
+    pub fn enter_script(&mut self) -> Option<usize> {
+        self.point.replace(self.input.len() - self.tokens.pos)
+    }
+
+    pub fn leave_script(&mut self, before: Option<usize>) {
+        self.point = before;
+    }
+
+    /// Adds text where the running script writes. Only between [`Parser::enter_script`] and
+    /// [`Parser::leave_script`].
+    pub fn write(&mut self, text: &str) {
+        if let Some(point) = self.point {
+            self.copy_budget += 8 * text.len();
+            self.input.insert_str(self.input.len() - point, text);
+        }
+    }
+
+    /// Text that is not used yet, for a look at what will be needed.
+    pub fn rest(&self) -> &str {
+        &self.input[self.tokens.pos..]
+    }
+
+    /// Whether the whole page was parsed.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Nodes that the parser will use again. They must not be removed from the document
+    /// before the page is complete, but may be detached.
+    pub fn holds(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let formatting = self.formatting.iter().filter_map(|entry| match entry {
+            Entry::Element { id, .. } => Some(*id),
+            Entry::Marker => None,
+        });
+        let open = self.stack.iter().map(|open| open.id);
+        open.chain(formatting).chain(self.head).chain(self.form)
+    }
+
+    /// Goes on as far as the text allows, up to the end of the next script.
+    pub fn run(&mut self, doc: &mut Document) -> Progress {
+        if self.done {
+            return Progress::Done;
+        }
+        std::mem::swap(&mut self.doc, doc);
+        self.script = None;
+        let input = std::mem::take(&mut self.input);
+        let ended = self.ended && self.point.is_none();
+        let used = &input[..input.len() - self.point.unwrap_or(0)];
+        let progress = self.tokens(used, ended);
+        self.input = input;
+        self.input.drain(..self.tokens.pos);
+        self.tokens.pos = 0;
+        if progress == Progress::Done {
+            self.done = true;
+            self.input = String::new();
+        }
+        std::mem::swap(&mut self.doc, doc);
+        progress
+    }
+
+    fn tokens(&mut self, input: &str, ended: bool) -> Progress {
         while self.doc.room() > RESERVED_NODES {
             let foreign = self
                 .adjusted_current()
                 .is_some_and(|open| open.namespace != Namespace::Html);
-            self.tokens.set_foreign(foreign);
-            let Some(token) = self.tokens.next() else {
-                break;
-            };
+            let before = self.tokens.clone();
+            let memory = std::mem::take(&mut self.tokens);
+            let mut tokens = Tokenizer::resume(input, memory, foreign);
+            let mut token = tokens.next();
+            let cut = tokens.cut;
+            self.tokens = tokens.memory();
+            if self.tokens.pos >= input.len() && !ended {
+                // What comes next can change this token, unless it ended with its own mark.
+                let closed =
+                    !cut && input.ends_with('>') && !matches!(token, None | Some(Token::Text(_)));
+                if !closed {
+                    let mut tokens = Tokenizer::resume(input, before, foreign);
+                    token = tokens.safe_text().map(Token::Text);
+                    self.tokens = tokens.memory();
+                }
+                if token.is_none() {
+                    return Progress::Wait;
+                }
+            }
+            let Some(token) = token else { break };
             self.token(token);
+            if let Some(script) = self.script {
+                return Progress::Script(script);
+            }
         }
         self.finish();
+        Progress::Done
     }
 
     fn fragment(&mut self, context: NodeId) -> NodeId {
@@ -197,14 +326,14 @@ impl<'a> Parser<'a> {
         };
         self.context = Some(open);
         if open.namespace == Namespace::Html {
-            self.tokens.set_state(match open.name {
+            self.tokens.state = match open.name {
                 "title" | "textarea" => State::Rcdata,
                 "style" | "xmp" | "iframe" | "noembed" | "noframes" => State::Rawtext,
                 "script" => State::ScriptData,
                 "noscript" if self.scripting => State::Rawtext,
                 "plaintext" => State::Plaintext,
                 _ => State::Data,
-            });
+            };
             if open.name == "template" {
                 self.template_modes.push(Mode::InTemplate);
             }
@@ -215,9 +344,12 @@ impl<'a> Parser<'a> {
                 .is_some_and(|e| e.namespace == Namespace::Html && &*e.name == "form")
         });
         let html = self.doc.create_element(Element::new("html", Vec::new()));
-        self.push(html, depth);
+        self.push_open(html, depth);
         self.reset_mode();
-        self.run();
+        let input = std::mem::take(&mut self.input);
+        while self.tokens(&input, true) != Progress::Done {
+            self.script = None;
+        }
         self.doc.move_children(html, fragment);
         self.doc.remove(html);
         fragment
@@ -379,12 +511,13 @@ impl<'a> Parser<'a> {
     }
 
     fn insert(&mut self, place: Place, node: NodeId) {
-        match place.before {
-            None => self.doc.append(place.parent, node),
-            Some(_) => {
-                let result = self.doc.insert_before(place.parent, node, place.before);
-                debug_assert_eq!(result, Ok(()));
-            }
+        if place.before.is_none() && self.doc.first_child(node).is_none() {
+            // Quicker, because it cannot become its own parent.
+            self.doc.append(place.parent, node);
+        } else {
+            // This only fails if a script moved an open element into another one that belongs
+            // inside of it.
+            let _ = self.doc.insert_before(place.parent, node, place.before);
         }
     }
 
@@ -404,7 +537,7 @@ impl<'a> Parser<'a> {
         self.insert(place, node);
     }
 
-    fn push(&mut self, id: NodeId, depth: usize) {
+    fn push_open(&mut self, id: NodeId, depth: usize) {
         if let Some(element) = self.doc.element(id) {
             self.stack.push(Open {
                 id,
@@ -424,7 +557,7 @@ impl<'a> Parser<'a> {
         let place = self.place();
         let id = self.doc.create_element(element);
         self.insert(place, id);
-        self.push(id, depth);
+        self.push_open(id, depth);
         id
     }
 
@@ -462,7 +595,7 @@ impl<'a> Parser<'a> {
     /// Inserts an element whose content is only text.
     fn open_raw(&mut self, tag: &mut Tag, state: State) {
         self.open(tag);
-        self.tokens.set_state(state);
+        self.tokens.state = state;
         self.original_mode = self.mode;
         self.mode = Mode::Text;
     }

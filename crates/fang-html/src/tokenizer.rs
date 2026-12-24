@@ -62,6 +62,16 @@ pub struct Tokenizer<'a> {
     /// Raw text only ends at an end tag with this name.
     last_start: Option<Name>,
     foreign: bool,
+    /// The input ended inside a comment.
+    pub(crate) cut: bool,
+}
+
+/// What a tokenizer knows besides its input, to go on later with more of it.
+#[derive(Debug, Clone, Default)]
+pub struct Memory {
+    pub pos: usize,
+    pub state: State,
+    pub last_start: Option<Name>,
 }
 
 /// What an HTML tokenizer calls whitespace. `\r` becomes `\n`.
@@ -100,7 +110,61 @@ impl<'a> Tokenizer<'a> {
             state: State::Data,
             last_start: None,
             foreign: false,
+            cut: false,
         }
+    }
+
+    pub(crate) fn resume(input: &'a str, memory: Memory, foreign: bool) -> Self {
+        Self {
+            input,
+            pos: memory.pos,
+            state: memory.state,
+            last_start: memory.last_start,
+            foreign,
+            cut: false,
+        }
+    }
+
+    pub(crate) fn memory(self) -> Memory {
+        Memory {
+            pos: self.pos,
+            state: self.state,
+            last_start: self.last_start,
+        }
+    }
+
+    /// The part of the text up to the end of the input that stays the same whatever comes
+    /// after it, and nothing else of the input.
+    pub(crate) fn safe_text(&mut self) -> Option<Cow<'a, str>> {
+        let rest = self.rest();
+        let end = match self.state {
+            State::Data | State::Rcdata => {
+                // A tag, a character reference or a line break may only have begun.
+                let tail = rest.len() - rest.len().min(64);
+                let tail = rest.ceil_char_boundary(tail);
+                let is_data = self.state == State::Data;
+                let open = rest.match_indices('<').map(|(at, _)| at).find(|at| {
+                    let next = rest.as_bytes().get(at + 1);
+                    next.is_none_or(|b| match b {
+                        b'/' => true,
+                        b'!' | b'?' => is_data,
+                        b => is_data && b.is_ascii_alphabetic(),
+                    })
+                });
+                let entity = rest[tail..].rfind('&').map(|at| at + tail);
+                let length = rest.len();
+                let end = open.unwrap_or(length).min(entity.unwrap_or(length));
+                end - usize::from(rest[..end].ends_with('\r'))
+            }
+            State::Plaintext => rest.len() - usize::from(rest.ends_with('\r')),
+            _ => 0,
+        };
+        let raw = self.take(end);
+        (end > 0).then(|| match self.state {
+            State::Data => decode(raw, false, false),
+            State::Rcdata => decode(raw, true, false),
+            _ => clean(raw, true),
+        })
     }
 
     pub fn set_state(&mut self, state: State) {
@@ -320,13 +384,17 @@ impl<'a> Tokenizer<'a> {
         let mut from = 0;
         let (text, used) = loop {
             let Some(at) = rest[from..].find("--").map(|at| at + from) else {
+                self.cut = true;
                 break (rest.strip_suffix('-').unwrap_or(rest), rest.len());
             };
             match bytes[at + 2..] {
                 [b'>', ..] => break (&rest[..at], at + 3),
                 [b'!', b'>', ..] => break (&rest[..at], at + 4),
                 // An end that the page cuts off is not part of the text.
-                [] | [b'!'] => break (&rest[..at], rest.len()),
+                [] | [b'!'] => {
+                    self.cut = true;
+                    break (&rest[..at], rest.len());
+                }
                 _ => from = at + 1,
             }
         };
