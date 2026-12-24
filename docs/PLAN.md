@@ -62,7 +62,7 @@ Sekme uyutma ölçümü (gerçek sürüm derlemesi, tarayıcı ve tüm sayfa sü
 
 | Durum | RAM | Süreç |
 |---|---|---|
-| 5 sekme, 4'ü gizli ama yüklü | 34,5 MB | 6 |
+| 5 sekme, 4'ü gizli ama yüklü | 34,2 MB | 6 |
 | 4'ü uyumuş | 19,6 MB | 2 |
 
 İki durumda da 8 saniyede en çok 16 ms işlemci kullanıldı. Sayfalarda JavaScript çalışmıyor; çalışınca sayılar büyüyecek.
