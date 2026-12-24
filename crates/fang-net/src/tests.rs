@@ -716,3 +716,126 @@ fn the_guard_decides_about_cookies() {
         assert_eq!(guard.2.load(Ordering::SeqCst), refused, "{policy:?}");
     }
 }
+
+/// Takes bodies, unless it was told otherwise.
+#[derive(Default)]
+struct Taker {
+    refuse: bool,
+    asked: Vec<u16>,
+    got: Vec<u8>,
+    shown: usize,
+    full: Option<usize>,
+}
+
+impl Receiver for Taker {
+    fn takes(&mut self, answer: Partial) -> bool {
+        assert!(answer.body.is_empty());
+        self.asked.push(answer.status);
+        !self.refuse
+    }
+
+    fn piece(&mut self, piece: &[u8]) -> std::io::Result<()> {
+        if self
+            .full
+            .is_some_and(|full| self.got.len() + piece.len() > full)
+        {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.got.extend(piece);
+        Ok(())
+    }
+
+    fn show(&mut self, _: Partial) {
+        self.shown += 1;
+    }
+}
+
+#[test]
+fn hands_on_bodies_in_pieces() {
+    let long = "x".repeat(200_000);
+    let body = long.clone();
+    let server = Server::start(move |request| match path(request) {
+        "/go" => redirect("/file"),
+        _ => ok("", &body),
+    });
+    let client = Client::default();
+    let mut request = Request::page(server.at("/go"));
+    // Only what is kept in memory has a limit.
+    (request.max_body, request.plain) = (Some(1000), true);
+    let mut taker = Taker::default();
+    let response = client.send_to(&request, &mut taker).unwrap();
+    assert_eq!((response.status, response.body.len()), (200, 0));
+    assert_eq!(
+        (response.url.path(), taker.got.len()),
+        ("/file", long.len())
+    );
+    assert_eq!((taker.asked, taker.shown), (vec![200], 0));
+    assert!(server.seen()[1].contains("\r\nAccept-Encoding: identity\r\n"));
+
+    let refuse = || Taker {
+        refuse: true,
+        ..Taker::default()
+    };
+    let error = client.send_to(&request, &mut refuse()).unwrap_err();
+    assert_eq!(error, Error::TooLarge(1000));
+    request.max_body = None;
+    let mut keeper = refuse();
+    let response = client.send_to(&request, &mut keeper).unwrap();
+    assert_eq!((response.body.len(), keeper.got.len()), (long.len(), 0));
+    assert!(keeper.shown > 0 && keeper.asked == [200]);
+
+    let mut full = Taker {
+        full: Some(50_000),
+        ..Taker::default()
+    };
+    assert!(client.send_to(&request, &mut full).is_err());
+    assert!(full.got.len() <= 50_000);
+}
+
+#[test]
+fn hands_on_files_from_the_cache() {
+    let server = Server::start(|_| ok("Cache-Control: max-age=1000\r\n", "picture"));
+    let client = Client::default();
+    let request = Request::page(server.url.clone());
+    // A body that was taken is not kept.
+    for _ in 0..2 {
+        client.send_to(&request, &mut Taker::default()).unwrap();
+    }
+    assert_eq!(server.seen().len(), 2);
+    client.send(&request).unwrap();
+    let mut taker = Taker::default();
+    client.send_to(&request, &mut taker).unwrap();
+    assert_eq!((server.seen().len(), &taker.got[..]), (3, &b"picture"[..]));
+}
+
+#[test]
+fn takes_its_time_for_bodies_in_pieces() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let thread = std::thread::spawn(move || {
+        let mut answers = 0;
+        // The first connection is used again and then breaks in the middle.
+        let (mut stream, _) = listener.accept().unwrap();
+        read_request(&mut stream).unwrap();
+        stream.write_all(ok("", "ok").as_bytes()).unwrap();
+        read_request(&mut stream).unwrap();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        stream.write_all(head).unwrap();
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(100));
+            stream.write_all(b"x").unwrap();
+            answers += 1;
+        }
+        answers
+    });
+    let client = Client::default();
+    let mut request = Request::page(url);
+    client.send(&request).unwrap();
+    request.timeout = Duration::from_millis(250);
+    let mut taker = Taker::default();
+    let error = client.send_to(&request, &mut taker).unwrap_err();
+    // It is not repeated, because the receiver has the start already.
+    assert!(matches!(error, Error::Io(_)), "{error:?}");
+    assert_eq!((taker.got.len(), taker.asked.len()), (5, 1));
+    assert_eq!(thread.join().unwrap(), 5);
+}

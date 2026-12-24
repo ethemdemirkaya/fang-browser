@@ -20,8 +20,15 @@ pub(crate) struct Parts {
     pub body: Vec<u8>,
 }
 
-/// Sees status, headers and the body so far whenever more of it arrived.
-pub(crate) type Watch<'a> = &'a mut dyn FnMut(u16, &Headers, &[u8]);
+/// Follows a body while it arrives.
+pub(crate) trait Watch {
+    /// Whether [`Watch::piece`] gets the body, however long it is. Otherwise it is kept in
+    /// memory.
+    fn takes(&self, status: u16, headers: &Headers) -> bool;
+    fn piece(&self, piece: &[u8]) -> io::Result<()>;
+    /// Sees the body so far whenever more of it arrived.
+    fn show(&self, status: u16, headers: &Headers, body: &[u8]);
+}
 
 pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     all(headers, name).next()
@@ -75,7 +82,7 @@ pub(crate) fn read(
     input: &mut impl BufRead,
     bodiless: bool,
     limit: u64,
-    watch: Watch,
+    watch: &dyn Watch,
 ) -> io::Result<(Parts, bool)> {
     let mut hints = 0;
     let (version, status, headers) = loop {
@@ -119,18 +126,17 @@ pub(crate) fn read(
         Framing::UntilClose
     };
 
+    let takes = !bodiless && watch.takes(status, &headers);
     let mut raw = Body {
         input,
         framing: kind,
         read: 0,
-        limit,
+        limit: if takes { u64::MAX } else { limit },
     };
     let body = if matches!(raw.framing, Framing::Length(0)) {
         Vec::new()
     } else {
-        decode(&mut raw, &headers, limit, &mut |body| {
-            watch(status, &headers, body)
-        })?
+        body(&mut raw, status, &headers, limit, takes, watch)?
     };
     // A decoder can stop before the end of the stream. Read the small rest, or give up
     // the connection.
@@ -175,13 +181,15 @@ fn head(input: &mut impl BufRead) -> io::Result<(u8, u16, Headers)> {
     }
 }
 
-/// Undoes `Content-Encoding` and applies the size limit to the result.
-/// `watch` sees the body so far whenever more of it arrived.
-pub(crate) fn decode(
+/// Undoes `Content-Encoding`. The result goes to `watch` in pieces if it takes them. Otherwise
+/// it is returned, and the size limit applies.
+pub(crate) fn body(
     raw: impl Read,
+    status: u16,
     headers: &Headers,
     limit: u64,
-    watch: &mut dyn FnMut(&[u8]),
+    takes: bool,
+    watch: &dyn Watch,
 ) -> io::Result<Vec<u8>> {
     let encodings: Vec<_> = words(headers, "content-encoding")
         .map(str::to_ascii_lowercase)
@@ -190,7 +198,7 @@ pub(crate) fn decode(
     if encodings.len() > MAX_ENCODINGS {
         return Err(bad("too many content encodings"));
     }
-    if encodings.is_empty() {
+    if encodings.is_empty() && !takes {
         let length = header(headers, "content-length").and_then(|text| text.parse::<u64>().ok());
         if length.is_some_and(|length| length > limit) {
             return Err(Error::TooLarge(limit).into());
@@ -216,11 +224,15 @@ pub(crate) fn decode(
         if read == 0 {
             break;
         }
+        if takes {
+            watch.piece(&piece[..read])?;
+            continue;
+        }
         body.extend_from_slice(&piece[..read]);
         if body.len() as u64 > limit {
             return Err(Error::TooLarge(limit).into());
         }
-        watch(&body);
+        watch.show(status, headers, &body);
     }
     // The vector grows in big steps. Bodies live long enough to give the rest back.
     body.shrink_to_fit();
@@ -342,15 +354,30 @@ fn trailers(input: &mut impl BufRead) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
 
     const LIMIT: u64 = 1024 * 1024;
 
+    /// Takes nothing.
+    pub(crate) struct Nobody;
+
+    impl Watch for Nobody {
+        fn takes(&self, _: u16, _: &Headers) -> bool {
+            false
+        }
+
+        fn piece(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn show(&self, _: u16, _: &Headers, _: &[u8]) {}
+    }
+
     fn full(mut response: &[u8]) -> io::Result<(Parts, bool)> {
-        read(&mut response, false, LIMIT, &mut |_, _, _| {})
+        read(&mut response, false, LIMIT, &Nobody)
     }
 
     fn body(response: &[u8]) -> io::Result<Vec<u8>> {

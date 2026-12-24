@@ -7,14 +7,14 @@ use crate::date;
 use crate::error::{Error, Result};
 use crate::h2;
 use crate::hsts::Hsts;
-use crate::http::{self, Headers, Parts};
+use crate::http::{self, Headers, Parts, Watch};
 use crate::pool::{Connection, Key, Pool, PoolLimits, Slot, Turn};
 use crate::request::{Cancel, Kind, Request, check_url};
 use crate::site::{Site, origin, same_origin};
-use crate::stream;
+use crate::stream::{self, Deadline};
 use rustls::ClientConfig;
-use std::cell::RefCell;
-use std::io::Write;
+use std::cell::{Cell, RefCell};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -58,6 +58,37 @@ pub struct Partial<'a> {
     pub headers: &'a [(String, String)],
     /// Everything since the start, decompressed.
     pub body: &'a [u8],
+}
+
+/// Gets an answer while it arrives.
+pub trait Receiver {
+    /// The start of the final answer is there, without its body. True means that
+    /// [`Receiver::piece`] gets the body, however long it is and however long it takes. Such
+    /// an answer is not repeated and not kept. It is asked once.
+    fn takes(&mut self, answer: Partial) -> bool;
+
+    /// The next bytes, decompressed. An error ends the request.
+    fn piece(&mut self, piece: &[u8]) -> io::Result<()>;
+
+    /// More of a body that was not taken is there. If the request is repeated, it starts again.
+    fn show(&mut self, answer: Partial);
+}
+
+/// Keeps every body in memory.
+struct Watched<'a>(&'a mut dyn FnMut(Partial));
+
+impl Receiver for Watched<'_> {
+    fn takes(&mut self, _: Partial) -> bool {
+        false
+    }
+
+    fn piece(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn show(&mut self, answer: Partial) {
+        (self.0)(answer);
+    }
 }
 
 /// Looks at every address before anything is sent to it, also after redirects.
@@ -144,14 +175,16 @@ impl Default for Client {
 /// A request on its way through redirects.
 struct Hop<'a> {
     request: Request,
-    deadline: Instant,
+    deadline: Deadline,
     /// A redirect passed through a third origin, so the first one cannot be vouched for.
     tainted: bool,
     /// Another site was part of the redirects.
     cross_site: bool,
     /// The body was already sent over https.
     was_secure: bool,
-    watch: RefCell<&'a mut dyn FnMut(Partial)>,
+    receiver: RefCell<&'a mut dyn Receiver>,
+    /// Whether the receiver takes the body. Nothing before it was asked.
+    taken: Cell<Option<bool>>,
 }
 
 impl Client {
@@ -182,15 +215,28 @@ impl Client {
         request: &Request,
         watch: &mut dyn FnMut(Partial),
     ) -> Result<Response> {
+        self.send_to(request, &mut Watched(watch))
+    }
+
+    /// Like [`Client::send`], but `receiver` can take the body, for files that are too large
+    /// for the memory. The body in the response is empty then.
+    pub fn send_to(&self, request: &Request, receiver: &mut dyn Receiver) -> Result<Response> {
         let mut hop = Hop {
             request: request.clone(),
-            deadline: Instant::now() + request.timeout,
+            deadline: Deadline::new(Instant::now() + request.timeout),
             tainted: false,
             cross_site: false,
             was_secure: false,
-            watch: RefCell::new(watch),
+            receiver: RefCell::new(receiver),
+            taken: Cell::new(None),
         };
-        self.follow(&mut hop)
+        let mut response = self.follow(&mut hop)?;
+        // Nobody was asked about a file from the cache or an answer without a body.
+        if hop.taken.get().is_none() && hop.takes(response.status, &response.headers) {
+            let body = std::mem::take(&mut response.body);
+            hop.piece(&body)?;
+        }
+        Ok(response)
     }
 
     pub fn cookies(&self) -> &CookieJar {
@@ -291,7 +337,9 @@ impl Client {
         if let Some(entry) = known.filter(|_| parts.status == 304) {
             return Ok(cache.renew(&entry, &parts.headers, date::now()));
         }
-        cache.store(request, &headers, &parts, date::now());
+        if hop.taken.get() != Some(true) {
+            cache.store(request, &headers, &parts, date::now());
+        }
         Ok(parts)
     }
 
@@ -331,7 +379,7 @@ impl Client {
         let mut tries = 0;
         loop {
             tries += 1;
-            match pool.turn(key, fresh, &request.cancel, hop.deadline)? {
+            match pool.turn(key, fresh, &request.cancel, hop.deadline.at)? {
                 Turn::Shared(connection) => {
                     let failure = match hop.send_shared(&connection, headers) {
                         Ok(parts) => return Ok(parts),
@@ -339,7 +387,8 @@ impl Client {
                     };
                     let error = after_sending(failure.error);
                     let broken = matches!(error, Error::Io(_)) && request.is_safe();
-                    if tries == MAX_TRIES || !(failure.untouched || broken) {
+                    let taken = hop.taken.get() == Some(true);
+                    if tries == MAX_TRIES || taken || !(failure.untouched || broken) {
                         return Err(error);
                     }
                 }
@@ -349,7 +398,7 @@ impl Client {
                     let connection = match old {
                         Some(connection) => connection,
                         None => {
-                            match self.open(&request.url, key, &request.cancel, hop.deadline)? {
+                            match self.open(&request.url, key, &request.cancel, hop.deadline.at)? {
                                 Some(connection) => connection,
                                 // HTTP/2: take a turn on the new shared connection.
                                 None => {
@@ -360,7 +409,9 @@ impl Client {
                         }
                     };
                     match hop.send_alone(slot, connection, headers) {
-                        Err(Error::Io(_)) if reused => fresh = true,
+                        Err(Error::Io(_)) if reused && hop.taken.get() != Some(true) => {
+                            fresh = true
+                        }
                         result => return result.map_err(after_sending),
                     }
                 }
@@ -555,18 +606,43 @@ fn utf8(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-impl Hop<'_> {
-    /// Shows a piece of the final answer, not of redirects.
-    fn show(&self, status: u16, headers: &Headers, body: &[u8]) {
+/// The final answer, not redirects.
+impl http::Watch for Hop<'_> {
+    fn takes(&self, status: u16, headers: &Headers) -> bool {
         self.request.cancel.lift_limit();
+        if (300..400).contains(&status) {
+            return false;
+        }
+        let answer = self.partial(status, headers, &[]);
+        let takes = self.receiver.borrow_mut().takes(answer);
+        self.taken.set(Some(takes));
+        if takes {
+            self.deadline.lift();
+        }
+        takes
+    }
+
+    fn piece(&self, piece: &[u8]) -> io::Result<()> {
+        self.request.cancel.check()?;
+        self.receiver.borrow_mut().piece(piece)
+    }
+
+    fn show(&self, status: u16, headers: &Headers, body: &[u8]) {
         if !(300..400).contains(&status) {
-            (self.watch.borrow_mut())(Partial {
-                url: &self.request.url,
-                method: &self.request.method,
-                status,
-                headers,
-                body,
-            });
+            let answer = self.partial(status, headers, body);
+            self.receiver.borrow_mut().show(answer);
+        }
+    }
+}
+
+impl Hop<'_> {
+    fn partial<'a>(&'a self, status: u16, headers: &'a Headers, body: &'a [u8]) -> Partial<'a> {
+        Partial {
+            url: &self.request.url,
+            method: &self.request.method,
+            status,
+            headers,
+            body,
         }
     }
 
@@ -600,10 +676,10 @@ impl Hop<'_> {
         let secure = request.url.scheme() == "https";
         add(
             "Accept-Encoding",
-            if secure {
-                "gzip, deflate, br"
-            } else {
-                "gzip, deflate"
+            match secure {
+                _ if request.plain => "identity",
+                true => "gzip, deflate, br",
+                false => "gzip, deflate",
             },
         );
         if request.gpc {
@@ -644,16 +720,11 @@ impl Hop<'_> {
     ) -> Result<Parts> {
         let request = &self.request;
         let wire = connection.get_mut().wire();
-        wire.deadline = self.deadline;
+        wire.deadline = self.deadline.clone();
         wire.cancel = request.cancel.clone();
         self.write(headers, connection.get_mut())?;
         let bodiless = request.method == "HEAD";
-        let (parts, keep) = http::read(
-            &mut connection,
-            bodiless,
-            request.limit(),
-            &mut |status, headers, body| self.show(status, headers, body),
-        )?;
+        let (parts, keep) = http::read(&mut connection, bodiless, request.limit(), self)?;
         if keep && connection.buffer().is_empty() {
             slot.keep(connection);
         }
@@ -687,8 +758,8 @@ impl Hop<'_> {
             &request.body,
             request.limit(),
             &request.cancel,
-            self.deadline,
-            &mut |status, headers, body| self.show(status, headers, body),
+            &self.deadline,
+            self,
         )
     }
 

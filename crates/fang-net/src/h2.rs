@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::hpack;
 use crate::http::{self, Headers, Parts, Watch};
 use crate::request::Cancel;
-use crate::stream::{POLL, SILENCE};
+use crate::stream::{Deadline, POLL, SILENCE};
 use rustls::ClientConnection;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -201,8 +201,8 @@ impl Connection {
         body: &[u8],
         limit: u64,
         cancel: &Cancel,
-        deadline: Instant,
-        watch: Watch,
+        deadline: &Deadline,
+        watch: &dyn Watch,
     ) -> std::result::Result<Parts, Failure> {
         let mut state = self.state();
         while state.streams.len() >= state.max_streams {
@@ -239,7 +239,7 @@ impl Connection {
         stream: &mut Reader,
         head: &[(&str, &str)],
         body: &[u8],
-        watch: Watch,
+        watch: &dyn Watch,
     ) -> std::result::Result<Parts, Failure> {
         stream.send_body(body)?;
         let mut state = self.state();
@@ -256,11 +256,13 @@ impl Connection {
         let body = if bodiless {
             Vec::new()
         } else {
+            let takes = watch.takes(status, &headers);
+            if takes {
+                stream.left = u64::MAX;
+            }
             let start = stream.left;
             let limit = stream.limit;
-            let body = http::decode(&mut *stream, &headers, limit, &mut |body| {
-                watch(status, &headers, body)
-            })?;
+            let body = http::body(&mut *stream, status, &headers, limit, takes, watch)?;
             // Read what a decoder left behind, to see that the answer is complete.
             let rest = io::copy(&mut (&mut *stream).take(1024), &mut io::sink())?;
             let length = http::header(&headers, "content-length").filter(|_| rest < 1024);
@@ -284,10 +286,10 @@ impl Connection {
         &self,
         state: MutexGuard<'a, State>,
         cancel: &Cancel,
-        deadline: Instant,
+        deadline: &Deadline,
     ) -> Result<MutexGuard<'a, State>> {
         cancel.check()?;
-        if Instant::now() >= deadline {
+        if deadline.left().is_zero() {
             return Err(Error::Timeout);
         }
         let waited = self.changed.wait_timeout(state, POLL);
@@ -345,7 +347,7 @@ struct Reader<'a> {
     connection: &'a Connection,
     id: u32,
     cancel: &'a Cancel,
-    deadline: Instant,
+    deadline: &'a Deadline,
     /// Bytes that the server may still send, before decompression.
     left: u64,
     limit: u64,
@@ -1017,8 +1019,8 @@ mod tests {
             body,
             8 << 20,
             &Cancel::new(),
-            deadline,
-            &mut |_, _, _| {},
+            &Deadline::new(deadline),
+            &http::tests::Nobody,
         )
     }
 
@@ -1063,6 +1065,37 @@ mod tests {
         let missing = send(&connection, "/3", b"").unwrap();
         assert_eq!((missing.status, missing.body.len()), (404, 0));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn hands_on_long_bodies_in_pieces() {
+        struct Count(std::cell::Cell<usize>);
+        impl Watch for Count {
+            fn takes(&self, _: u16, _: &Headers) -> bool {
+                true
+            }
+            fn piece(&self, piece: &[u8]) -> io::Result<()> {
+                self.0.set(self.0.get() + piece.len());
+                Ok(())
+            }
+            fn show(&self, _: u16, _: &Headers, _: &[u8]) {}
+        }
+        let (connection, _thread) = start(|server| {
+            let (id, _) = server.accept();
+            server.head(id, 0, &[(":status", "200")]);
+            for _ in 0..50 {
+                server.write(frame::DATA, 0, id, &[7; 16_000]);
+            }
+            server.write(frame::DATA, frame::END_STREAM, id, &[]);
+        });
+        let count = Count(Default::default());
+        // Neither the limit nor the deadline is for bodies that are taken.
+        let deadline = Deadline::new(Instant::now() + Duration::from_secs(5));
+        let head = [(":method", "GET"), (":path", "/")];
+        let cancel = Cancel::new();
+        let parts = connection.request(&head, b"", 1000, &cancel, &deadline, &count);
+        assert!(parts.unwrap().body.is_empty());
+        assert_eq!(count.0.get(), 800_000);
     }
 
     #[test]
@@ -1141,8 +1174,8 @@ mod tests {
                     b"",
                     100,
                     &cancel,
-                    deadline,
-                    &mut |_, _, _| {},
+                    &Deadline::new(deadline),
+                    &http::tests::Nobody,
                 )
             });
             std::thread::sleep(Duration::from_millis(100));

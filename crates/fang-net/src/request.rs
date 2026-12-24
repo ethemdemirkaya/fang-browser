@@ -66,6 +66,9 @@ pub struct Request {
     /// Send and store cookies.
     pub credentials: bool,
     pub cache: CacheMode,
+    /// Ask for the bytes as the server has them, not compressed for the way. Only then a part
+    /// of a file fits to the rest.
+    pub plain: bool,
     /// Send `Sec-GPC: 1`: do not sell or share my data.
     pub gpc: bool,
     /// For the whole request, including redirects.
@@ -91,6 +94,7 @@ impl Request {
             referrer: None,
             credentials: true,
             cache: CacheMode::Default,
+            plain: false,
             gpc: true,
             timeout: Duration::from_secs(60),
             max_body: None,

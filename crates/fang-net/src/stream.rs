@@ -7,6 +7,7 @@ use rustls::client::Resumption;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
@@ -26,11 +27,39 @@ pub(crate) const SILENCE: Duration = Duration::from_secs(20);
 /// How often a waiting thread looks whether it was cancelled.
 pub(crate) const POLL: Duration = Duration::from_millis(50);
 
+/// When a request fails. A body that is taken in pieces has no such end, because a large file
+/// can take hours. A silent server is given up in any case.
+#[derive(Clone, Debug)]
+pub(crate) struct Deadline {
+    pub at: Instant,
+    lifted: Arc<AtomicBool>,
+}
+
+impl Deadline {
+    pub fn new(at: Instant) -> Self {
+        Self {
+            at,
+            lifted: Arc::default(),
+        }
+    }
+
+    pub fn lift(&self) {
+        self.lifted.store(true, Ordering::Relaxed);
+    }
+
+    pub fn left(&self) -> Duration {
+        if self.lifted.load(Ordering::Relaxed) {
+            return Duration::MAX;
+        }
+        self.at.saturating_duration_since(Instant::now())
+    }
+}
+
 /// A socket that respects the deadline of the running request, also when the
 /// server sends one byte at a time, and that stops when the request is cancelled.
 pub(crate) struct Wire {
     pub tcp: TcpStream,
-    pub deadline: Instant,
+    pub deadline: Deadline,
     pub cancel: Cancel,
 }
 
@@ -38,7 +67,7 @@ impl Wire {
     /// The time that may still pass before the request fails.
     fn patience(&self) -> io::Result<Duration> {
         self.cancel.check()?;
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let left = self.deadline.left();
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -174,7 +203,7 @@ pub(crate) fn open(
 ) -> Result<Stream> {
     let wire = Wire {
         tcp: connect(url, cancel, deadline)?,
-        deadline,
+        deadline: Deadline::new(deadline),
         cancel: cancel.clone(),
     };
     if url.scheme() != "https" {
