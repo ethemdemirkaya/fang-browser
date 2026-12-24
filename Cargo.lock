@@ -548,6 +548,16 @@ name = "fang-dom"
 version = "0.0.1"
 
 [[package]]
+name = "fang-forms"
+version = "0.0.1"
+dependencies = [
+ "encoding_rs",
+ "fang-dom",
+ "fang-html",
+ "regex",
+]
+
+[[package]]
 name = "fang-html"
 version = "0.0.1"
 dependencies = [

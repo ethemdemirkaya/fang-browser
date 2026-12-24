@@ -11,6 +11,7 @@ repository = "https://github.com/ethemdemirkaya/fang-browser"
 [workspace.dependencies]
 fang-css = { path = "crates/fang-css" }
 fang-dom = { path = "crates/fang-dom" }
+fang-forms = { path = "crates/fang-forms" }
 fang-html = { path = "crates/fang-html" }
 fang-image = { path = "crates/fang-image" }
 fang-layout = { path = "crates/fang-layout" }

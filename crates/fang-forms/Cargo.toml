@@ -1,0 +1,16 @@
+[package]
+name = "fang-forms"
+description = "State of form controls, and what a form sends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+encoding_rs = "0.8"
+fang-dom.workspace = true
+# Already part of the filter rules. For the `pattern` of a field.
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+
+[dev-dependencies]
+fang-html.workspace = true
