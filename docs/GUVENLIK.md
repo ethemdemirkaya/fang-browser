@@ -7,11 +7,12 @@ Web'den gelen her sayfa, hiçbir yetkisi olmayan ayrı bir süreçte işlenir (E
 ## Kim ne yapar?
 | Tarayıcı süreci | Sayfa süreci |
 |---|---|
-| Pencere, sekmeler, ağ, çerezler, engelleme, disk, pano | HTML, CSS, yerleşim, resim çözme, yazı, çizim |
+| Pencere, sekmeler, ağ, çerezler, engelleme, disk, pano, geçmiş | HTML, CSS, yerleşim, resim çözme, yazı, çizim, sayfada bulma |
 | Sayfanın baytlarını yorumlamaz | Dosya, ağ ve pencere göremez |
 
 - Her sayfa yüklemesi yeni bir süreç başlatır. İki site, hatta iki sekme aynı süreci paylaşmaz.
 - Sayfa süreci pikselleri paylaşılan belleğe çizer, tarayıcı süreci oradan kopyalar.
+- Sayfa süreci profil klasörünü, veritabanını ve önbelleği hiç açmaz; açmaya çalışsa da izni yoktur.
 - Aralarında yalnızca kısa bir mesaj listesi vardır (`crates/fang-sandbox/src/message.rs`).
 
 ## Sayfa süreci neyi yapamaz?
@@ -36,7 +37,7 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - Sayfanın adresini tarayıcı kendisi bilir, mesajdan almaz. Engelleme, çerez ve karışık içerik kararları ona göre verilir.
 - Çerezler sayfa sürecine hiç gönderilmez.
 - Sayfa yalnızca CSS ve resim isteyebilir. Gelen yanıt gerçekten CSS ya da resim değilse verilmez. Böylece ele geçirilmiş bir sayfa, başka sitedeki e-postanı "resim" diye okuyamaz.
-- Yalnızca `http` ve `https` bağlantıları açılır.
+- Yalnızca `http` ve `https` bağlantıları açılır. Sayfa, `fang://` sayfalarını açamaz.
 - Mesaj yağmuru pencereyi kilitlemez.
 
 ## Sorun olursa
@@ -44,6 +45,16 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - 5 saniye yanıt vermeyen sayfa için "Sayfayı durdur" düğmesi çıkar.
 - Yalıtım kurulamazsa sayfa **açılmaz**, hata gösterilir. Sessizce yalıtımsız çalışmaz.
 - `--no-sandbox` yalnızca geliştiriciler içindir. Pencerede kırmızı uyarı durur.
+
+## Bedeli
+Tek ölçüm, gerçek sürüm derlemesi, özel çalışma kümesi (pencere küçültülmüş):
+
+| | Tek süreç (önce) | Sayfa başına süreç (şimdi) |
+|---|---|---|
+| example.com | 12,3 MB | 13,3 MB |
+| 5 sekme (biri uzun bir Wikipedia sayfası) | 30,7 MB | 38,0 MB |
+
+Pencere boyundaki paylaşılan piksel belleği (yaklaşık 3 MB) bu sayılara dahil değil. Arka plandaki sekmelerin sürecini kapatmak 5 sekmede yaklaşık 10 MB kazandırır; bu iş 20 numaralı pakettedir.
 
 ## Neyi durdurmaz?
 - **Windows çekirdeğindeki açıklar.** win32k kapalı olduğu için yüzey küçük, ama sıfır değil.

@@ -28,7 +28,7 @@ JavaScript istemeyen sitelerde rahat gezinme.
 | 9 | Adres çubuğu önerileri, arama motorları, site bilgisi | OMN-01…03, OMN-07 | Şart | 8 | Bekliyor |
 | 10 | Kalkan düğmesi ve paneli, liste güncelleme, HTTPS, çerez denetimi | SHD-02…03, SHD-10…12, SHD-25…26 | Şart | 3, 5 | Bekliyor |
 | 11 | Yeni sekme sayfası: çizimler, saat, istatistik, sık siteler | NTP-01…03 | Önemli | 4, 10 | Büyük bölümü bitti (eksik: kendi resmini seçme, renk seçimi, elle site ekleme, site simgeleri) |
-| 12 | Sayfaları yetkisiz ayrı süreçte çalıştırma | ENG-20 | Şart | 5 | Sürüyor |
+| 12 | Sayfaları yetkisiz ayrı süreçte çalıştırma | ENG-20 | Şart | 5 | Bitti (eksik: ağ hâlâ ana süreçte; [GUVENLIK.md](GUVENLIK.md)) |
 | 13 | Uyumluluk testleri ve RAM ölçümü, her sürümde | ENG-21 | Şart | 5 | Bekliyor |
 
 ## Dalga 3: JavaScript
