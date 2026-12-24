@@ -337,7 +337,7 @@ impl<'a> Flow<'a> {
             };
             let align = cross_align(own, style);
             let stretches = own.height == Size::Auto
-                && self.picture(item.elem).is_none()
+                && !self.is_rigid(item.elem)
                 && align_offset(align, own.margin.top, own.margin.bottom, 0.0).is_none();
             let height = known
                 .filter(|_| stretches)
@@ -405,7 +405,7 @@ impl<'a> Flow<'a> {
             let free = self.cx.width - across(margin);
             let align = cross_align(own, style);
             let fixed = align_offset(align, own.margin.left, own.margin.right, 0.0).is_some();
-            let width = self.used_width(elem, free, fixed);
+            let width = self.item_width(elem, free, fixed);
             let room = free - width;
             let own_ends = ends(own.margin, style.rtl);
             let shift = align_offset(align, own_ends.0, own_ends.1, room).unwrap_or(0.0);

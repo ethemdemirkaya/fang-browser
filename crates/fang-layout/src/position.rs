@@ -141,7 +141,7 @@ impl<'a> Flow<'a> {
             .top
             .zip(inset.bottom)
             .map(|(top, bottom)| (area.height - top - bottom - along(margin)).max(0.0));
-        let height = room.filter(|_| style.height == Size::Auto && self.picture(elem).is_none());
+        let height = room.filter(|_| style.height == Size::Auto && !self.is_rigid(elem));
         let mut placed = self.boxed(elem, x, 0.0, width, height);
         let y = match (inset.top, inset.bottom) {
             (Some(top), _) => {

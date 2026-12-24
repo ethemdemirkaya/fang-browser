@@ -281,7 +281,7 @@ impl<'a> Flow<'a> {
         let table = matches!(style.display, Display::Table | Display::InlineTable);
         let mut width = match self.css_width(elem, style.width, base, free) {
             Some(width) => width,
-            None if shrink || table => self.fit(elem, free),
+            None if shrink || table || elem.name == "button" => self.fit(elem, free),
             None => free,
         };
         if let Some(max) = self.css_width(elem, style.max_width, base, free) {

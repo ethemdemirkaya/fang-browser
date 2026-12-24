@@ -1,5 +1,6 @@
 //! Block layout, and the state that all kinds of layout share.
 
+use crate::control::Control;
 use crate::direction::{Levels, Texts, transform};
 use crate::float::{Floats, LateFloats};
 use crate::inline::{Line, Marker};
@@ -11,6 +12,7 @@ use fang_css::{
 };
 use fang_dom::{Document, NodeData, NodeId};
 use fang_text::{Font, Fonts};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Deeper tables, flex boxes and similar are laid out as plain blocks. They need much more
@@ -163,6 +165,7 @@ pub(crate) struct Flow<'a> {
     /// Content widths that were already measured. Nested tables would otherwise be
     /// measured again at every level.
     pub measured: HashMap<(NodeId, Kind), Widths>,
+    pub controls: RefCell<HashMap<NodeId, Option<Control>>>,
 }
 
 pub(crate) fn run(
@@ -201,6 +204,7 @@ pub(crate) fn run(
         layers: Vec::new(),
         waiting: Vec::new(),
         measured: HashMap::new(),
+        controls: RefCell::default(),
     };
     let roots = doc.children(doc.root());
     let roots = roots.filter(|child| doc.element(*child).is_some());
@@ -216,6 +220,8 @@ pub(crate) fn run(
     let mut page = flow.page;
     sort_items(&mut page.items, flow.layers);
     page.height = bottom(&page.items).max(height);
+    page.links
+        .retain(|(area, _)| area.width > 0.0 && area.height > 0.0);
     page.links.shrink_to_fit();
     fonts.release();
     page
@@ -242,7 +248,8 @@ fn canvas(doc: &Document, styles: &Styles) -> Color {
         .unwrap_or(Color::WHITE)
 }
 
-pub(crate) fn font(style: &Style) -> Font {
+/// The font that a style asks for.
+pub fn font(style: &Style) -> Font {
     let text = style.text();
     // The cast keeps huge values inside the range.
     let spacing = |px: f32| (px * 64.0).round() as i16;
@@ -359,8 +366,11 @@ impl<'a> Flow<'a> {
         };
         out.extend(generated(self.styles.before(elem.id), Kind::Before));
         let doc = self.doc;
+        let closed = elem.name == "details"
+            && (doc.element(elem.id)).is_some_and(|details| details.attr("open").is_none());
         for id in doc.children(elem.id) {
             match doc.data(id) {
+                NodeData::Text(_) if closed => {}
                 NodeData::Text(text) => out.push(Elem {
                     id,
                     kind: Kind::Text,
@@ -438,7 +448,9 @@ impl<'a> Flow<'a> {
 
     /// Redraws the background and borders of a box with a new size. The content stays.
     pub fn stretch(&mut self, placed: &mut Placed<'a>, rect: Rect) {
+        let extra = rect.height - placed.rect.height;
         placed.rect = rect;
+        self.grow_control(placed, extra);
         let style = placed.elem.style;
         let (dx, dy) = self.offset(style);
         let rect = Rect {
@@ -474,28 +486,15 @@ impl<'a> Flow<'a> {
     /// Makes links inside `elem` lead to its address. Returns the link to go back to.
     pub fn enter_link(&mut self, elem: Elem<'a>) -> Option<NodeId> {
         let outer = self.link;
-        if elem.name == "a"
-            && let Some(element) = self.doc.element(elem.id)
-            && element.attr("href").is_some()
-        {
+        if self.is_target(elem) {
             self.link = Some(elem.id);
         }
         outer
     }
 
-    /// Makes an area lead to the address of `link`.
-    pub fn add_link(&mut self, area: Rect, link: Option<NodeId>) {
-        if let Some(href) = link
-            .and_then(|link| self.doc.element(link))
-            .and_then(|link| link.attr("href"))
-        {
-            self.page.links.push((area, href.into()));
-        }
-    }
-
     /// Alternative text of a picture that cannot be shown.
     pub fn alt(&self, elem: Elem<'a>) -> Option<&'a str> {
-        if elem.name != "img" {
+        if !matches!(elem.name, "img" | "input") {
             return None;
         }
         self.doc.element(elem.id)?.attr("alt")
@@ -559,7 +558,7 @@ impl<'a> Flow<'a> {
 
     /// Whether a box keeps floats and margins of its content inside.
     fn is_root(&self, elem: Elem<'a>) -> bool {
-        if self.picture(elem).is_some() {
+        if self.picture(elem).is_some() || elem.name == "button" {
             return true;
         }
         let plain = matches!(elem.style.display, Display::Block | Display::ListItem)
@@ -612,6 +611,7 @@ impl<'a> Flow<'a> {
         let free = base - across(margins(style, base));
         let width = self.used_width(elem, free, false);
         let from = self.mark();
+        let area = self.reserve_area(elem);
 
         self.cx.tops.push(None);
         if sides.top > 0.0 {
@@ -652,6 +652,7 @@ impl<'a> Flow<'a> {
             height: top.map_or(0.0, |top| self.cx.y - top),
         };
         self.fill_boxes(fills, style, rect);
+        self.set_area(area, rect);
         self.finish_box(elem, from, rect);
     }
 
@@ -725,16 +726,19 @@ impl<'a> Flow<'a> {
             self.put_picture(elem, rect);
             self.fill_boxes(fills, style, rect);
             self.finish_box(elem, from, rect);
+            let sides = sides(style, self.cx.width);
+            let baseline = self.control_baseline(elem, sides.top, rect.height - along(sides));
             return Placed {
                 elem,
                 rect,
                 from,
                 to: self.mark(),
                 fills,
-                baseline: None,
-                last_baseline: None,
+                baseline,
+                last_baseline: baseline,
             };
         }
+        let area = self.reserve_area(elem);
         let sides = sides(style, self.cx.width);
         let min = self.css_height(style, style.min_height, along(sides));
         let max = self.css_height(style, style.max_height, along(sides));
@@ -787,6 +791,15 @@ impl<'a> Flow<'a> {
             width,
             height: content + along(sides),
         };
+        let down = if self.is_centered(elem) {
+            (content - natural).max(0.0) / 2.0
+        } else {
+            0.0
+        };
+        if down > 0.0 {
+            self.lower(elem, from, self.mark(), fills, down);
+        }
+        self.set_area(area, rect);
         if elem.overflow() == Overflow::Hidden {
             self.clip(elem.style, fills, from.links, rect);
         }
@@ -798,8 +811,8 @@ impl<'a> Flow<'a> {
             from,
             to: self.mark(),
             fills,
-            baseline: inner.baseline.map(|line| line - y),
-            last_baseline: inner.last_baseline.map(|line| line - y),
+            baseline: inner.baseline.map(|line| line - y + down),
+            last_baseline: inner.last_baseline.map(|line| line - y + down),
         }
     }
 

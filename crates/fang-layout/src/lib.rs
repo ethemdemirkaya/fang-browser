@@ -4,6 +4,7 @@
 //! Every box is placed once, at its final width. Where a box must move afterwards, for
 //! example to center it in a table cell, its finished items are shifted.
 
+mod control;
 mod direction;
 mod flex;
 mod float;
@@ -18,9 +19,11 @@ mod table;
 #[cfg(all(test, windows))]
 mod tests;
 
-use fang_css::{Color, Styles, Viewport};
+pub use control::{Control, line};
+use fang_css::{Color, Style, Styles, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_text::{Font, Fonts};
+pub use flow::font;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -62,11 +65,11 @@ pub enum Item {
         font: Font,
         color: Color,
     },
-    /// A picture, stretched to `rect`. Only the part inside `clip` is visible.
+    /// A picture, stretched to `rect`, or a control. Only the part inside `clip` is visible.
     Image {
         rect: Rect,
         clip: Rect,
-        /// The `<img>` element.
+        /// The `<img>`, `<input>` or similar.
         node: NodeId,
     },
 }
@@ -76,14 +79,21 @@ pub struct Page {
     pub height: f32,
     pub background: Color,
     pub items: Vec<Item>,
-    /// Clickable areas and the `href` they lead to.
-    pub links: Vec<(Rect, Box<str>)>,
+    /// Clickable areas with their link, label or control. Later ones are above earlier ones.
+    pub links: Vec<(Rect, NodeId)>,
 }
 
 /// Knows the natural size of the pictures of a page.
 pub trait Images {
     /// Width and height in CSS pixels, or `None` while the picture is not available.
     fn size(&self, node: NodeId) -> Option<(f32, f32)>;
+
+    /// The content of an `<input>`, `<textarea>` or `<select>`. `None` if it is no control
+    /// with a size of its own.
+    fn control(&self, node: NodeId, style: &Style, fonts: &Fonts) -> Option<Control> {
+        let _ = (node, style, fonts);
+        None
+    }
 }
 
 /// For pages whose pictures are not loaded.

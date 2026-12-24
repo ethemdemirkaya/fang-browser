@@ -2,7 +2,7 @@
 
 use crate::flow::{Elem, Flow, Mark, across, align, ends, fade, font, margins, sides};
 use crate::{Item, Rect};
-use fang_css::{Display, Edges, LineHeight, Overflow, OverflowWrap, Style, VerticalAlign};
+use fang_css::{Display, Edges, Overflow, OverflowWrap, Style, VerticalAlign};
 use fang_dom::NodeId;
 use fang_text::{Font, bidi, lines};
 
@@ -537,15 +537,7 @@ impl<'a> Flow<'a> {
 
     /// Height above and below the baseline that a style asks for.
     fn extent(&self, style: &Style) -> (f32, f32) {
-        let metrics = self.fonts.metrics(font(style));
-        let height = match style.line_height {
-            LineHeight::Normal => metrics.height,
-            LineHeight::Times(times) => times * style.font_size,
-            LineHeight::Px(px) => px,
-        };
-        // Either side can be negative when the line height is small.
-        let lead = (height - metrics.ascent - metrics.descent) / 2.0;
-        (metrics.ascent + lead, metrics.descent + lead)
+        crate::control::line(self.fonts, style)
     }
 
     fn finish_line(&mut self) {

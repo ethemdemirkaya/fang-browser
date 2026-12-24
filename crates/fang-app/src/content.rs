@@ -440,8 +440,9 @@ impl Content {
     }
 
     /// Where a link on this page leads.
-    pub fn resolve(&self, href: &str) -> Option<Url> {
-        self.base.join(href.trim()).ok()
+    pub fn link(&self, node: NodeId) -> Option<Url> {
+        let link = self.doc.element(node).filter(|link| &*link.name == "a")?;
+        self.base.join(link.attr("href")?.trim()).ok()
     }
 }
 
@@ -619,8 +620,9 @@ mod tests {
 
     #[test]
     fn resolves_links() {
-        let content = content("text/html", b"<base href=/x/>");
-        let found = content.resolve(" y?z ").map(String::from);
+        let content = content("text/html", b"<base href=/x/><a href=' y?z '>");
+        let link = content.doc.find("a").unwrap();
+        let found = content.link(link).map(String::from);
         assert_eq!(found.as_deref(), Some("https://a.test/x/y?z"));
     }
 }

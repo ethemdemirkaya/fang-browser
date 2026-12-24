@@ -89,7 +89,7 @@ fn numbers_lists() {
 fn finds_links_and_keeps_preformatted_lines() {
     let found = page("<a href=/x>go <b>on</b></a> no", "");
     assert_eq!(found.links.len(), 2);
-    assert_eq!(&*found.links[0].1, "/x");
+    assert_eq!(found.links[0].1, found.links[1].1);
     assert!(found.links[0].0.contains(1.0, 5.0));
     let found = page("<pre>a  b\n  c\n</pre>", "");
     assert_eq!(texts(&found)[1].0, "  c");
@@ -465,6 +465,109 @@ fn shows_text_for_missing_pictures() {
     let found = page("<a href=/x><img width=10 height=10 alt=x></a>", "");
     assert_eq!(texts(&found), []);
     assert_eq!(found.links.len(), 1);
+}
+
+/// Every control is 40 times 10 pixels large and has a line of text in the middle.
+struct Controls;
+
+impl Images for Controls {
+    fn size(&self, _: NodeId) -> Option<(f32, f32)> {
+        None
+    }
+
+    fn control(&self, _: NodeId, _: &Style, _: &Fonts) -> Option<Control> {
+        Some(Control {
+            width: 40.0,
+            height: 10.0,
+            is_line: true,
+        })
+    }
+}
+
+/// The places of controls, and the page with the names of its clickable areas.
+fn controls(html: &str, css: &str) -> (Vec<Rect>, Page, Vec<(String, Rect)>) {
+    let doc = fang_html::parse(html);
+    let css = format!(
+        "body{{margin:0; font-size:8px; line-height:10px}} \
+         input,select,textarea{{display:inline-block}} button{{padding:0}} {css}"
+    );
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(&css, VIEW)], VIEW);
+    let page = layout_with_images(&doc, &styles, &Fonts::new(), VIEW, &Controls);
+    let rects = page.items.iter().filter_map(|item| match item {
+        Item::Image { rect, .. } => Some(*rect),
+        _ => None,
+    });
+    let areas = page.links.iter().map(|(area, node)| {
+        let name = doc.element(*node).map_or("", |element| &*element.name);
+        (name.to_owned(), *area)
+    });
+    let (rects, areas) = (rects.collect(), areas.collect());
+    (rects, page, areas)
+}
+
+#[test]
+fn places_controls() {
+    let size = |css: &str| {
+        let found = controls("<input>", css).0[0];
+        (found.x, found.y, found.width, found.height)
+    };
+    assert_eq!(size(""), (0.0, 0.0, 40.0, 10.0));
+    assert_eq!(size("input{padding:1px 2px}"), (2.0, 1.0, 40.0, 10.0));
+    let css = "input{padding:0 5px; width:100%; height:30px; box-sizing:border-box}";
+    assert_eq!(size(css), (5.0, 0.0, 390.0, 30.0));
+    // Blocks do not get wider on their own, but items of a flex box do.
+    assert_eq!(size("input{display:block}"), (0.0, 0.0, 40.0, 10.0));
+    let css = "body{display:flex; flex-direction:column} input{padding:5px}";
+    assert_eq!(size(css), (5.0, 5.0, 390.0, 10.0));
+    let css = "body{display:flex; height:50px} input{flex:1}";
+    assert_eq!(size(css), (0.0, 0.0, 400.0, 50.0));
+    let css = "body{display:grid; grid-template-rows:50px} input{padding:5px}";
+    assert_eq!(size(css), (5.0, 5.0, 390.0, 40.0));
+}
+
+#[test]
+fn lines_text_up_with_controls() {
+    let (found, page, _) = controls("a<input>", "input{height:30px}");
+    // The text of the control is in its middle, and so is the text beside it.
+    assert_eq!(found[0].y, 0.0);
+    let (_, plain, _) = controls("a", "");
+    assert_eq!(texts(&page)[0].2, texts(&plain)[0].2 + 10.0);
+    // Boxes in the same row of a flex box that become higher later.
+    let html = "<button>a</button><p>";
+    let css = "body{display:flex} p{margin:0; height:40px; width:5px}";
+    let (_, page, areas) = controls(html, css);
+    let (_, plain, _) = controls("<button>a</button>", "");
+    assert_eq!(texts(&page)[0].2, texts(&plain)[0].2 + (40.0 - 10.0) / 2.0);
+    assert_eq!((areas[0].0.as_str(), areas[0].1.height), ("button", 40.0));
+}
+
+#[test]
+fn keeps_buttons_small() {
+    let (_, page, areas) = controls("<button>a</button>", "button{display:block; height:30px}");
+    let (_, plain, _) = controls("a", "");
+    assert!(areas[0].1.width < 10.0 && areas[0].1.height == 30.0);
+    assert_eq!(texts(&page)[0].2, texts(&plain)[0].2 + 10.0);
+    let css = "button{width:100px; padding:10px}";
+    let (_, _, areas) = controls("<button>a</button>", css);
+    assert_eq!((areas[0].1.width, areas[0].1.height), (120.0, 30.0));
+}
+
+#[test]
+fn knows_what_can_be_clicked() {
+    let html = "<label>a <input></label><a>b</a><input style='visibility:hidden'>\
+                <a href=/ style='display:block; height:20px'><b>c</b></a>";
+    let (_, _, areas) = controls(html, "");
+    let names: Vec<_> = areas.iter().map(|area| area.0.as_str()).collect();
+    assert_eq!(names, ["input", "label", "a", "a"]);
+    assert_eq!((areas[2].1.width, areas[2].1.height), (400.0, 20.0));
+}
+
+#[test]
+fn hides_the_text_of_closed_details() {
+    let html = "<details><summary>a</summary>b<p>c</details><details open>d</details>";
+    let found = page(html, "");
+    let all: Vec<_> = texts(&found).iter().map(|t| t.0).collect();
+    assert_eq!(all, ["a", "d"]);
 }
 
 const FLOATS: &str = "b{float:left; width:100px; height:30px; background:red} \

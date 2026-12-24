@@ -453,9 +453,10 @@ impl<W: Write> Renderer<W> {
             self.painted = Some(place);
         }
         let link = look.pointer.and_then(|(x, y)| {
+            // The last one lies above the others.
             let mut links = layout.links.iter();
-            let (_, href) = links.find(|(area, _)| area.contains(x, y + scroll))?;
-            let url = String::from(content.resolve(href)?);
+            let (_, node) = links.rfind(|(area, _)| area.contains(x, y + scroll))?;
+            let url = String::from(content.link(*node)?);
             (url.len() <= MAX_URL).then_some(url)
         });
         let height = finite(layout.height);

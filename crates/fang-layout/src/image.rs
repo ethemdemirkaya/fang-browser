@@ -17,7 +17,13 @@ impl<'a> Flow<'a> {
     /// The picture of an `<img>`. `None` if nothing is known about its size; then the
     /// alternative text is shown.
     pub fn picture(&self, elem: Elem<'a>) -> Option<Picture> {
-        if elem.name != "img" {
+        if let Some(control) = self.control(elem) {
+            return Some(Picture {
+                size: (control.width, control.height),
+                ratio: None,
+            });
+        }
+        if !matches!(elem.name, "img" | "input") {
             return None;
         }
         let style = elem.style;
@@ -111,6 +117,9 @@ impl<'a> Flow<'a> {
                 node: elem.id,
             });
         }
-        self.add_link(border, self.link);
+        let own = self.is_target(elem).then_some(elem.id);
+        if own.is_none() || !elem.style.hidden {
+            self.add_link(border, own.or(self.link));
+        }
     }
 }

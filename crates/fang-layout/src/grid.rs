@@ -469,7 +469,7 @@ impl<'a> Flow<'a> {
             let autos = ends(style.margin, rtl);
             let offset = |free: f32| align_offset(align, autos.0, autos.1, free);
             let free = room - across(margin);
-            let item_width = self.used_width(*item, free, offset(0.0).is_some());
+            let item_width = self.item_width(*item, free, offset(0.0).is_some());
             let free = free - item_width;
             let shift = offset(free).unwrap_or(0.0);
             let x = left
@@ -506,7 +506,7 @@ impl<'a> Flow<'a> {
             let free = room - done.rect.height - along(*margin);
             let down = align_offset(align, style.margin.top, style.margin.bottom, free);
             self.move_box(done, 0.0, top + y + margin.top + down.unwrap_or(0.0));
-            if down.is_none() && style.height == Size::Auto && self.picture(done.elem).is_none() {
+            if down.is_none() && style.height == Size::Auto && !self.is_rigid(done.elem) {
                 self.stretch_item(done, room - along(*margin));
             }
             if let Some(baseline) = done.baseline {
