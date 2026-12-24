@@ -70,6 +70,16 @@ impl Color {
             return Some(Self::TRANSPARENT);
         }
         if let Some((name, args)) = text.split_once('(') {
+            if name == "light-dark" {
+                // There is no dark mode yet, so the first colour always applies.
+                let args = args.strip_suffix(')')?;
+                let mut depth = 0;
+                let mut light = args.split(|c: char| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    depth == 0 && c == ','
+                });
+                return Self::parse(light.next()?);
+            }
             if name != "rgb" && name != "rgba" {
                 return None;
             }
@@ -184,6 +194,10 @@ mod tests {
     fn parses_colors() {
         assert_eq!(Color::parse("#348"), Some(Color::rgb(0x334488)));
         assert_eq!(Color::parse("#F0F0F2"), Some(Color::rgb(0xf0f0f2)));
+        assert_eq!(
+            Color::parse("light-dark(rgb(238, 238, 238), #222)"),
+            Some(Color::rgb(0xeeeeee))
+        );
         assert_eq!(Color::parse(" Navy "), Some(Color::rgb(0x000080)));
         let half = Color {
             a: 128,
