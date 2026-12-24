@@ -206,27 +206,33 @@ fn loads_page_fonts_when_needed() {
     let font = Font::new(Family::parse("Page, Consolas").unwrap(), 16.0);
     assert!(web.wanted().is_empty());
     let before = fonts.width(font, "iiii");
-    assert_eq!(web.wanted(), [("latin".into(), vec![0])]);
+    assert_eq!(web.wanted(), ["latin".into()]);
     assert!(web.wanted().is_empty());
     // The first address fails, the second works.
-    web.add(&[0], None);
-    fonts.width(font, "other");
-    assert_eq!(web.wanted(), [("second".into(), vec![0])]);
-    web.add(&[0], unpack(arial()));
+    web.add("latin", None);
+    fonts.width(font, "iiii");
+    assert_eq!(web.wanted(), ["second".into()]);
+    web.add("second", unpack(arial()));
     assert!(fonts.width(font, "iiii") < before / 2.0);
     // Consolas has this letter, but the page prefers its own font.
     fonts.width(font, "α");
-    assert_eq!(web.wanted(), [("greek".into(), vec![1])]);
-    web.add(&[1], Some(b"no font".to_vec()));
+    assert_eq!(web.wanted(), ["greek".into()]);
+    web.add("greek", Some(b"no font".to_vec()));
     fonts.width(font, "α β");
-    web.add(&[1], None);
+    web.add("second", None);
     fonts.width(font, "αβγ");
     assert!(web.wanted().is_empty());
-    web.add(&[9], None);
-    // More rules arrive, and what is there stays.
+    web.add("unknown", None);
+    // More rules arrive, and what is there or on its way stays.
     let more = web.rules().iter().cloned().chain([rule("x", Vec::new())]);
     let more = Arc::new(web.update(more.collect()));
     assert!(fonts.with(&more).width(font, "iiii") < before / 2.0);
+    fonts.with(&more).width(font, "ж");
+    assert_eq!(more.wanted(), ["x".into()]);
+    let next = Arc::new(more.update(more.rules().to_vec()));
+    next.add("x", unpack(arial()));
+    fonts.with(&next).width(font, "ж");
+    assert!(next.wanted().is_empty());
     // Installed fonts can be used by their full name.
     let local = FontFace {
         sources: vec![FontSource::Local("arial".into())],
@@ -261,7 +267,7 @@ fn use_font(data: Vec<u8>) {
     };
     fonts.width(font, "a");
     web.wanted();
-    web.add(&[0], Some(data));
+    web.add("x", Some(data));
     for text in ["Affine fi Te\u{301}st", "سلام", "हिन्दी", "😀👩‍💻"] {
         let width = fonts.width(font, text);
         assert!(width.is_finite() && width >= 0.0);
@@ -349,6 +355,65 @@ fn woff(font: &[u8]) -> Vec<u8> {
     let length = head.len() as u32;
     head[8..12].copy_from_slice(&length.to_be_bytes());
     head
+}
+
+/// The same as woff2, with everything stored as it is.
+fn woff2(font: &[u8]) -> Vec<u8> {
+    fn variable(number: u32) -> Vec<u8> {
+        let part = |at: u32| (number >> (7 * at)) as u8 & 0x7f | if at > 0 { 0x80 } else { 0 };
+        let first = (0..5).rev().find(|at| part(*at) & 0x7f != 0).unwrap_or(0);
+        (0..=first).rev().map(part).collect()
+    }
+    let (mut tables, mut data) = (Vec::new(), Vec::new());
+    let count = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    for entry in font[12..].as_chunks::<16>().0.iter().take(count) {
+        let number = |at: usize| u32::from_be_bytes(entry[at..at + 4].try_into().unwrap());
+        let tag = &entry[..4];
+        // Glyphs are usually rewritten, which has to be declined.
+        let plain = if tag == b"glyf" || tag == b"loca" {
+            3 << 6
+        } else {
+            0
+        };
+        tables.push(plain | 63);
+        tables.extend(tag);
+        tables.extend(variable(number(12)));
+        data.extend(&font[number(8) as usize..][..number(12) as usize]);
+    }
+    let mut packed = Vec::new();
+    for (index, block) in data.chunks(1 << 16).enumerate() {
+        // The first block also has a bit for the size of the window.
+        let head = ((block.len() as u32 - 1) << 3 | 1 << 19) << u32::from(index == 0);
+        packed.extend(&head.to_le_bytes()[..3]);
+        packed.extend(block);
+    }
+    packed.push(3);
+    let mut file = b"wOF2".to_vec();
+    file.extend(&font[..4]);
+    let length = 48 + tables.len() + packed.len();
+    file.extend((length.next_multiple_of(4) as u32).to_be_bytes());
+    file.extend([font[4], font[5], 0, 0]);
+    file.extend((font.len() as u32).to_be_bytes());
+    file.extend((packed.len() as u32).to_be_bytes());
+    file.resize(48, 0);
+    file.extend(tables);
+    file.extend(packed);
+    file.resize(file.len().next_multiple_of(4), 0);
+    file
+}
+
+#[test]
+fn unpacks_woff2() {
+    let good = arial();
+    let packed = woff2(&good);
+    let font = unpack(packed.clone()).unwrap();
+    assert!(Source::new(read_fonts::model::Blob::Shared(Arc::new(font)), 0).is_some());
+    let mut state = 5;
+    for _ in 0..200 {
+        let mut data = packed.clone();
+        damage(&mut data[..600], &mut state);
+        let _ = unpack(data);
+    }
 }
 
 #[test]

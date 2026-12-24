@@ -635,7 +635,6 @@ version = "0.0.1"
 dependencies = [
  "ab_glyph_rasterizer",
  "brotli-decompressor",
- "bytes",
  "fang-css",
  "flate2",
  "harfrust",

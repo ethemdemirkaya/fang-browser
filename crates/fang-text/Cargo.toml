@@ -9,7 +9,6 @@ repository.workspace = true
 [dependencies]
 ab_glyph_rasterizer = "0.1.10"
 brotli-decompressor = "6.4"
-bytes = "1.10"
 fang-css.workspace = true
 flate2 = "1.1"
 harfrust = "0.16.2"

@@ -15,6 +15,7 @@ const MAX_SIZE: usize = 12 << 20;
 /// All fonts of one page together.
 const MAX_PAGE: usize = 24 << 20;
 
+#[derive(Clone)]
 enum State {
     /// No character needed it yet.
     Idle,
@@ -24,6 +25,7 @@ enum State {
     Failed,
 }
 
+#[derive(Clone)]
 struct Slot {
     state: State,
     /// Position in the list of sources that is tried now.
@@ -41,7 +43,7 @@ struct Slots {
 pub struct WebFonts {
     rules: Vec<FontFace>,
     slots: Mutex<Slots>,
-    /// Changes with every new font.
+    /// Changes with every download.
     stamp: AtomicU32,
 }
 
@@ -68,17 +70,15 @@ impl WebFonts {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// For new rules, with the fonts that are already there. A page that is still arriving
-    /// gets more rules from time to time.
+    /// For new rules, with the fonts that are already there or on their way. A page that is
+    /// still arriving gets more rules from time to time.
     pub fn update(&self, rules: Vec<FontFace>) -> Self {
         let new = Self::new(rules);
         let old = self.slots();
         let mut slots = new.slots();
         for (rule, slot) in new.rules.iter().zip(&mut slots.list) {
-            if let Some(at) = self.rules.iter().position(|known| known == rule)
-                && let State::Ready(source) = &old.list[at].state
-            {
-                slot.state = State::Ready(source.clone());
+            if let Some(at) = self.rules.iter().position(|known| known == rule) {
+                *slot = old.list[at].clone();
             }
         }
         slots.size = old.size;
@@ -86,21 +86,25 @@ impl WebFonts {
         new
     }
 
-    /// The fonts to download now: addresses, and the rules that need them. Each one is
-    /// returned only once.
-    pub fn wanted(&self) -> Vec<(Box<str>, Vec<usize>)> {
-        let mut wanted: Vec<(Box<str>, Vec<usize>)> = Vec::new();
+    /// Address that a rule uses now.
+    fn address(&self, rule: usize, slot: &Slot) -> Option<&str> {
+        match self.rules[rule].sources.get(slot.source)? {
+            FontSource::Url(url) => Some(url),
+            FontSource::Local(_) => None,
+        }
+    }
+
+    /// Addresses of the fonts to download now. Each one is returned only once.
+    pub fn wanted(&self) -> Vec<Box<str>> {
+        let mut wanted: Vec<Box<str>> = Vec::new();
         for (rule, slot) in self.slots().list.iter_mut().enumerate() {
-            if !matches!(slot.state, State::Wanted) {
-                continue;
-            }
-            let Some(FontSource::Url(url)) = self.rules[rule].sources.get(slot.source) else {
-                continue;
-            };
-            slot.state = State::Loading;
-            match wanted.iter_mut().find(|(known, _)| known == url) {
-                Some((_, rules)) => rules.push(rule),
-                None => wanted.push((url.clone(), vec![rule])),
+            if let State::Wanted = slot.state
+                && let Some(url) = self.address(rule, slot)
+            {
+                slot.state = State::Loading;
+                if !wanted.iter().any(|known| &**known == url) {
+                    wanted.push(url.into());
+                }
             }
         }
         wanted
@@ -108,15 +112,17 @@ impl WebFonts {
 
     /// Takes the result of a download, unpacked by [`unpack`]. After a failure the next
     /// source of the rules is tried. In any case the page has to be laid out again.
-    pub fn add(&self, rules: &[usize], data: Option<Vec<u8>>) {
+    pub fn add(&self, url: &str, data: Option<Vec<u8>>) {
         let size = data.as_ref().map_or(0, Vec::len);
-        let source = data.and_then(|data| Source::new(Blob::Shared(Arc::new(data)), 0));
         let slots = &mut *self.slots();
-        let source = source.filter(|_| slots.size + size <= MAX_PAGE);
-        for rule in rules {
-            let Some(slot) = slots.list.get_mut(*rule) else {
+        let source = data
+            .filter(|_| slots.size + size <= MAX_PAGE)
+            .and_then(|data| Source::new(Blob::Shared(Arc::new(data)), 0));
+        for (rule, slot) in slots.list.iter_mut().enumerate() {
+            let waits = matches!(slot.state, State::Wanted | State::Loading);
+            if !waits || self.address(rule, slot) != Some(url) {
                 continue;
-            };
+            }
             slot.state = match &source {
                 Some(source) => State::Ready(source.clone()),
                 None => {
@@ -127,8 +133,9 @@ impl WebFonts {
         }
         if source.is_some() {
             slots.size += size;
-            self.stamp.store(unique(), Ordering::Relaxed);
         }
+        // Known widths are no longer right, or did not ask for the next source.
+        self.stamp.store(unique(), Ordering::Relaxed);
     }
 
     pub(crate) fn stamp(&self) -> u32 {
