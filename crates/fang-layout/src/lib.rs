@@ -4,8 +4,10 @@
 //! Every box is placed once, at its final width. Where a box must move afterwards, for
 //! example to center it in a table cell, its finished items are shifted.
 
+mod flex;
 mod float;
 mod flow;
+mod grid;
 mod image;
 mod inline;
 mod measure;

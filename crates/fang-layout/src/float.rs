@@ -141,7 +141,7 @@ impl<'a> Flow<'a> {
 
     /// Handles a floating element. It waits if the current line has no room for it.
     pub fn float(&mut self, elem: Elem<'a>) {
-        if self.cx.floats.list.len() >= MAX_FLOATS {
+        if self.cx.floats.list.len() >= MAX_FLOATS || self.is_deep() {
             self.end_line();
             return self.block(elem);
         }

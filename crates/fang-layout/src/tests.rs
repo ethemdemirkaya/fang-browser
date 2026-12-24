@@ -615,3 +615,167 @@ fn moves_absolute_boxes_with_their_cell() {
     let found = page("<table><td>a<i>b</i></table>", css);
     assert_eq!(find(&found, "b").1, find(&found, "a").1);
 }
+
+/// Boxes of all `<b>` elements in a 400 pixel wide flex or grid container.
+fn boxes(container: &str, html: &str, css: &str) -> Vec<(f32, f32, f32, f32)> {
+    let css = format!("div{{{container}}} b{{background:red; font-size:0; {css}}}");
+    fills(&page(&format!("<div>{html}</div>"), &css))
+        .iter()
+        .map(|rect| (rect.x, rect.y, rect.width, rect.height))
+        .collect()
+}
+
+#[test]
+fn grows_and_shrinks_flex_items() {
+    let widths = |html: &str, css: &str| -> Vec<f32> {
+        let found = boxes("display:flex; height:10px", html, css);
+        found.iter().map(|item| item.2).collect()
+    };
+    let html = "<b></b><b style='flex-grow:3'></b>";
+    assert_eq!(widths(html, "flex:1"), [100.0, 300.0]);
+    assert_eq!(widths(html, "width:100px; flex-grow:1"), [150.0, 250.0]);
+    assert_eq!(widths("<b></b><b></b>", "width:400px"), [200.0, 200.0]);
+    let html = "<b></b><b style='flex-shrink:0'></b>";
+    assert_eq!(widths(html, "width:300px"), [100.0, 300.0]);
+    let html = "<b style='max-width:50px'></b><b></b>";
+    assert_eq!(widths(html, "flex:1"), [50.0, 350.0]);
+    let html = "<b style='min-width:300px'></b><b></b>";
+    assert_eq!(widths(html, "flex:1"), [300.0, 100.0]);
+    assert_eq!(widths("<b></b>", "flex:0 0 25%"), [100.0]);
+}
+
+#[test]
+fn justifies_and_aligns_flex_items() {
+    let place = |container: &str, css: &str| {
+        let container = format!("display:flex; height:50px; {container}");
+        let css = format!("width:100px; height:10px; {css}");
+        let found = boxes(&container, "<b></b><b></b>", &css);
+        (found[0].0, found[1].0, found[0].1)
+    };
+    assert_eq!(place("", ""), (0.0, 100.0, 0.0));
+    assert_eq!(place("justify-content:center", ""), (100.0, 200.0, 0.0));
+    assert_eq!(place("justify-content:flex-end", ""), (200.0, 300.0, 0.0));
+    assert_eq!(
+        place("justify-content:space-between", ""),
+        (0.0, 300.0, 0.0)
+    );
+    assert_eq!(
+        place("justify-content:space-around", ""),
+        (50.0, 250.0, 0.0)
+    );
+    assert_eq!(place("flex-direction:row-reverse", ""), (300.0, 200.0, 0.0));
+    assert_eq!(
+        place("gap:20px; align-items:center", ""),
+        (0.0, 120.0, 20.0)
+    );
+    assert_eq!(place("align-items:end", ""), (0.0, 100.0, 40.0));
+    assert_eq!(place("", "margin-left:auto"), (100.0, 300.0, 0.0));
+    assert_eq!(place("", "margin:auto 0"), (0.0, 100.0, 20.0));
+}
+
+#[test]
+fn stretches_and_wraps_flex_items() {
+    let html = "<b style='height:30px'></b><b></b>";
+    let found = boxes("display:flex", html, "width:50px");
+    assert_eq!(found[1], (50.0, 0.0, 50.0, 30.0));
+    let css = "width:150px; height:10px";
+    let html = "<b></b><b></b><b></b>";
+    let found = boxes("display:flex; flex-wrap:wrap; gap:5px", html, css);
+    assert_eq!((found[1].0, found[1].1), (155.0, 0.0));
+    assert_eq!((found[2].0, found[2].1), (0.0, 15.0));
+    let found = boxes("display:flex; min-height:80px", "<b></b>", "width:9px");
+    assert_eq!(found[0].3, 80.0);
+}
+
+#[test]
+fn lays_out_flex_columns() {
+    let html = "<b></b><b></b>";
+    let column = "display:flex; flex-direction:column; height:100px";
+    let found = boxes(column, html, "height:10px");
+    assert_eq!(found[1], (0.0, 10.0, 400.0, 10.0));
+    assert_eq!(boxes(column, html, "flex:1")[1], (0.0, 50.0, 400.0, 50.0));
+    let centered = format!("{column}; justify-content:center; align-items:center; gap:10px");
+    let found = boxes(&centered, html, "height:10px; width:100px");
+    assert_eq!(found[0], (150.0, 35.0, 100.0, 10.0));
+    let reversed = "display:flex; flex-direction:column-reverse";
+    let found = boxes(reversed, html, "height:10px");
+    assert_eq!((found[0].1, found[1].1), (10.0, 0.0));
+}
+
+#[test]
+fn makes_flex_items_from_text() {
+    let css = "div{display:flex; justify-content:space-between} i{order:-1}";
+    let found = page("<div> one <b>two</b> <i>three</i></div>", css);
+    let names: Vec<_> = texts(&found).iter().map(|text| text.0).collect();
+    assert_eq!(names, ["three", "one", "two"]);
+    assert!(find(&found, "two").0 > 350.0);
+}
+
+#[test]
+fn places_grid_items() {
+    let grid = "display:grid; grid-template-columns:100px 1fr; gap:10px";
+    let found = boxes(grid, "<b></b><b></b><b></b>", "height:20px");
+    let expected = [
+        (0.0, 0.0, 100.0, 20.0),
+        (110.0, 0.0, 290.0, 20.0),
+        (0.0, 30.0, 100.0, 20.0),
+    ];
+    assert_eq!(found, expected);
+    let html = "<b style='grid-column:1/-1'></b><b style='grid-area:3/2'></b>";
+    let found = boxes(grid, html, "height:20px");
+    assert_eq!(found[0].2, 400.0);
+    assert_eq!((found[1].0, found[1].1), (110.0, 40.0));
+    let grid = "display:grid; grid-template:'a a' 10px 'b c' 20px / 50px 1fr";
+    let html = "<b style='grid-area:c'></b><b style='grid-area:a'></b>";
+    let found = boxes(grid, html, "");
+    assert_eq!(found[0], (50.0, 10.0, 350.0, 20.0));
+    assert_eq!(found[1], (0.0, 0.0, 400.0, 10.0));
+}
+
+#[test]
+fn repeats_and_aligns_grid_tracks() {
+    let html = "<b></b><b></b><b></b>";
+    let grid = "display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr))";
+    let found = boxes(grid, html, "height:5px");
+    assert_eq!((found[1].0, found[2].1), (200.0, 5.0));
+    let grid = "display:grid; grid-template-columns:repeat(auto-fit, minmax(50px, 1fr))";
+    assert_eq!(boxes(grid, "<b></b><b></b>", "height:5px")[1].0, 200.0);
+    let grid = "display:grid; height:100px; place-items:center";
+    let found = boxes(grid, "<b></b>", "width:100px; height:10px");
+    assert_eq!(found[0], (150.0, 45.0, 100.0, 10.0));
+    let grid = "display:grid; grid-auto-flow:column; grid-template-rows:9px 9px";
+    let found = boxes(grid, html, "width:10px");
+    assert_eq!((found[1].0, found[1].1, found[2].1), (0.0, 9.0, 0.0));
+}
+
+#[test]
+fn survives_hostile_flex_and_grid() {
+    for css in [
+        "div{display:grid; grid-template-columns:repeat(99999, 1px); gap:1e30px}",
+        "div{display:grid} b{grid-area:99999999/99999999/span 99999999/span 99999999}",
+        "div{display:grid; grid-template-columns:repeat(auto-fill, 0)}",
+        "div{display:grid; grid-template-columns:0fr 0fr; width:0} b{grid-column:-99}",
+        "div{display:flex; width:0} b{flex:1e30 1e30 1e30px}",
+        "div{display:flex; flex-wrap:wrap; justify-content:space-around}",
+        "div{display:inline-flex; flex-direction:column; height:0} b{flex:0 0 0}",
+        "div,b{display:flex} b{min-width:100%; max-width:0}",
+        "div,b{display:grid; grid-template:'' / }",
+    ] {
+        let found = page(&format!("<div>{}</div>", "<b>x</b> y".repeat(30)), css);
+        assert!(found.height.is_finite(), "{css}");
+        page("<div></div>", css);
+    }
+    for display in [
+        "flex",
+        "grid",
+        "inline-block",
+        "inline-flex",
+        "table",
+        "table-cell",
+    ] {
+        let css = format!("div{{display:{display}; position:relative; padding:1px}}");
+        page(&format!("{}x", "<div>".repeat(400)), &css);
+    }
+    let css = "div{display:grid; grid-template-columns:repeat(500, 1px)}";
+    page(&format!("<div>{}", "<b></b>".repeat(5000)), css);
+}

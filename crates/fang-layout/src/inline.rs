@@ -127,7 +127,7 @@ impl<'a> Flow<'a> {
             return self.clear(style.clear);
         }
         let link = self.enter_link(elem);
-        if style.display == Display::Inline && self.picture(elem).is_none() {
+        if self.picture(elem).is_none() && (style.display == Display::Inline || self.is_deep()) {
             self.inline_element(elem);
         } else {
             self.atom(elem);

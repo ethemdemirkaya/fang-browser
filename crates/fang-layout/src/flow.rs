@@ -12,6 +12,10 @@ use fang_dom::{Document, NodeData, NodeId};
 use fang_text::{Font, Fonts};
 use std::collections::HashMap;
 
+/// Deeper tables, flex boxes and similar are laid out as plain blocks. They need much more
+/// stack space than blocks, and hostile pages nest them as deep as the parser allows.
+const MAX_NESTING: usize = 48;
+
 /// Style of boxes that belong to no element, such as bare text inside a flex box.
 static BLANK: Style = Style::initial();
 
@@ -92,6 +96,8 @@ pub(crate) struct Context<'a> {
     pub width: f32,
     /// Height of the containing block, if it does not depend on the content.
     pub height: Option<f32>,
+    /// `min-height` of the box, which flex and grid fill like a real height.
+    pub min_height: f32,
     pub y: f32,
     /// Margin that may still collapse with the next one.
     pub margin: f32,
@@ -113,6 +119,7 @@ impl<'a> Context<'a> {
             left,
             width,
             height,
+            min_height: 0.0,
             y,
             margin: 0.0,
             tops: Vec::new(),
@@ -135,6 +142,8 @@ pub(crate) struct Flow<'a> {
     pub page: Page,
     pub cx: Context<'a>,
     pub link: Option<NodeId>,
+    /// Number of independent boxes around the current position.
+    pub nesting: usize,
     /// Next number for each open list.
     counters: Vec<i32>,
     pub layers: Vec<Layer>,
@@ -164,6 +173,7 @@ pub(crate) fn run(
         },
         cx: Context::new(0.0, 0.0, viewport.width, Some(viewport.height), &BLANK),
         link: None,
+        nesting: 0,
         counters: Vec::new(),
         layers: Vec::new(),
         waiting: Vec::new(),
@@ -319,6 +329,10 @@ impl<'a> Flow<'a> {
             }
         }
         out.extend(generated(self.styles.after(elem.id), Kind::After));
+    }
+
+    pub fn blank(&self) -> &'a Style {
+        &BLANK
     }
 
     pub fn mark(&self) -> Mark {
@@ -484,11 +498,18 @@ impl<'a> Flow<'a> {
         self.add_margin(margin.bottom);
     }
 
+    pub fn is_deep(&self) -> bool {
+        self.nesting >= MAX_NESTING
+    }
+
     /// Whether a box keeps floats and margins of its content inside.
     fn is_root(&self, elem: Elem<'a>) -> bool {
-        !matches!(elem.style.display, Display::Block | Display::ListItem)
-            || elem.overflow() != Overflow::Visible
-            || self.picture(elem).is_some()
+        if self.picture(elem).is_some() {
+            return true;
+        }
+        let plain = matches!(elem.style.display, Display::Block | Display::ListItem)
+            && elem.overflow() == Overflow::Visible;
+        !plain && !self.is_deep()
     }
 
     /// Distance from the left edge of the containing block to a box of the given width.
@@ -628,8 +649,12 @@ impl<'a> Flow<'a> {
         width: f32,
         height: Option<f32>,
     ) -> Placed<'a> {
-        if matches!(elem.style.display, Display::Table | Display::InlineTable) {
-            return self.table(elem, x, y, width, height);
+        let table = matches!(elem.style.display, Display::Table | Display::InlineTable);
+        if table && !self.is_deep() {
+            self.nesting += 1;
+            let placed = self.table(elem, x, y, width, height);
+            self.nesting -= 1;
+            return placed;
         }
         let style = elem.style;
         let from = self.mark();
@@ -674,13 +699,14 @@ impl<'a> Flow<'a> {
         let definite = forced.or(own.filter(|_| !cell).map(limit));
 
         let top = y + sides.top;
-        let inner = Context::new(
+        let mut inner = Context::new(
             x + sides.left,
             top,
             (width - across(sides)).max(0.0),
             definite,
             elem.line_style(),
         );
+        inner.min_height = min.unwrap_or(0.0);
         let outer = std::mem::replace(&mut self.cx, inner);
         self.content(elem);
         self.end_line();
@@ -722,7 +748,14 @@ impl<'a> Flow<'a> {
         if elem.style.display == Display::ListItem {
             self.add_marker(elem);
         }
-        self.children(elem);
+        self.nesting += 1;
+        match elem.style.display {
+            _ if self.is_deep() => self.children(elem),
+            Display::Flex | Display::InlineFlex => self.flex(elem),
+            Display::Grid | Display::InlineGrid => self.grid(elem),
+            _ => self.children(elem),
+        }
+        self.nesting -= 1;
         self.link = link;
     }
 

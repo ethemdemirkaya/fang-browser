@@ -71,18 +71,26 @@ impl<'a> Flow<'a> {
             };
         }
         let sides = across(sides(elem.style, 0.0));
+        self.nesting += 1;
         let widths = match elem.style.display {
+            // See `MAX_NESTING`.
+            _ if self.is_deep() => self.block_widths(elem).add(sides),
             // The columns already include the edges of the table.
             Display::Table | Display::InlineTable => self.table_widths(elem),
-            _ => {
-                let mut meter = Meter::default();
-                self.measure(elem, &mut meter);
-                meter.end_line();
-                meter.all.add(sides)
-            }
+            Display::Flex | Display::InlineFlex => self.flex_widths(elem).add(sides),
+            Display::Grid | Display::InlineGrid => self.grid_widths(elem).add(sides),
+            _ => self.block_widths(elem).add(sides),
         };
+        self.nesting -= 1;
         self.measured.insert(key, widths);
         widths
+    }
+
+    fn block_widths(&mut self, elem: Elem<'a>) -> Widths {
+        let mut meter = Meter::default();
+        self.measure(elem, &mut meter);
+        meter.end_line();
+        meter.all
     }
 
     /// Widths of the border box that its container has to plan for.
