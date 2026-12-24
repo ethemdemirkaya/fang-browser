@@ -55,7 +55,7 @@ pub enum Chapter {
 }
 
 impl Chapter {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Tabs,
         Self::Look,
         Self::Start,

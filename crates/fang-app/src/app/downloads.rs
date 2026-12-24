@@ -7,7 +7,7 @@ use crate::downloads::{Info, News, Reason, Stage, Starter, Transfer, Wanted, she
 use crate::loader::Loader;
 use crate::place::Place;
 use crate::strings::strings;
-use crate::tabs::{Tab, shown_address};
+use crate::tabs::shown_address;
 use fang_css::Color;
 use fang_store::{Download, NewDownload, Time, fold, keys, now};
 use fang_ui::{
@@ -57,8 +57,6 @@ struct Entry {
     /// Its number in the profile, as soon as it is there.
     row: Arc<OnceLock<i64>>,
     saved: Instant,
-    /// The tab that it came from.
-    tab: Option<u64>,
     /// Started or used since the start of the program. Others are only on the page.
     recent: bool,
     /// Local time of the start.
@@ -226,7 +224,6 @@ impl App {
                 transfer,
                 row,
                 saved: Instant::now(),
-                tab: None,
                 recent: false,
                 local: 0,
                 gone: false,
@@ -248,13 +245,6 @@ impl App {
             ask: self.settings.ask_place,
             send: Arc::new(move |news| send(Event::Download(news))),
         }
-    }
-
-    /// Whether a file from this tab is still arriving. Such a tab should not be unloaded.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn is_downloading(&self, tab: &Tab) -> bool {
-        let mut list = self.downloads.list.iter();
-        list.any(|entry| entry.tab == Some(tab.id) && entry.info.stage == Stage::Running)
     }
 
     /// Saves what a link or picture of the current page leads to. Only for something that the
@@ -313,38 +303,21 @@ impl App {
     fn new_download(&mut self, transfer: Arc<Transfer>, request: Option<u64>) {
         let info = transfer.now();
         let id = transfer.id;
-        let row = Arc::new(OnceLock::new());
         let index = match request {
             Some(request) => self.tabs.by_request(request),
             None => Some(self.tabs.active()),
         };
-        let tab = index.and_then(|index| self.tabs.list().get(index));
         let (choosing, name) = (info.choosing, info.name());
         let entry = Entry {
             transfer: transfer.clone(),
+            row: self.note_download(&info),
             info,
-            row: row.clone(),
             saved: Instant::now(),
-            tab: tab.map(|tab| tab.id),
             recent: true,
             local: 0,
             gone: false,
         };
-        let saved = entry.info.saved(0);
         self.downloads.list.insert(0, entry);
-        self.worker.run(move |store| {
-            let id = store.add_download(&NewDownload {
-                url: &saved.url,
-                path: &saved.path,
-                total: saved.total,
-                started: saved.started,
-                validator: &saved.validator,
-                source: &saved.source,
-                once: saved.once,
-            })?;
-            let _ = row.set(id);
-            Ok(())
-        });
         let shown = index == Some(self.tabs.active());
         if request.is_some()
             && let Some(index) = index
@@ -359,6 +332,27 @@ impl App {
             self.redraw();
         }
         self.read_downloads();
+    }
+
+    /// Writes a new download into the profile. This is the only place that does: later changes
+    /// are only written for downloads that got a number here.
+    fn note_download(&self, info: &Info) -> Arc<OnceLock<i64>> {
+        let row = Arc::new(OnceLock::new());
+        let (saved, number) = (info.saved(0), row.clone());
+        self.worker.run(move |store| {
+            let id = store.add_download(&NewDownload {
+                url: &saved.url,
+                path: &saved.path,
+                total: saved.total,
+                started: saved.started,
+                validator: &saved.validator,
+                source: &saved.source,
+                once: saved.once,
+            })?;
+            let _ = number.set(id);
+            Ok(())
+        });
+        row
     }
 
     /// The address of a tab turned out to be a file. The tab stays where it was, or closes if

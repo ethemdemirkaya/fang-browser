@@ -61,7 +61,7 @@ fn site_of(url: &Url) -> Option<&str> {
 
 impl App {
     /// Whether the page of a tab may leave the memory. Everything that keeps a tab awake
-    /// belongs here: later also sound, calls and downloads.
+    /// belongs here: later also sound and calls. Downloads do not need their tab.
     fn may_sleep(&self, tab: &Tab) -> bool {
         tab.hidden_since.is_some()
             && tab.has_page()

@@ -100,7 +100,7 @@ pub struct Info {
     /// Something was sent without protection although the page was secure.
     insecure: bool,
     /// A thread works on it.
-    busy: bool,
+    pub busy: bool,
     cancel: Cancel,
 }
 

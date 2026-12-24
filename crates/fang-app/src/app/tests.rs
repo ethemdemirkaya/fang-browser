@@ -2,6 +2,7 @@
 //! pictures of what it looks like are saved there.
 
 mod address_bar;
+mod downloads;
 mod forms;
 mod private;
 mod shields;
