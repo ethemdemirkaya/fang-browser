@@ -1,9 +1,11 @@
 //! Open tabs and where they have been. Knows nothing about windows or drawing.
 
 use crate::app::TabIcon;
-use crate::page::{Loaded, Loading};
+use crate::page::{Loaded, Loading, Problem};
 use crate::place::Place;
+use crate::post::Post;
 use fang_net::{Url, parse_address};
+use std::sync::Arc;
 
 const MAX_CLOSED: usize = 25;
 const ZOOM_STEPS: [u32; 15] = [
@@ -26,6 +28,41 @@ struct Entry {
     url: Url,
     /// Where to scroll to when it is shown again.
     scroll: f32,
+    sent: Sent,
+    /// The page with the form.
+    from: Option<Url>,
+    /// There is a password in the address.
+    secret: bool,
+}
+
+/// What was sent to get a page.
+#[derive(Clone, Default)]
+enum Sent {
+    /// Only its address.
+    #[default]
+    Nothing,
+    Form(Arc<Post>),
+    /// A form that is not kept any more.
+    Forgotten,
+}
+
+impl Entry {
+    fn new(url: Url) -> Self {
+        Self {
+            url,
+            scroll: 0.0,
+            sent: Sent::Nothing,
+            from: None,
+            secret: false,
+        }
+    }
+
+    /// Passwords and large forms do not stay in memory once their page is left.
+    fn leave(&mut self) {
+        if matches!(&self.sent, Sent::Form(post) if post.is_heavy()) {
+            self.sent = Sent::Forgotten;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -56,6 +93,8 @@ pub struct Tab {
     pub icon: Option<TabIcon>,
     /// Title from the last time, until the page is loaded.
     old_title: Box<str>,
+    /// The person has just decided to send the form of this address.
+    may_send: bool,
     /// Counts up each time a tab is shown.
     used: u64,
 }
@@ -84,8 +123,10 @@ impl Tab {
     /// The same addresses in a tab that is not loaded.
     fn copy(&mut self) -> Self {
         self.keep_scroll();
+        let mut history = self.history.clone();
+        history.iter_mut().for_each(Entry::leave);
         Self {
-            history: self.history.clone(),
+            history,
             at: self.at,
             pinned: self.pinned,
             waiting: true,
@@ -133,6 +174,7 @@ impl Tab {
         let can = self.can_travel(forward);
         if can {
             self.keep_scroll();
+            self.leave();
             self.from = None;
             self.old_title = "".into();
             self.at = if forward { self.at + 1 } else { self.at - 1 };
@@ -141,14 +183,123 @@ impl Tab {
     }
 
     pub fn go(&mut self, url: Url) {
-        if self.url() == Some(&url) {
+        let entry = self.history.get(self.at);
+        if entry.is_some_and(|entry| entry.url == url && matches!(entry.sent, Sent::Nothing)) {
             return;
         }
+        self.push(Entry::new(url));
+    }
+
+    fn push(&mut self, entry: Entry) {
         self.keep_scroll();
+        self.leave();
         self.history.truncate(self.at + 1);
-        self.history.push(Entry { url, scroll: 0.0 });
+        self.history.push(entry);
         self.at = self.history.len() - 1;
         self.old_title = "".into();
+    }
+
+    fn leave(&mut self) {
+        self.may_send = false;
+        if let Some(entry) = self.history.get_mut(self.at) {
+            entry.leave();
+        }
+    }
+
+    // Forms.
+
+    /// Goes to the answer to a form. `post` is missing if everything is in the address, and
+    /// `secret` says that there is a password in it.
+    pub fn submit(&mut self, url: Url, post: Option<Post>, secret: bool) {
+        if let Some(post) = post {
+            self.push(Entry {
+                sent: Sent::Form(Arc::new(post)),
+                from: self.from.clone(),
+                ..Entry::new(url)
+            });
+            self.may_send = true;
+        } else {
+            self.go(url);
+            if let Some(entry) = self.history.get_mut(self.at) {
+                entry.secret = secret;
+            }
+        }
+    }
+
+    /// Whether loading this address sends a form again.
+    pub fn would_send(&self) -> bool {
+        let entry = self.history.get(self.at);
+        entry.is_some_and(|entry| matches!(entry.sent, Sent::Form(_)))
+    }
+
+    /// Whether the person has to decide before this address is loaded.
+    pub fn must_ask(&self) -> bool {
+        let entry = self.history.get(self.at);
+        entry.is_some_and(|entry| match entry.sent {
+            Sent::Nothing => false,
+            Sent::Form(_) => !self.may_send,
+            Sent::Forgotten => true,
+        })
+    }
+
+    /// The person wants the form to be sent once more. If it is forgotten, only the address
+    /// is loaded.
+    pub fn allow_sending(&mut self) {
+        if let Some(entry) = self.history.get_mut(self.at) {
+            match entry.sent {
+                Sent::Form(_) => {
+                    self.may_send = true;
+                    self.from.clone_from(&entry.from);
+                }
+                _ => entry.sent = Sent::Nothing,
+            }
+        }
+    }
+
+    /// Asks the person, in place of the page.
+    pub fn show_question(&mut self, url: Url) {
+        let problem = Problem::Resend(self.would_send());
+        self.shown = None;
+        self.loaded = Some(Box::new(Loaded::problem(url, problem)));
+    }
+
+    /// What to send for the current address, which works only once, and whether there is a
+    /// password in the address.
+    pub fn take_post(&mut self) -> (Option<Arc<Post>>, bool) {
+        let may_send = std::mem::take(&mut self.may_send);
+        match self.history.get(self.at) {
+            Some(Entry {
+                sent: Sent::Form(post),
+                secret,
+                ..
+            }) if may_send => (Some(post.clone()), *secret),
+            entry => (None, entry.is_some_and(|entry| entry.secret)),
+        }
+    }
+
+    /// Whether there is a password in the address, so that it is not written anywhere.
+    pub fn is_secret(&self) -> bool {
+        self.history.get(self.at).is_some_and(|entry| entry.secret)
+    }
+
+    /// The address for the session file.
+    pub fn saved_address(&self) -> String {
+        let Some(url) = self.url() else {
+            return String::new();
+        };
+        let mut url = url.clone();
+        if self.is_secret() {
+            url.set_query(None);
+        }
+        url.into()
+    }
+
+    /// The title for the session file. A page can repeat there what was entered.
+    pub fn saved_title(&self) -> &str {
+        if self.is_secret() {
+            return "";
+        }
+        self.title().unwrap_or_default()
     }
 
     /// Shows a page that has arrived, or the first part of it.
@@ -172,6 +323,11 @@ impl Tab {
         }
         // Going back must not land on an address that only redirects.
         if let Some(entry) = self.history.get_mut(self.at) {
+            if !loaded.posted {
+                // Most forms lead to a page of their own, which can be loaded again.
+                entry.sent = Sent::Nothing;
+            }
+            entry.secret &= entry.url.query() == loaded.url.query();
             entry.url = loaded.url.clone();
         }
         if loaded.complete {

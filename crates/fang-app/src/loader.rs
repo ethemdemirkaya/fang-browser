@@ -14,6 +14,9 @@ use std::{fs, io};
 /// The authors of the lists ask people not to download them more often.
 const LIST_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 
+/// Large files need a while on a slow line.
+const UPLOAD_TIME: Duration = Duration::from_secs(10 * 60);
+
 /// Files of visited sites on disk, in bytes.
 const CACHE: usize = 256 << 20;
 
@@ -129,12 +132,13 @@ impl Loader {
         self.shields.blocked()
     }
 
-    /// Loads a page. `from` is the page with the link, if there was one. `watch` sees the
-    /// page while it arrives, and must be quick.
+    /// Loads a page. `from` is the page with the link, if there was one, and `post` is what a
+    /// form sends. `watch` sees the page while it arrives, and must be quick.
     pub fn page(
         &self,
         url: &Url,
         from: Option<&Url>,
+        post: Option<(&str, Vec<u8>)>,
         cache: CacheMode,
         cancel: &Cancel,
         watch: &mut dyn FnMut(Partial),
@@ -145,17 +149,18 @@ impl Loader {
         };
         request.cache = cache;
         request.cancel = cancel.clone();
+        let sends = post.is_some();
+        if let Some((kind, body)) = post {
+            request.method = "POST".into();
+            request.headers.push(("Content-Type".into(), kind.into()));
+            request.timeout = request.timeout.max(UPLOAD_TIME);
+            request.body = body;
+        }
         self.shields.start_page(url);
         let result = self.client.send_watched(&request, watch);
         match result {
             // The shields tried https first, but some old servers only speak http.
-            Err(
-                Error::Connect(_)
-                | Error::Certificate(_)
-                | Error::Tls(_)
-                | Error::Timeout
-                | Error::Io(_),
-            ) if url.scheme() == "http" => {
+            Err(error) if url.scheme() == "http" && allows_http(&error, sends) => {
                 self.shields.allow_http(url);
                 self.client.send_watched(&request, watch)
             }
@@ -308,6 +313,16 @@ impl Loader {
         jar.clear();
         jar.import(old);
         self.client.clear_cache();
+    }
+}
+
+/// Whether a failed attempt over https can be repeated over http. `sends`: it was a form, which
+/// must not arrive twice, so nothing of it may have been sent.
+fn allows_http(error: &Error, sends: bool) -> bool {
+    match error {
+        Error::Connect(_) | Error::Certificate(_) | Error::Tls(_) => true,
+        Error::Timeout | Error::Io(_) => !sends,
+        _ => false,
     }
 }
 

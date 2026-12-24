@@ -129,3 +129,56 @@ pub fn answer(kind: &str, length: usize, body: &[u8]) -> Vec<u8> {
     );
     [head.as_bytes(), body].concat()
 }
+
+/// A request that [`serve_all`] got.
+pub struct Asked {
+    pub method: String,
+    pub path: String,
+    head: String,
+    pub body: String,
+}
+
+impl Asked {
+    pub fn header(&self, name: &str) -> &str {
+        let mut lines = self.head.lines().filter_map(|line| line.split_once(": "));
+        let found = lines.find(|(known, _)| known.eq_ignore_ascii_case(name));
+        found.map_or("", |(_, value)| value)
+    }
+}
+
+/// Serves like [`serve`], but `answer` sees the whole request, and returns the status with all
+/// headers, and the body.
+pub fn serve_all(answer: impl Fn(&Asked) -> (String, String) + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let mut words = head.split(' ').map(str::to_owned);
+            let mut asked = Asked {
+                method: words.next().unwrap_or_default(),
+                path: words.next().unwrap_or_default(),
+                head,
+                body: String::new(),
+            };
+            let mut body = vec![0; asked.header("content-length").parse().unwrap_or(0)];
+            if stream.read_exact(&mut body).is_err() {
+                continue;
+            }
+            asked.body = String::from_utf8_lossy(&body).into_owned();
+            let (head, body) = answer(&asked);
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {head}\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    address
+}

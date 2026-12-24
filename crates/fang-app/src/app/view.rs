@@ -269,6 +269,8 @@ impl App {
             Overlay::Editor(editor) => self.editor_panel(editor, &mut panel),
             Overlay::Clear(dialog) => self.clear_panel(dialog, &mut panel),
             Overlay::Close(dialog) => self.close_panel(dialog, &mut panel),
+            Overlay::Resend => self.resend_panel(&mut panel),
+            Overlay::Insecure(_) => self.insecure_panel(&mut panel),
             Overlay::DeleteFolder(_, count) => self.delete_folder_panel(*count, &mut panel),
             Overlay::Site(bubble) => self.site_panel(bubble, &mut panel),
             Overlay::Engine(dialog) => self.engine_panel(dialog, &mut panel),

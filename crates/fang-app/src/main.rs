@@ -12,6 +12,7 @@ mod backdrop;
 mod content;
 mod find;
 mod fonts;
+mod forms;
 mod instance;
 mod loader;
 mod memory;
@@ -19,6 +20,7 @@ mod notice;
 mod page;
 mod pictures;
 mod place;
+mod post;
 mod profile;
 mod renderer;
 mod strings;
@@ -147,6 +149,8 @@ fn screenshot(dir: Option<PathBuf>, url: Url, file: &str) -> Result<(), Box<dyn 
     let order = Order {
         url,
         from: None,
+        post: None,
+        secret: false,
         reload: Reload::Nothing,
         look,
         icon: None,

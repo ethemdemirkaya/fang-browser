@@ -3,6 +3,7 @@
 
 use data_url::DataUrl;
 use fang_dom::{Document, NodeId};
+use fang_forms::Kind;
 use fang_image::{Image, ImageCache, Limits};
 use fang_layout::{Images, Item, Page};
 use fang_net::Url;
@@ -46,7 +47,11 @@ impl Pictures {
         for id in doc.ids() {
             let address = doc
                 .element(id)
-                .filter(|element| &*element.name == "img")
+                .filter(|element| match &*element.name {
+                    "img" => true,
+                    "input" => Kind::of(element) == Some(Kind::Image),
+                    _ => false,
+                })
                 .and_then(|element| {
                     let first = |list: &'static str| {
                         let candidate = element.attr(list)?.split_ascii_whitespace().next()?;

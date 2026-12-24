@@ -21,7 +21,7 @@ pub struct Notice<'a> {
     pub button: &'a str,
 }
 
-fn font(size: f32, bold: bool) -> Font {
+pub fn font(size: f32, bold: bool) -> Font {
     Font {
         weight: if bold { 700 } else { 400 },
         ..Font::new(Family::System, size)
@@ -29,7 +29,7 @@ fn font(size: f32, bold: bool) -> Font {
 }
 
 /// Breaks a text into lines. Words that are too long, like addresses, are cut.
-fn wrap(fonts: &Fonts, font: Font, text: &str, width: f32) -> Vec<String> {
+pub fn wrap(fonts: &Fonts, font: Font, text: &str, width: f32) -> Vec<String> {
     let (mut lines, mut line, mut used) = (Vec::new(), String::new(), 0.0);
     for word in text.split_inclusive(' ') {
         let word_width = fonts.width(font, word.trim_end());
@@ -67,16 +67,18 @@ impl Notice<'static> {
             Some(Problem::Sandbox(why)) => {
                 (text.no_sandbox, format!("{} {why}", text.no_sandbox_detail))
             }
+            Some(Problem::Resend(true)) => (text.resend, detail(text.resend_detail)),
+            Some(Problem::Resend(false)) => (text.resend, detail(text.resend_forgotten)),
             None if page.is_hung() => (text.hung, detail(text.hung_detail)),
             None => return None,
         };
         Some(Self {
             title,
             lines: vec![page.url.as_str().to_owned(), detail],
-            button: if page.problem.is_some() {
-                text.reload
-            } else {
-                text.stop_page
+            button: match &page.problem {
+                Some(Problem::Resend(true)) => text.send_again,
+                Some(_) => text.reload,
+                None => text.stop_page,
             },
         })
     }

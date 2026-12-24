@@ -12,6 +12,7 @@ data-url = "0.3"
 encoding_rs = "0.8"
 fang-css.workspace = true
 fang-dom.workspace = true
+fang-forms.workspace = true
 fang-html.workspace = true
 fang-image = { workspace = true, features = ["svg"] }
 fang-layout.workspace = true

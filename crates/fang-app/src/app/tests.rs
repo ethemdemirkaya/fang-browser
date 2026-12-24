@@ -2,6 +2,7 @@
 //! pictures of what it looks like are saved there.
 
 mod address_bar;
+mod forms;
 
 use super::*;
 use crate::test::{TempDir, answer, serve, serve_pieces};
@@ -62,7 +63,9 @@ impl Browser {
             let loading = self.app.tabs.list().iter().any(|tab| tab.request.is_some());
             let page = self.app.tabs.current().loaded.as_ref();
             let pictures = page.is_some_and(|page| page.waiting > 0);
-            if events == 1 && !loading && !pictures {
+            // A key does not wait long for a page, but tests do.
+            let busy = page.is_some_and(|page| page.hung_at().is_some());
+            if events == 1 && !loading && !pictures && !busy {
                 return;
             }
         }
@@ -89,6 +92,7 @@ impl Browser {
             "Down" => Some(NamedKey::ArrowDown),
             "Up" => Some(NamedKey::ArrowUp),
             "Right" => Some(NamedKey::ArrowRight),
+            "Space" => Some(NamedKey::Space),
             "End" => Some(NamedKey::End),
             "PageDown" => Some(NamedKey::PageDown),
             "F3" => Some(NamedKey::F3),

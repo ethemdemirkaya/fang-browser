@@ -3,12 +3,13 @@
 //! Each one is a length (4 bytes), a tag (1 byte) and the values. Everything from the page
 //! process is treated as hostile: it may have been taken over by the page.
 
+use crate::forms::{Input, MAX_SUBMISSION, Pick, Private, Status, Submission};
 use crate::wire::{Broken, Reader, Result, Writer};
 use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -17,6 +18,8 @@ pub const MAX_FROM_PAGE: usize = 1 << 20;
 pub const MAX_URL: usize = 64 << 10;
 pub const MAX_TITLE: usize = 4 << 10;
 const MAX_KIND: usize = 1 << 10;
+/// The tag of the only message from a page that may be longer.
+const SUBMIT: u8 = 7;
 /// Text to find in the page.
 pub const MAX_FIND: usize = 4 << 10;
 /// Name of an installed font.
@@ -141,6 +144,8 @@ pub enum ToPage {
     },
     /// The answer to [`FromPage::Font`]. `None` if there is no such font.
     Font(Option<FontHandle>),
+    /// The person does something with the page.
+    Input(Input),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +183,7 @@ pub enum FromPage {
         waiting: u32,
         /// The address of the link under the pointer.
         link: Option<String>,
+        status: Status,
     },
     Found {
         number: u32,
@@ -193,6 +199,16 @@ pub enum FromPage {
         name: String,
         /// Weight and italic if it is the name of a family, and not of a single font.
         style: Option<(u16, bool)>,
+    },
+    /// A form should be sent, or a link opened. The browser process decides about it.
+    Submit(Submission),
+    Pick(Pick),
+    /// Text for the clipboard. Only an answer to the keys for that is accepted.
+    Copy(Private),
+    /// This part of the page, with its top and height, should be visible.
+    Reveal {
+        y: f32,
+        height: f32,
     },
 }
 
@@ -233,16 +249,18 @@ fn send(to: &mut impl Write, head: Writer, body: &[u8]) -> io::Result<()> {
     to.write_all(body)
 }
 
-/// Reads one message. The memory grows with the bytes that really arrive.
-fn receive(from: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+/// Reads one message, whose length may depend on its tag. The memory grows with the bytes that
+/// really arrive.
+fn receive(from: &mut impl Read, max: impl Fn(u8) -> usize) -> io::Result<Vec<u8>> {
     let mut length = [0; 4];
     from.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
-    if length > max {
+    let mut bytes = vec![0];
+    from.read_exact(&mut bytes)?;
+    if length == 0 || length > max(bytes[0]) {
         return Err(io::Error::other(Broken::TooLarge));
     }
-    let mut bytes = Vec::new();
-    from.take(length as u64).read_to_end(&mut bytes)?;
+    from.take(length as u64 - 1).read_to_end(&mut bytes)?;
     if bytes.len() < length {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
@@ -323,12 +341,16 @@ impl ToPage {
                     out.u32(font.number);
                 }
             }
+            Self::Input(input) => {
+                out.u8(9);
+                input.write(&mut out);
+            }
         }
         send(to, out, rest)
     }
 
     pub fn receive(from: &mut impl Read) -> io::Result<Self> {
-        Self::parse(&receive(from, MAX_TO_PAGE)?).map_err(io::Error::other)
+        Self::parse(&receive(from, |_| MAX_TO_PAGE)?).map_err(io::Error::other)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -386,6 +408,7 @@ impl ToPage {
             } else {
                 None
             }),
+            9 => Self::Input(Input::read(&mut from)?),
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -494,6 +517,7 @@ impl FromPage {
                 height,
                 waiting,
                 link,
+                status,
             } => {
                 out.u8(5);
                 out.u32(*number);
@@ -504,6 +528,7 @@ impl FromPage {
                 if let Some(link) = link {
                     out.text(link);
                 }
+                status.write(&mut out);
             }
             Self::Found { number, found } => {
                 out.u8(6);
@@ -517,7 +542,7 @@ impl FromPage {
                 }
             }
             Self::Icon(icon) => {
-                out.u8(7);
+                out.u8(11);
                 out.u8(icon.is_some().into());
                 if let Some(icon) = icon {
                     out.u32(icon.width);
@@ -526,7 +551,7 @@ impl FromPage {
                 }
             }
             Self::Font { name, style } => {
-                out.u8(8);
+                out.u8(12);
                 out.text(name);
                 out.u8(style.is_some().into());
                 if let Some((weight, italic)) = style {
@@ -534,12 +559,33 @@ impl FromPage {
                     out.u8((*italic).into());
                 }
             }
+            Self::Submit(submission) => {
+                out.u8(SUBMIT);
+                submission.write(&mut out);
+            }
+            Self::Pick(pick) => {
+                out.u8(8);
+                pick.write(&mut out);
+            }
+            Self::Copy(text) => {
+                out.u8(9);
+                out.text(&text.0);
+            }
+            Self::Reveal { y, height } => {
+                out.u8(10);
+                out.f32(*y);
+                out.f32(*height);
+            }
         }
         send(to, out, &[])
     }
 
     pub fn receive(from: &mut impl Read) -> io::Result<Self> {
-        Self::parse(&receive(from, MAX_FROM_PAGE)?).map_err(io::Error::other)
+        let max = |tag| match tag {
+            SUBMIT => MAX_SUBMISSION,
+            _ => MAX_FROM_PAGE,
+        };
+        Self::parse(&receive(from, max)?).map_err(io::Error::other)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -579,17 +625,25 @@ impl FromPage {
                 } else {
                     None
                 },
+                status: Status::read(&mut from)?,
             },
             6 => Self::Found {
                 number: from.u32()?,
                 found: read_found(&mut from)?,
             },
-            7 => Self::Icon(if from.bool()? {
+            SUBMIT => Self::Submit(Submission::read(&mut from)?),
+            8 => Self::Pick(Pick::read(&mut from)?),
+            9 => Self::Copy(Private(from.text(MAX_FROM_PAGE)?)),
+            10 => Self::Reveal {
+                y: read_height(&mut from)?,
+                height: read_height(&mut from)?,
+            },
+            11 => Self::Icon(if from.bool()? {
                 Some(read_icon(&mut from)?)
             } else {
                 None
             }),
-            8 => Self::Font {
+            12 => Self::Font {
                 name: from.text(MAX_FONT_NAME)?,
                 style: if from.bool()? {
                     let weight = from.u32()?;
@@ -612,6 +666,8 @@ impl FromPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forms::{Key, Wants};
+    use fang_forms::{Encoding, Entry, File, Value};
 
     const LOOK: Look = Look {
         width: 800.0,
@@ -675,6 +731,35 @@ mod tests {
                 index: 3,
                 number: 9,
             })),
+            ToPage::Input(Input::Press {
+                x: 1.0,
+                y: 2.5,
+                clicks: 2,
+                shift: true,
+            }),
+            ToPage::Input(Input::Drag { x: -5.0, y: 1.0 }),
+            ToPage::Input(Input::Release {
+                x: 0.0,
+                y: 1.0,
+                control: false,
+            }),
+            ToPage::Input(Input::Key {
+                key: Key::Redo,
+                shift: true,
+                control: false,
+            }),
+            ToPage::Input(Input::Text(Private("ış".into()))),
+            ToPage::Input(Input::Wheel {
+                x: 0.0,
+                y: 1.0,
+                by: -100.0,
+            }),
+            ToPage::Input(Input::Active(true)),
+            ToPage::Input(Input::Files(vec![File {
+                number: 3,
+                name: "ö.txt".into(),
+                size: 1 << 40,
+            }])),
         ]
     }
 
@@ -702,6 +787,37 @@ mod tests {
                 height: 1234.5,
                 waiting: 2,
                 link: Some("https://b.test/".into()),
+                status: Status {
+                    wants: Wants::Arrows,
+                    open: true,
+                    ..Status::default()
+                },
+            },
+            FromPage::Submit(Submission {
+                url: "https://a.test/ı".into(),
+                post: true,
+                encoding: Encoding::Multipart,
+                entries: Some(vec![
+                    Entry {
+                        name: b"a\xff".into(),
+                        value: Value::Text(b"\0\r\n".into()),
+                    },
+                    Entry {
+                        name: Vec::new(),
+                        value: Value::File(7),
+                    },
+                ]),
+                new_tab: true,
+                secret: false,
+            }),
+            FromPage::Pick(Pick {
+                multiple: true,
+                accept: "image/*,.pdf".into(),
+            }),
+            FromPage::Copy(Private("copied".into())),
+            FromPage::Reveal {
+                y: 10.0,
+                height: 20.0,
             },
             FromPage::Found {
                 number: 4,
@@ -760,7 +876,7 @@ mod tests {
     fn takes_only_small_icons_with_all_their_pixels() {
         let icon = |width: u32, height: u32, bytes: usize| {
             let mut out = Writer::default();
-            out.u8(7);
+            out.u8(11);
             out.u8(1);
             out.u32(width);
             out.u32(height);
@@ -781,7 +897,16 @@ mod tests {
         // A length over the limit is refused before anything is read or reserved.
         let mut from = &[0xff, 0xff, 0xff, 0xff, 0, 0][..];
         assert!(FromPage::receive(&mut from).is_err());
-        assert_eq!(from.len(), 2);
+        assert_eq!(from.len(), 1);
+        // Only forms may be longer than other messages.
+        let long = |tag| [&[0, 0, 0x20, 0, tag][..], &vec![0; 0x20_0000 - 1]].concat();
+        let kind = |tag| {
+            let error = FromPage::receive(&mut &long(tag)[..]).unwrap_err();
+            error.to_string()
+        };
+        assert_eq!(kind(4), Broken::TooLarge.to_string());
+        assert_eq!(kind(7), Broken::Long.to_string());
+        assert!(FromPage::receive(&mut &[0, 0, 0, 0, 4][..]).is_err());
         // A length that is not there does not reserve memory.
         assert!(FromPage::receive(&mut &[0xff, 0xff, 0x0f, 0, 4][..]).is_err());
 
@@ -793,6 +918,7 @@ mod tests {
             out.f32(height);
             out.u32(0);
             out.u8(0);
+            Status::default().write(&mut out);
             FromPage::parse(&out.0)
         };
         assert!(shown(5.0).is_ok());

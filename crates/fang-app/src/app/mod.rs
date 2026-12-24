@@ -5,6 +5,7 @@ mod card;
 mod clear;
 mod engines;
 mod find;
+mod forms;
 mod history;
 mod icons;
 mod input;
@@ -36,6 +37,7 @@ use fang_store::{Bookmark, Engines, keys, now};
 use fang_text::Fonts;
 use fang_ui::{Hit, TextField};
 use find::FindBar;
+use forms::{Grants, Outgoing};
 use history::HistoryPage;
 use icons::Icons;
 pub use icons::TabIcon;
@@ -179,6 +181,10 @@ enum Overlay {
     Engine(EngineDialog),
     /// What is known about the open site.
     Site(SiteBubble),
+    /// Asks before a form is sent a second time.
+    Resend,
+    /// Asks before a secure page sends this over a connection that others can read.
+    Insecure(Box<Outgoing>),
 }
 
 /// The content of one of the browser's own pages. It only exists while it is visible.
@@ -251,6 +257,7 @@ pub struct App {
     address: TextField,
     omnibox: Omnibox,
     focus: Focus,
+    grants: Grants,
     find: Option<FindBar>,
     overlay: Overlay,
     inner: Option<Inner>,
@@ -265,6 +272,8 @@ pub struct App {
     /// What has to be drawn next.
     due: Cell<Option<Part>>,
     last_click: Option<(Instant, (f32, f32))>,
+    /// How many clicks came quickly after each other, up to three.
+    clicks: u8,
     modifiers: ModifiersState,
     full_screen: bool,
     /// Shows tabs and toolbar over a full screen page.
@@ -364,6 +373,7 @@ impl App {
             address: TextField::default(),
             omnibox: Omnibox::default(),
             focus: Focus::Page,
+            grants: Grants::default(),
             find: None,
             overlay: Overlay::None,
             inner: None,
@@ -375,6 +385,7 @@ impl App {
             motion: Motion::default(),
             due: Cell::new(None),
             last_click: None,
+            clicks: 0,
             modifiers: ModifiersState::empty(),
             full_screen: false,
             reveal: false,
@@ -594,8 +605,8 @@ impl App {
             let tabs = self.tabs.list().iter();
             window.tabs = tabs
                 .map(|tab| fang_store::Tab {
-                    url: tab.url().map_or(String::new(), |url| url.as_str().into()),
-                    title: tab.title().unwrap_or_default().into(),
+                    url: tab.saved_address(),
+                    title: tab.saved_title().into(),
                     scroll: tab.place().into(),
                     pinned: tab.pinned,
                 })
@@ -705,7 +716,9 @@ impl App {
             ..self.look(tab.url())
         };
         let Some(size) = self.page_size() else { return };
+        let active = self.focus == Focus::Page && matches!(self.overlay, Overlay::None);
         if let Some(loaded) = &mut self.tabs.current_mut().loaded {
+            loaded.set_active(active);
             loaded.show(look, size, wait);
         }
     }
@@ -743,17 +756,29 @@ impl App {
         let request = self.requests;
         let url = self.tabs.list().get(index).and_then(Tab::url).cloned();
         let look = self.look(url.as_ref());
+        if index == self.tabs.active() {
+            self.forget_wishes();
+        }
         let (Some(url), Some(tab)) = (url, self.tabs.get_mut(index)) else {
             return;
         };
+        if tab.must_ask() {
+            tab.start(None, None);
+            tab.show_question(url);
+            self.sync();
+            return;
+        }
         if is_web(&url) {
             if reload == Reload::Everything {
                 tab.icon = None;
             }
             let send = self.send.clone();
+            let (post, secret) = tab.take_post();
             let order = Order {
                 url,
                 from: tab.from.clone(),
+                post,
+                secret,
                 reload,
                 look,
                 icon: tab.icon.as_ref().and_then(TabIcon::source),
@@ -794,6 +819,7 @@ impl App {
         if tab.update() {
             let visit = tab.visit.take();
             if tab.has_page()
+                && !tab.is_secret()
                 && let Some(typed) = visit
                 && let Some(loaded) = &tab.loaded
             {
@@ -845,6 +871,7 @@ impl App {
         if let Some(place) = jump {
             self.show_match(place);
         }
+        self.follow_wishes();
     }
 
     /// Where typed text leads: an address, or a search with the chosen engine.
@@ -1010,6 +1037,7 @@ impl App {
         self.motion.stop_scroll();
         self.inner = None;
         self.focus = Focus::Page;
+        self.forget_wishes();
         self.relayout();
         self.want_tab_icons();
         if self.tabs.current().url().is_none() {
@@ -1139,7 +1167,7 @@ impl App {
                 self.tabs.toggle_pin(index);
                 self.changed();
             }
-            Action::ReloadTab(index, reload) => self.load(index, None, reload),
+            Action::ReloadTab(index, reload) => self.reload(index, reload),
             Action::ZoomIn => self.set_zoom(zoom_step(self.zoom_percent(), true)),
             Action::ZoomOut => self.set_zoom(zoom_step(self.zoom_percent(), false)),
             Action::ZoomReset => self.set_zoom(self.settings.zoom),
@@ -1250,6 +1278,8 @@ impl App {
             Overlay::Clear(dialog) => self.clear_data(dialog),
             Overlay::DeleteFolder(id, _) => self.delete_mark_now(id),
             Overlay::Engine(dialog) => self.save_engine(dialog),
+            Overlay::Resend => self.send_again(),
+            Overlay::Insecure(form) => self.send_form(*form),
             Overlay::Close(dialog) => {
                 if !dialog.always_ask {
                     self.set(Settings {

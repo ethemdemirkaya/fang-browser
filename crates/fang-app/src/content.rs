@@ -2,13 +2,16 @@
 //! everything that it needs from outside is asked for with messages.
 
 use crate::fonts::{MAX_DOWNLOADS, faces, take_wanted};
+use crate::forms::{Change, Desk, Forms, View};
 use crate::pictures::Pictures;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use fang_css::{Styles, Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_layout::Page;
 use fang_net::Url;
-use fang_sandbox::message::{FromPage, ICON_SIDE};
+use fang_paint::Canvas;
+use fang_sandbox::forms::{Input, Status};
+use fang_sandbox::message::{FromPage, ICON_SIDE, Look};
 use fang_text::{Fonts, WebFonts};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -20,6 +23,17 @@ const MAX_STYLESHEETS: usize = 32;
 /// A growing page is not laid out more often, because that takes most of the time.
 const BETWEEN_PARTS: Duration = Duration::from_millis(500);
 
+/// Styles only follow the mouse on pages that need less time for that.
+const HOVER_EFFORT: Duration = Duration::from_millis(50);
+
+/// What came out of using a page.
+pub struct Used<T> {
+    /// Messages for the browser process.
+    pub out: Vec<FromPage>,
+    pub change: Change,
+    answer: T,
+}
+
 /// A page, or the part of it that has arrived. It is kept so that it can be laid out again
 /// after a resize.
 pub struct Content {
@@ -28,10 +42,13 @@ pub struct Content {
     pub complete: bool,
     /// Where the picture of the site is. `None` while more of the page is arriving.
     pub icon: Option<Url>,
+    url: Url,
     base: Url,
-    doc: Document,
+    charset: &'static Encoding,
+    pub doc: Document,
     /// Style sheets and their addresses.
     css: Vec<(String, Url)>,
+    pub forms: Forms,
     pub pictures: Pictures,
     /// Fonts that the page brings along.
     pub web_fonts: Arc<WebFonts>,
@@ -41,6 +58,8 @@ pub struct Content {
     font_downloads: usize,
     /// Kept while pictures arrive, because finding the styles is the slowest part.
     styles: Option<(Viewport, Styles)>,
+    /// How long it took to find the styles and lay out the page.
+    effort: Duration,
 }
 
 /// Style sheet files. `None` while a file is loading, `Some(None)` if that failed.
@@ -108,16 +127,16 @@ impl Assembly {
 
     pub fn end(&mut self) {
         let body = std::mem::take(&mut self.body);
-        let mut text = decode(&body, &self.kind);
+        let (mut text, charset) = decode(&body, &self.kind);
         if !is_html(&self.kind) {
             text = format!("<pre>{}</pre>", escape(&text));
         }
-        self.set_draft(Draft::new(&self.url, &text, true));
+        self.set_draft(Draft::new(&self.url, &text, charset, true));
         self.ended = true;
     }
 
     pub fn sheet(&mut self, url: Url, file: Option<(Vec<u8>, String)>) {
-        let css = file.map(|(bytes, kind)| decode(&bytes, &kind));
+        let css = file.map(|(bytes, kind)| decode(&bytes, &kind).0);
         self.files.insert(url, Some(css));
     }
 
@@ -141,8 +160,8 @@ impl Assembly {
         {
             self.parsed = self.body.len();
             // Ends after a tag, so neither tags nor characters are cut apart.
-            let text = decode(&self.body[..=end], &self.kind);
-            self.set_draft(Draft::new(&self.url, &text, false));
+            let (text, charset) = decode(&self.body[..=end], &self.kind);
+            self.set_draft(Draft::new(&self.url, &text, charset, false));
         }
         let Some(draft) = &self.draft else {
             return Step::Wait(None);
@@ -204,7 +223,9 @@ pub fn mime(kind: &str) -> String {
 
 /// A page, or the start of one, that may still wait for style sheets.
 struct Draft {
+    url: Url,
     base: Url,
+    charset: &'static Encoding,
     doc: Document,
     sheets: Vec<Sheet>,
     icon: Option<Url>,
@@ -212,7 +233,7 @@ struct Draft {
 }
 
 impl Draft {
-    fn new(url: &Url, html: &str, complete: bool) -> Self {
+    fn new(url: &Url, html: &str, charset: &'static Encoding, complete: bool) -> Self {
         let doc = fang_html::parse(html);
         let base = base(&doc, url);
         let sheets = doc
@@ -223,7 +244,9 @@ impl Draft {
         let icon = icon(&doc, &base, url).filter(|_| complete);
         Self {
             icon,
+            url: url.clone(),
             base,
+            charset,
             doc,
             sheets,
             complete,
@@ -233,7 +256,7 @@ impl Draft {
     /// Whether there is anything to see yet.
     fn has_content(&self) -> bool {
         let names = [
-            "p", "h1", "h2", "h3", "a", "img", "li", "td", "pre", "span", "button",
+            "p", "h1", "h2", "h3", "a", "img", "li", "td", "pre", "span", "button", "input",
         ];
         self.doc
             .ids()
@@ -272,10 +295,14 @@ impl Draft {
             web_fonts: Arc::new(WebFonts::new(Vec::new())),
             missing_fonts: Vec::new(),
             font_downloads: MAX_DOWNLOADS,
+            url: self.url,
             base: self.base,
+            charset: self.charset,
             doc: self.doc,
             css,
+            forms: Forms::default(),
             styles: None,
+            effort: Duration::ZERO,
         }
     }
 }
@@ -371,8 +398,9 @@ fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
     })
 }
 
-/// Decodes text using, in order: byte order mark, HTTP header, `<meta>`, a guess.
-fn decode(bytes: &[u8], content_type: &str) -> String {
+/// Decodes text using, in order: byte order mark, HTTP header, `<meta>`, a guess. Also returns
+/// which encoding it was.
+fn decode(bytes: &[u8], content_type: &str) -> (String, &'static Encoding) {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
     let encoding = charset(content_type)
         .or_else(|| charset(&head))
@@ -383,7 +411,8 @@ fn decode(bytes: &[u8], content_type: &str) -> String {
                 WINDOWS_1252
             }
         });
-    encoding.decode(bytes).0.into_owned()
+    let (text, encoding, _) = encoding.decode(bytes);
+    (text.into_owned(), encoding)
 }
 
 fn charset(text: &str) -> Option<&'static Encoding> {
@@ -398,7 +427,9 @@ fn charset(text: &str) -> Option<&'static Encoding> {
 
 impl Content {
     pub fn layout(&mut self, fonts: &Fonts, viewport: Viewport) -> Page {
+        let start = Instant::now();
         let known = self.styles.take().filter(|(size, _)| *size == viewport);
+        let is_new = known.is_none();
         let (_, styles) = self.styles.insert(known.unwrap_or_else(|| {
             let (mut sheets, mut rules) = (Vec::new(), Vec::new());
             for (css, base) in &self.css {
@@ -409,22 +440,151 @@ impl Content {
             if self.web_fonts.rules() != rules {
                 self.web_fonts = Arc::new(self.web_fonts.update(rules));
             }
-            let styles = fang_css::compute(&self.doc, &sheets, viewport);
+            let styles = fang_css::compute_with(&self.doc, &sheets, viewport, &self.forms);
             (viewport, styles)
         }));
-        let fonts = fonts.with(&self.web_fonts);
-        loop {
-            let (doc, pictures) = (&self.doc, &self.pictures);
-            let page = fang_layout::layout_with_images(doc, styles, &fonts, viewport, pictures);
+        let view = View {
+            doc: &self.doc,
+            styles,
+            fonts: &fonts.with(&self.web_fonts),
+            forms: &self.forms,
+            pictures: &self.pictures,
+        };
+        let page = loop {
+            let (doc, fonts) = (view.doc, view.fonts);
+            let page = fang_layout::layout_with_images(doc, styles, fonts, viewport, &view);
             let (missing, left) = (&mut self.missing_fonts, &mut self.font_downloads);
             if !take_wanted(&self.web_fonts, missing, left) {
-                return page;
+                break page;
             }
+        };
+        if is_new {
+            self.effort = start.elapsed();
+        }
+        page
+    }
+
+    /// Paints the visible part of a page that was laid out before.
+    pub fn paint(
+        &self,
+        layout: &Page,
+        fonts: &Fonts,
+        scroll: f32,
+        scale: f32,
+        canvas: &mut Canvas,
+    ) {
+        let Some((_, styles)) = &self.styles else {
+            return;
+        };
+        let view = View {
+            doc: &self.doc,
+            styles,
+            fonts: &fonts.with(&self.web_fonts),
+            forms: &self.forms,
+            pictures: &self.pictures,
+        };
+        fang_paint::paint(layout, view.fonts, &view, scroll, scale, canvas);
+    }
+
+    /// Paints what lies above the page, such as an open list.
+    pub fn paint_above(
+        &self,
+        layout: &Page,
+        fonts: &Fonts,
+        scroll: f32,
+        scale: f32,
+        canvas: &mut Canvas,
+    ) {
+        if let Some((_, styles)) = &self.styles {
+            let view = View {
+                doc: &self.doc,
+                styles,
+                fonts: &fonts.with(&self.web_fonts),
+                forms: &self.forms,
+                pictures: &self.pictures,
+            };
+            view.draw_above(layout, scroll, scale, canvas);
         }
     }
 
-    /// Takes over the pictures and fonts from an earlier part of the same page.
+    /// Lets the person do something with the page, or only finds out about it. `None` before the
+    /// page was laid out.
+    fn use_page<T>(
+        &mut self,
+        layout: &Page,
+        fonts: &Fonts,
+        look: Look,
+        run: impl FnOnce(&mut Desk) -> T,
+    ) -> Option<Used<T>> {
+        let (_, styles) = self.styles.as_ref()?;
+        let end = (layout.height - look.height).max(0.0);
+        let mut desk = Desk {
+            doc: &mut self.doc,
+            forms: &mut self.forms,
+            styles,
+            pictures: &self.pictures,
+            fonts: &fonts.with(&self.web_fonts),
+            layout,
+            look: Look {
+                scroll: look.scroll.clamp(0.0, end),
+                ..look
+            },
+            url: &self.url,
+            base: &self.base,
+            charset: self.charset,
+            out: Vec::new(),
+            change: Change::default(),
+        };
+        let answer = run(&mut desk);
+        let (out, change) = (desk.out, desk.change);
+        if change.styles {
+            self.styles = None;
+        }
+        Some(Used {
+            out,
+            change,
+            answer,
+        })
+    }
+
+    pub fn input(
+        &mut self,
+        layout: &Page,
+        fonts: &Fonts,
+        look: Look,
+        input: Input,
+    ) -> Option<Used<()>> {
+        self.use_page(layout, fonts, look, |desk| desk.input(input))
+    }
+
+    /// Notes what is under the mouse. Styles may ask for that.
+    pub fn hover(&mut self, layout: &Page, fonts: &Fonts, look: Look) -> Option<Used<()>> {
+        let quick = self.effort < HOVER_EFFORT;
+        self.use_page(layout, fonts, look, |desk| desk.hover(look.pointer, quick))
+    }
+
+    pub fn autofocus(&mut self, layout: &Page, fonts: &Fonts, look: Look) -> Option<Used<()>> {
+        self.use_page(layout, fonts, look, |desk| desk.autofocus())
+    }
+
+    /// The link under the mouse, and what else the browser process has to know.
+    pub fn status(
+        &mut self,
+        layout: &Page,
+        fonts: &Fonts,
+        look: Look,
+    ) -> Option<(Option<Url>, Status)> {
+        let used = self.use_page(layout, fonts, look, |desk| {
+            let link = look.pointer.and_then(|pointer| desk.link(pointer));
+            (link, desk.status(look.pointer))
+        })?;
+        let (link, status) = used.answer;
+        Some((link.and_then(|link| self.link(link)), status))
+    }
+
+    /// Takes over pictures, fonts and what was entered from an earlier part of the same page.
     pub fn replace(&mut self, old: Self) {
+        self.forms.replace(old.forms, &old.doc, &mut self.doc);
         self.web_fonts = old.web_fonts;
         self.missing_fonts = old.missing_fonts;
         self.font_downloads = old.font_downloads;
@@ -447,7 +607,7 @@ impl Content {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const VIEW: Viewport = Viewport {
@@ -455,7 +615,7 @@ mod tests {
         height: 500.0,
     };
 
-    fn content(kind: &str, body: &[u8]) -> Content {
+    pub fn content(kind: &str, body: &[u8]) -> Content {
         let url = Url::parse("https://a.test/b/c").unwrap();
         let mut assembly = Assembly::new(url, kind.into());
         assembly.add(body);

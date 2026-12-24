@@ -515,6 +515,7 @@ dependencies = [
  "encoding_rs",
  "fang-css",
  "fang-dom",
+ "fang-forms",
  "fang-html",
  "fang-image",
  "fang-layout",
@@ -624,6 +625,7 @@ dependencies = [
 name = "fang-sandbox"
 version = "0.0.1"
 dependencies = [
+ "fang-forms",
  "windows-sys 0.61.2",
 ]
 

@@ -44,6 +44,17 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - Yalnızca `http` ve `https` bağlantıları açılır. Sayfa, `fang://` sayfalarını açamaz.
 - Mesaj yağmuru pencereyi kilitlemez.
 
+## Formlar
+- Yazılanlar sayfa sürecinde durur. Neyin, nereye gönderileceğine tarayıcı süreci karar verir: isteği kendisi kurar, sayfa başlık yazamaz.
+- Sayfa kendi başına form gönderemez, dosya penceresi açamaz. Tarayıcı bunu yalnızca o sayfaya yapılan bir tıklama ya da tuştan sonraki 5 saniyede ve bir kez kabul eder.
+- Seçilen dosyanın yolu sayfaya söylenmez; yalnızca adı ve boyutu gider. İçeriği, gönderirken tarayıcı ekler.
+- Panoya yalnızca Ctrl+C ya da Ctrl+X'ten sonra yazılır. Şifre alanı kopyalanamaz.
+- Açılan liste ve uyarılar sayfa alanının içine çizilir, arayüzün üstüne çıkamaz.
+- Form ikinci kez sorulmadan gönderilmez. Geri gitmek ve yeniden açılan sekmeler hiç göndermez.
+- Şifreli, dosyalı ya da büyük formlar, sayfasından çıkılınca bellekten silinir. Adresinde şifre olan sayfa geçmişe, oturuma ve önbelleğe yazılmaz.
+- `https` sayfadan `http` adrese form göndermeden önce sorulur. Yönlendirme formu şifresiz bir adrese taşıyorsa istek durdurulur.
+- Eksik: sayfadaki şifre alanı, ele geçirilmiş kendi sayfasından korunamaz. Bir sayfa "şifre var" demezse tarayıcı bunu bilemez.
+
 ## Sorun olursa
 - Sayfa çökerse yalnızca o sekme etkilenir, "Yenile" düğmesi çıkar.
 - 5 saniye yanıt vermeyen sayfa için "Sayfayı durdur" düğmesi çıkar.

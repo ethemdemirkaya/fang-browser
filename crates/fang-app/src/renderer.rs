@@ -6,11 +6,14 @@
 use crate::content::{Assembly, Content, Step};
 use crate::find::{self, Match};
 use crate::fonts::finder;
+use crate::forms::Change;
+use crate::strings::strings;
 use data_url::DataUrl;
 use fang_css::Viewport;
 use fang_image::Limits;
 use fang_layout::Page;
 use fang_net::Url;
+use fang_sandbox::forms::{Input, Status};
 use fang_sandbox::message::{
     Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
 };
@@ -37,6 +40,8 @@ const ICON_LIMITS: Limits = Limits {
 /// Runs as a page process. `read` and `write` are the arguments of `fang_sandbox::start`.
 pub fn main(read: &str, write: &str, locked: bool) -> io::Result<()> {
     let (from, to) = pipes(read, write).ok_or(io::ErrorKind::InvalidInput)?;
+    // Asks Windows for the language, which is not possible later.
+    strings();
     if locked {
         lock_down()?;
     }
@@ -76,6 +81,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
         canvas: None,
         show: None,
         painted: None,
+        look: None,
         find: None,
         asked: HashMap::new(),
         next_id: 0,
@@ -117,6 +123,8 @@ struct Renderer<W> {
     show: Option<(u32, Look)>,
     /// What the canvas shows. `None` if it is out of date.
     painted: Option<Look>,
+    /// The last request to paint, which is what the person sees.
+    look: Option<Look>,
     /// The text to mark, if any.
     find: Option<Find>,
     /// Files that were asked for, by number.
@@ -225,6 +233,7 @@ impl<W: Write> Renderer<W> {
             }
             // Goes to the finder of the fonts instead.
             ToPage::Font(_) => {}
+            ToPage::Input(input) => self.input(input)?,
             ToPage::Rest => {
                 self.find = None;
                 self.canvas = None;
@@ -237,6 +246,29 @@ impl<W: Write> Renderer<W> {
             }
         }
         Ok(())
+    }
+
+    fn input(&mut self, input: Input) -> io::Result<()> {
+        let Some(look) = self.look else { return Ok(()) };
+        self.lay_out()?;
+        if let (Some(content), Some(layout)) = (&mut self.content, &self.layout)
+            && let Some(used) = content.input(layout, &self.fonts, look, input)
+        {
+            self.changed(used.change);
+            for message in &used.out {
+                self.tell(message)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn changed(&mut self, change: Change) {
+        if change.layout {
+            self.layout = None;
+        }
+        if change.paint {
+            self.painted = None;
+        }
     }
 
     /// Pictures and fonts on their way.
@@ -422,6 +454,16 @@ impl<W: Write> Renderer<W> {
             self.layout = None;
             self.painted = None;
         }
+        self.look = Some(look);
+        self.lay_out()?;
+        // What is under the mouse can change the styles.
+        if let (Some(content), Some(layout)) = (&mut self.content, &self.layout) {
+            let focused = content.autofocus(layout, &self.fonts, look);
+            let hovered = content.hover(layout, &self.fonts, look);
+            for used in focused.into_iter().chain(hovered) {
+                self.changed(used.change);
+            }
+        }
         self.lay_out()?;
         self.search()?;
         let (Some(content), Some(layout)) = (&mut self.content, &self.layout) else {
@@ -442,23 +484,20 @@ impl<W: Write> Renderer<W> {
                 height,
             };
             let (fonts, scale) = (&self.fonts.with(&content.web_fonts), look.scale);
-            fang_paint::paint(layout, fonts, &content.pictures, scroll, scale, &mut canvas);
+            content.paint(layout, fonts, scroll, scale, &mut canvas);
             if let Some(find) = &self.find
                 && let Go::To(at) = find.go
             {
                 let matches = (&find.matches[..], at as usize);
                 find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
             }
+            content.paint_above(layout, fonts, scroll, scale, &mut canvas);
             content.pictures.release_hidden();
             self.painted = Some(place);
         }
-        let link = look.pointer.and_then(|(x, y)| {
-            // The last one lies above the others.
-            let mut links = layout.links.iter();
-            let (_, node) = links.rfind(|(area, _)| area.contains(x, y + scroll))?;
-            let url = String::from(content.link(*node)?);
-            (url.len() <= MAX_URL).then_some(url)
-        });
+        let known = content.status(layout, &self.fonts, look);
+        let (link, status) = known.unwrap_or((None, Status::default()));
+        let link = link.map(String::from).filter(|url| url.len() <= MAX_URL);
         let height = finite(layout.height);
         for url in content.pictures.wanted(layout, scroll, look.height) {
             self.ask(Wanted::Image, url)?;
@@ -470,6 +509,7 @@ impl<W: Write> Renderer<W> {
             height,
             waiting: waiting as u32,
             link,
+            status,
         })
     }
 }

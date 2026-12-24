@@ -2,7 +2,7 @@
 
 use super::{Action, App, Focus, Overlay};
 use crate::loader::Loader;
-use crate::page::Reload;
+use crate::page::{Problem, Reload};
 use crate::place::Place;
 use fang_net::Url;
 use fang_ui::motion::{KEY_SCROLL, wheel_length};
@@ -57,6 +57,8 @@ pub enum Drag {
     },
     /// Distance from the top of the scrollbar thumb to the mouse.
     Scroll(f32),
+    /// The page itself uses the mouse, for example to select text in a field.
+    Page,
     /// Moving a tab. `grip` is the distance from its left edge to the mouse.
     Tab {
         index: usize,
@@ -81,7 +83,7 @@ impl App {
     }
 
     /// Mouse position on the page area in CSS pixels, without scrolling.
-    fn page_mouse(&self) -> (f32, f32) {
+    pub fn page_mouse(&self) -> (f32, f32) {
         let zoom = self.zoom();
         (self.mouse.0 / zoom, (self.mouse.1 - self.top()) / zoom)
     }
@@ -117,6 +119,11 @@ impl App {
             Over::Inner(index) => self.inner_elements().get(index)?.action,
             _ => None,
         }
+    }
+
+    fn page_has_text(&self) -> bool {
+        let loaded = self.tabs.current().loaded.as_ref();
+        loaded.is_some_and(|loaded| loaded.status.text)
     }
 
     /// The link under the mouse, as far as the page has already told. It is always a web
@@ -230,6 +237,7 @@ impl App {
                     self.redraw();
                 }
             }
+            Drag::Page => self.drag_page(),
             Drag::Link(_) | Drag::None => {}
         }
         self.show_page(Duration::ZERO);
@@ -239,7 +247,8 @@ impl App {
     pub fn update_cursor(&self) {
         if let Some(window) = self.window() {
             let text = matches!(self.over, Over::Chrome(Hit::Address))
-                || matches!(self.action(), Some(Action::Focus(_)));
+                || matches!(self.action(), Some(Action::Focus(_)))
+                || (self.over == Over::Page && self.page_has_text());
             window.set_cursor(match self.resize_edge() {
                 Some(edge) => edge.into(),
                 None if text => CursorIcon::Text,
@@ -323,6 +332,7 @@ impl App {
             let near = (self.mouse.0 - x).abs() < 5.0 && (self.mouse.1 - y).abs() < 5.0;
             now - at < DOUBLE_CLICK && near
         });
+        self.clicks = if double { self.clicks % 3 + 1 } else { 1 };
         let in_panel = matches!(self.over, Over::Panel(_));
         if in_panel || matches!(self.over, Over::Inner(_)) {
             let action = self.action();
@@ -375,13 +385,17 @@ impl App {
                     return self.press_notice_button();
                 }
                 self.look_under_mouse();
-                if let Some(url) = self.link() {
-                    // The click is only complete when the button goes up. Until then there is
-                    // time to connect.
-                    let from = self.tabs.current().loaded.as_ref().map(|page| &page.url);
-                    Loader::shared().preconnect(url, from);
-                    self.drag = Drag::Link(url.clone());
-                }
+                self.drag = match self.link() {
+                    Some(url) => {
+                        // The click is only complete when the button goes up. Until then there
+                        // is time to connect.
+                        let from = self.tabs.current().loaded.as_ref().map(|page| &page.url);
+                        Loader::shared().preconnect(url, from);
+                        Drag::Link(url.clone())
+                    }
+                    None => Drag::Page,
+                };
+                self.press_page(self.clicks);
             }
             _ => {}
         }
@@ -434,7 +448,7 @@ impl App {
             Hit::Reload => {
                 // While loading, this button stops.
                 if self.tabs.current_mut().request.take().is_none() {
-                    self.load(self.tabs.active(), None, Reload::Page);
+                    self.reload(self.tabs.active(), Reload::Page);
                 }
                 self.redraw();
             }
@@ -542,19 +556,27 @@ impl App {
     }
 
     /// Stops a page that hangs, or loads a page again after a problem.
-    fn press_notice_button(&mut self) {
+    pub fn press_notice_button(&mut self) {
         match &mut self.tabs.current_mut().loaded {
             Some(loaded) if loaded.problem.is_none() => {
                 loaded.stop();
                 self.sync();
             }
-            _ => self.load(self.tabs.active(), None, Reload::Page),
+            Some(loaded) if matches!(loaded.problem, Some(Problem::Resend(_))) => {
+                self.send_again();
+            }
+            _ => self.reload(self.tabs.active(), Reload::Page),
         }
     }
 
     pub fn mouse_up(&mut self) {
         match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Page => {
+                self.release_page();
+                self.show_page(LINK_TIME);
+            }
             Drag::Link(url) => {
+                self.release_page();
                 self.over = self.find_over();
                 self.look_under_mouse();
                 self.click_link(url, self.modifiers.control_key());
@@ -582,6 +604,9 @@ impl App {
             });
         } else {
             let way = -steps * WHEEL_STEP;
+            if self.wheel_page(way) {
+                return;
+            }
             // Touchpads send many small parts, which are a movement already.
             if steps.fract() == 0.0 {
                 self.glide(way, wheel_length(way));
@@ -603,6 +628,8 @@ impl App {
         if let Some(field) = self.field() {
             field.insert(text);
             self.edited(true);
+        } else {
+            self.type_into_page(text);
         }
     }
 
@@ -618,6 +645,9 @@ impl App {
         }
         if self.field().is_some() {
             return self.edit(key, text, control);
+        }
+        if self.page_key(key, text, control) {
+            return;
         }
         let view = self.viewport().height;
         match key.as_ref() {
@@ -672,6 +702,7 @@ impl App {
                 }
                 (Overlay::Popup(_) | Overlay::Site(_), None) => {}
                 (_, Some(Action::Cancel)) if self.over_button() => self.close_overlay(),
+                _ if self.is_dialog_new() => {}
                 _ => self.act(Action::Confirm),
             },
             Key::Named(

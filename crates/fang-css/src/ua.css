@@ -17,7 +17,7 @@ col { display: table-column }
 colgroup { display: table-column-group }
 caption { display: table-caption; text-align: -webkit-center }
 input, select, textarea, button {
-  display: inline-block; font: 13.3333px sans-serif; color: black; text-align: left;
+  display: inline-block; font: 13.3333px sans-serif; color: black; text-align: start;
   letter-spacing: normal; white-space: nowrap
 }
 input, textarea, select { background-color: white; border: 1px solid #767676; padding: 2px 3px }

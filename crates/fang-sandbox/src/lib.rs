@@ -7,6 +7,7 @@
 //!
 //! All `unsafe` code is in `process`, `shared` and `pixels`.
 
+pub mod forms;
 pub mod message;
 #[cfg(windows)]
 mod pixels;

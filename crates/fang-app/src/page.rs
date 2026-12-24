@@ -8,10 +8,14 @@ use crate::content::{is_html, mime};
 use crate::fonts::{self, MAX_DOWNLOADS, MAX_INSTALLED};
 use crate::loader::Loader;
 use crate::pictures::MAX_PICTURES;
+use crate::post::Post;
 use crate::renderer;
+use crate::strings::strings;
 use crate::tabs::is_web;
+use fang_forms::File;
 use fang_image::Format;
 use fang_net::{CacheMode, Cancel, Kind, Response, Url};
+use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
 use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
 };
@@ -19,6 +23,7 @@ use fang_sandbox::{Frame, Mode, Process};
 use fang_store::icon_site;
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -64,6 +69,9 @@ pub enum Problem {
     Crashed,
     /// The process without rights could not be started. The page is not shown instead.
     Sandbox(String),
+    /// This page is the answer to a form, which is not sent again on its own. The person can
+    /// decide to, unless what was entered is already forgotten.
+    Resend(bool),
 }
 
 pub enum Event {
@@ -105,6 +113,10 @@ pub struct Order {
     pub url: Url,
     /// The page with the link that led here.
     pub from: Option<Url>,
+    /// What a form sends.
+    pub post: Option<Arc<Post>>,
+    /// There is a password in the address, so it is not written anywhere.
+    pub secret: bool,
     pub reload: Reload,
     /// How the page will be shown.
     pub look: Look,
@@ -162,6 +174,17 @@ pub struct PageIcon {
     pub picture: Option<Icon>,
 }
 
+/// What a page wants from the browser. Only the newest of every kind counts, so a flood of them
+/// has no effect. Whether something happens is decided by the window.
+#[derive(Default)]
+pub struct Wishes {
+    pub submit: Option<Submission>,
+    pub pick: Option<Pick>,
+    pub copy: Option<String>,
+    /// A part of the page that should be visible: top and height.
+    pub reveal: Option<(f32, f32)>,
+}
+
 /// What the page process has told so far. The threads write it, the window reads it.
 struct State {
     url: Url,
@@ -179,6 +202,10 @@ struct State {
     icon: Option<PageIcon>,
     /// The newest answer to a search, and its number.
     found: (u32, Found),
+    status: Status,
+    wishes: Wishes,
+    /// The shown address was asked with POST.
+    posted: bool,
     problem: Option<Problem>,
     /// [`Event::Page`] was sent. It is sent only once.
     reported: bool,
@@ -302,6 +329,9 @@ fn load_with(
             changed: false,
             icon: None,
             found: Default::default(),
+            status: Status::default(),
+            wishes: Wishes::default(),
+            posted: order.post.is_some(),
             problem: None,
             reported: false,
             notified: false,
@@ -335,6 +365,7 @@ fn load_with(
             send,
             look: order.look,
             sent: None,
+            posted: false,
         };
         feed.load(loader, &order, &document);
     });
@@ -358,6 +389,7 @@ struct Feed<'a> {
     look: Look,
     /// The address, and how much of the body the page process has.
     sent: Option<(Url, usize)>,
+    posted: bool,
 }
 
 impl Feed<'_> {
@@ -367,9 +399,23 @@ impl Feed<'_> {
             let found = headers.find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
             found.map_or("text/html".to_owned(), |(_, kind)| kind.clone())
         };
-        let (from, cache) = (order.from.as_ref(), order.reload.page());
-        let result = loader.page(&order.url, from, cache, cancel, &mut |partial| {
+        let post = match order.post.as_ref().map(|post| (post, post.read())) {
+            Some((_, Err(error))) => {
+                let detail = strings().file_unreadable.replace("{}", &error.to_string());
+                return self.link.fail(Problem::Load(detail));
+            }
+            Some((post, Ok(body))) => Some((&*post.kind, body)),
+            None => None,
+        };
+        let cache = if order.secret {
+            CacheMode::Off
+        } else {
+            order.reload.page()
+        };
+        let from = order.from.as_ref();
+        let result = loader.page(&order.url, from, post, cache, cancel, &mut |partial| {
             let kind = kind_of(partial.headers);
+            self.posted = partial.method == "POST";
             if is_supported(&kind) {
                 self.add(partial.url, &kind, partial.body);
             }
@@ -377,11 +423,15 @@ impl Feed<'_> {
         match result {
             Ok(response) => {
                 let kind = kind_of(&response.headers);
+                self.posted = response.method == "POST";
                 if is_supported(&kind) {
                     self.add(&response.url, &kind, &response.body);
                     let _ = self.send.send(ToPage::End);
                 } else {
-                    self.link.change(|state| state.url = response.url);
+                    self.link.change(|state| {
+                        state.url = response.url;
+                        state.posted = self.posted;
+                    });
                     self.link.fail(Problem::Unsupported(mime(&kind)));
                 }
             }
@@ -405,7 +455,10 @@ impl Feed<'_> {
                 return self.link.fail(Problem::Load(detail));
             }
             None => {
-                self.link.change(|state| state.url = url.clone());
+                self.link.change(|state| {
+                    state.url = url.clone();
+                    state.posted = self.posted;
+                });
                 let _ = self.send.send(ToPage::Open {
                     url: url.as_str().to_owned(),
                     kind: short(kind),
@@ -571,6 +624,7 @@ impl Files {
                 height,
                 waiting,
                 link,
+                status,
             } => {
                 let link = link.and_then(|link| Url::parse(&link).ok());
                 self.link.change(|state| {
@@ -580,7 +634,22 @@ impl Files {
                     state.waiting = waiting;
                     // Only web addresses can be opened from a page.
                     state.link = link.filter(is_web);
+                    state.status = status;
                 });
+            }
+            FromPage::Submit(submission) => {
+                self.link
+                    .change(|state| state.wishes.submit = Some(submission));
+            }
+            FromPage::Pick(pick) => {
+                self.link.change(|state| state.wishes.pick = Some(pick));
+            }
+            FromPage::Copy(text) => {
+                self.link.change(|state| state.wishes.copy = Some(text.0));
+            }
+            FromPage::Reveal { y, height } => {
+                self.link
+                    .change(|state| state.wishes.reveal = Some((y, height)));
             }
             FromPage::Found { number, found } => {
                 self.link.change(|state| state.found = (number, found));
@@ -692,6 +761,14 @@ pub struct Loaded {
     pub icon: Option<PageIcon>,
     /// The person searched for something, and this is where it is.
     pub jump: Option<(f32, f32)>,
+    /// Which keys the page wants, and what is under the mouse.
+    pub status: Status,
+    pub posted: bool,
+    wishes: Wishes,
+    /// The page knows that keys go to it.
+    active: bool,
+    /// The files that the person chose on this page. The page only knows their numbers.
+    pub files: Vec<PathBuf>,
     /// There are new pixels, or something else is new. Kept until the window asks.
     painted: bool,
     changed: bool,
@@ -773,10 +850,82 @@ impl Loaded {
             found: Found::default(),
             icon: None,
             jump: None,
+            status: Status::default(),
+            posted: state.posted,
+            wishes: Wishes::default(),
+            active: true,
+            files: Vec::new(),
             painted: true,
             changed: true,
             side,
         }
+    }
+
+    /// Tells about a problem without having tried to load anything.
+    pub fn problem(url: Url, problem: Problem) -> Self {
+        Self {
+            url,
+            title: String::new(),
+            complete: true,
+            problem: Some(problem),
+            height: 0.0,
+            link: None,
+            waiting: 0,
+            found: Found::default(),
+            icon: None,
+            jump: None,
+            status: Status::default(),
+            posted: true,
+            wishes: Wishes::default(),
+            active: true,
+            files: Vec::new(),
+            painted: true,
+            changed: true,
+            side: None,
+        }
+    }
+
+    /// What a page process could say at any time.
+    #[cfg(test)]
+    pub fn wish(&mut self, submission: Submission) {
+        self.wishes.submit = Some(submission);
+    }
+
+    /// What the page wants since the last call.
+    pub fn take_wishes(&mut self) -> Wishes {
+        std::mem::take(&mut self.wishes)
+    }
+
+    /// Passes on what the person does with the page.
+    pub fn input(&mut self, input: Input) {
+        if let Some(side) = &mut self.side {
+            // It may look different now.
+            side.sent = None;
+            let _ = side.send.send(ToPage::Input(input));
+        }
+    }
+
+    /// Whether keys go to the page.
+    pub fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.input(Input::Active(active));
+        }
+    }
+
+    /// The person chose these files for a field.
+    pub fn give_files(&mut self, paths: Vec<PathBuf>) {
+        let mut files = Vec::new();
+        for path in paths.into_iter().take(MAX_CHOSEN) {
+            let name = path.file_name().map(|name| name.to_string_lossy());
+            let name = name.unwrap_or_default();
+            let size = std::fs::metadata(&path).map_or(0, |about| about.len());
+            let name = name[..name.floor_char_boundary(1000)].to_owned();
+            self.files.push(path);
+            let number = self.files.len() as u32;
+            files.push(File { number, name, size });
+        }
+        self.input(Input::Files(files));
     }
 
     /// Takes over what the page process has told.
@@ -791,6 +940,14 @@ impl Loaded {
         self.complete = state.complete;
         self.height = state.height;
         self.link.clone_from(&state.link);
+        self.status = state.status;
+        self.posted = state.posted;
+        let new = std::mem::take(&mut state.wishes);
+        let own = &mut self.wishes;
+        own.submit = new.submit.or(own.submit.take());
+        own.pick = new.pick.or(own.pick.take());
+        own.copy = new.copy.or(own.copy.take());
+        own.reveal = new.reveal.or(own.reveal);
         self.waiting = state.waiting;
         if let Some(icon) = state.icon.take() {
             self.icon = Some(icon);
@@ -820,6 +977,7 @@ impl Loaded {
         if problem.is_some() {
             self.problem = problem;
             self.link = None;
+            self.status = Status::default();
             self.height = 0.0;
             self.side = None;
             self.changed = true;
