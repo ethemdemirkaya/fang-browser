@@ -1,8 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Fang web browser.
 //!
 //! `fang [address]` opens a window, `fang --screenshot file.png address` saves an image.
 
 mod page;
+mod strings;
+mod tabs;
 mod window;
 
 use fang_css::Viewport;
@@ -13,14 +16,13 @@ use std::error::Error;
 use std::fs::File;
 use std::process::ExitCode;
 
-const HOME: &str = "https://example.com/";
 const USAGE: &str = "usage: fang [address]\n       fang --screenshot <file.png> <address>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
-        [] => open(HOME),
+        [] => window::run(None),
         ["--screenshot", file, address] => parse_address(address)
             .map_err(Into::into)
             .and_then(|url| screenshot(&url, file)),
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
 }
 
 fn open(address: &str) -> Result<(), Box<dyn Error>> {
-    window::run(parse_address(address)?)
+    window::run(Some(parse_address(address)?))
 }
 
 fn screenshot(url: &Url, file: &str) -> Result<(), Box<dyn Error>> {

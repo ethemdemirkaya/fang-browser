@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arboard = { version = "3", default-features = false }
 encoding_rs = "0.8"
 fang-css.workspace = true
 fang-dom.workspace = true
@@ -15,10 +16,15 @@ fang-layout.workspace = true
 fang-net.workspace = true
 fang-paint.workspace = true
 fang-text.workspace = true
+fang-ui.workspace = true
 png = "0.18"
 softbuffer = { version = "0.4", default-features = false }
+sys-locale = "0.3"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [[bin]]
 name = "fang"
 path = "src/main.rs"
+
+[build-dependencies]
+winresource = "0.1"

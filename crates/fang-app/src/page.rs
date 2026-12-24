@@ -1,5 +1,6 @@
 //! From an address to a page that is ready for painting.
 
+use crate::strings::strings;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use fang_css::{Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
@@ -13,6 +14,8 @@ const MAX_STYLESHEETS: usize = 32;
 pub struct Loaded {
     pub url: Url,
     pub title: String,
+    /// The page explains a problem instead of showing what the address contains.
+    pub failed: bool,
     base: Url,
     doc: Document,
     css: Vec<String>,
@@ -22,11 +25,7 @@ pub struct Loaded {
 pub fn load(url: &Url) -> Loaded {
     match fang_net::get(url) {
         Ok(response) => from_response(response),
-        Err(error) => message(
-            url.clone(),
-            "This page could not be opened",
-            &error.to_string(),
-        ),
+        Err(error) => message(url.clone(), strings().load_failed, &error.to_string()),
     }
 }
 
@@ -38,8 +37,8 @@ fn from_response(response: Response) -> Loaded {
     if !html && !mime.starts_with("text/") && mime != "application/json" {
         return message(
             response.url,
-            "Fang cannot show this file yet",
-            &format!("File type: {mime}"),
+            strings().unsupported,
+            &format!("{} {mime}", strings().file_type),
         );
     }
     let text = decode(&response.body, kind);
@@ -62,6 +61,7 @@ fn build(url: Url, html: &str) -> Loaded {
     Loaded {
         title: title.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
         url,
+        failed: false,
         base,
         doc,
         css,
@@ -76,7 +76,10 @@ fn message(url: Url, title: &str, detail: &str) -> Loaded {
         escape(url.as_str()),
         escape(detail),
     );
-    build(url, &html)
+    Loaded {
+        failed: true,
+        ..build(url, &html)
+    }
 }
 
 fn escape(text: &str) -> String {
@@ -196,7 +199,7 @@ mod tests {
         assert_eq!(loaded.title, "");
         assert_eq!(loaded.doc.text(loaded.doc.root()), "<title>x</title>&amp;");
         let loaded = from_response(response("image/png", b"x"));
-        assert_eq!(loaded.title, "Fang cannot show this file yet");
+        assert!(loaded.failed);
     }
 
     #[test]
