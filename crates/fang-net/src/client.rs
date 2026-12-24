@@ -337,9 +337,10 @@ impl Client {
                         Ok(parts) => return Ok(parts),
                         Err(failure) => failure,
                     };
-                    let broken = matches!(failure.error, Error::Io(_)) && request.is_safe();
+                    let error = after_sending(failure.error);
+                    let broken = matches!(error, Error::Io(_)) && request.is_safe();
                     if tries == MAX_TRIES || !(failure.untouched || broken) {
-                        return Err(failure.error);
+                        return Err(error);
                     }
                 }
                 Turn::Slot(mut slot) => {
@@ -360,7 +361,7 @@ impl Client {
                     };
                     match hop.send_alone(slot, connection, headers) {
                         Err(Error::Io(_)) if reused => fresh = true,
-                        result => return result,
+                        result => return result.map_err(after_sending),
                     }
                 }
             }
@@ -536,6 +537,15 @@ impl Client {
     /// Open connections that wait for the next request.
     pub fn idle_connections(&self) -> usize {
         self.0.pool.idle()
+    }
+}
+
+/// [`Error::Tls`] means that the connection could not be made, so the server got nothing. When
+/// the secure connection breaks later, it may have got the request.
+fn after_sending(error: Error) -> Error {
+    match error {
+        Error::Tls(why) => Error::Io(why),
+        error => error,
     }
 }
 

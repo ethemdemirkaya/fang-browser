@@ -18,7 +18,7 @@ pub enum Error {
     Connect(String),
     /// The server could not prove who it is.
     Certificate(CertificateProblem),
-    /// Any other TLS failure.
+    /// Any other TLS failure while connecting. Nothing of the request was sent.
     Tls(String),
     Timeout,
     /// The body is larger than the limit in bytes.

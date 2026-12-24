@@ -1,6 +1,7 @@
 //! What was blocked on one page.
 
 use crate::Kind;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use url::Url;
 
@@ -29,6 +30,8 @@ pub struct Log {
 
 #[derive(Debug, Default)]
 struct Content {
+    /// Only hosts are noted.
+    private: bool,
     count: u32,
     entries: Vec<Entry>,
     /// Hosts that wanted to set cookies and could not.
@@ -38,8 +41,9 @@ struct Content {
     redirected: bool,
     /// The last of them was asked without sending anything that could count twice.
     safe: bool,
-    /// Pages that were tried with https since the last start.
-    upgrades: Vec<String>,
+    /// Pages that were tried with https since the last start, as numbers. Their addresses are
+    /// not needed here, and could hold a password.
+    upgrades: Vec<u64>,
     /// The http address of the page that was asked over https last.
     trying: Option<Url>,
 }
@@ -59,6 +63,12 @@ impl Log {
     /// The number that requests for this page carry.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// There is a password in the address of the page. Only hosts are noted from now on,
+    /// because the files of a page often repeat its address in theirs.
+    pub fn hide_addresses(&self) {
+        self.content().private = true;
     }
 
     /// How many requests were blocked.
@@ -108,11 +118,13 @@ impl Log {
     }
 
     pub(crate) fn blocked(&self, kind: Kind, url: &Url) {
+        let mut content = self.content();
+        let has_password = url.password().is_some() || !url.username().is_empty();
+        let url = shown(url, content.private || has_password);
         let mut address = url.as_str();
         if address.len() > MAX_ADDRESS {
             address = &address[..address.floor_char_boundary(MAX_ADDRESS)];
         }
-        let mut content = self.content();
         content.count = content.count.saturating_add(1);
         let mut entries = content.entries.iter_mut();
         let same = entries.find(|entry| entry.kind == kind && entry.address == address);
@@ -147,16 +159,36 @@ impl Log {
     /// http again and again.
     pub(crate) fn follow(&self, plain: Option<&Url>) -> bool {
         let mut content = self.content();
-        content.trying = plain.cloned();
+        content.trying = plain.map(|url| shown(url, content.private));
         let Some(url) = plain else { return true };
-        if content.upgrades.iter().any(|known| known == url.as_str()) {
+        let mut hasher = DefaultHasher::new();
+        url.as_str().hash(&mut hasher);
+        let number = hasher.finish();
+        if content.upgrades.contains(&number) {
             return false;
         }
         if content.upgrades.len() < MAX_UPGRADES {
-            content.upgrades.push(url.as_str().to_owned());
+            content.upgrades.push(number);
         }
         true
     }
+}
+
+/// The address, or only the start of it with the host.
+fn shown(url: &Url, only_host: bool) -> Url {
+    if only_host {
+        url.join("/")
+            .map(without_password)
+            .unwrap_or_else(|_| url.clone())
+    } else {
+        url.clone()
+    }
+}
+
+fn without_password(mut url: Url) -> Url {
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url
 }
 
 #[cfg(test)]
@@ -182,5 +214,24 @@ mod tests {
         assert_eq!((log.count(), log.entries().len()), (1003, MAX_ENTRIES));
         assert_eq!(log.cookies(), MAX_SITES);
         assert_eq!(log.content().upgrades.len(), MAX_UPGRADES);
+    }
+
+    #[test]
+    fn notes_no_passwords() {
+        let log = Log::new(1);
+        let url = |text: &str| Url::parse(text).unwrap();
+        log.blocked(Kind::Image, &url("https://me:secret@a.test/x"));
+        log.hide_addresses();
+        log.blocked(Kind::Document, &url("http://a.test/in?p=secret"));
+        log.blocked(Kind::Image, &url("https://ads.test/i?from=secret"));
+        log.follow(Some(&url("http://a.test/in?p=secret")));
+        assert_eq!(log.trying(), Some(url("http://a.test/")));
+        // Different addresses are still told apart.
+        assert!(log.follow(Some(&url("http://a.test/in?p=other"))));
+        assert!(!log.follow(Some(&url("http://a.test/in?p=secret"))));
+        let all = format!("{log:?}");
+        assert!(!all.contains("secret") && !all.contains("other"), "{all}");
+        assert_eq!(log.entries()[0].address, "https://a.test/");
+        assert_eq!(log.count(), 3);
     }
 }

@@ -648,4 +648,124 @@ mod tests {
         assert!(load("/banner/1").is_ok());
         assert_eq!(*seen.lock().unwrap(), ["/picture", "/banner/1"]);
     }
+
+    /// Sends a form as the client would, but to nobody. Every item of `plan` is one request
+    /// after the other: a redirect to an address with a method, or the last result. Gives what
+    /// was asked, and the result.
+    fn send_form(
+        loader: &Loader,
+        log: &Log,
+        plan: Vec<Result<(&'static str, &'static str), Error>>,
+    ) -> (Vec<String>, Result<Response, Error>) {
+        let guard = ShieldGuard(loader.shields.clone());
+        let mut asked = Vec::new();
+        let mut plan = plan.into_iter();
+        let mut request = Request::page(Url::parse("http://old.test/buy").unwrap());
+        request.method = "POST".into();
+        request.body = b"n=1".to_vec();
+        request.page = log.id();
+        let result = loader.with_retries(request, log, |request| {
+            let mut request = request.clone();
+            loop {
+                match guard.check(&request) {
+                    Verdict::Allow => {}
+                    Verdict::Replace(url) | Verdict::Try(url) => request.url = url,
+                    Verdict::Insecure => return (Err(Error::Insecure), false),
+                    Verdict::Block => return (Err(Error::Blocked), false),
+                }
+                let body = request.body.len();
+                asked.push(format!("{} {} {body}", request.method, request.url));
+                match plan.next().expect("one request too many") {
+                    Ok((_, "")) => {
+                        let response = Response {
+                            url: request.url,
+                            method: request.method,
+                            status: 200,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        };
+                        return (Ok(response), true);
+                    }
+                    Ok((method, to)) => {
+                        request.url = Url::parse(to).unwrap();
+                        request.method = method.into();
+                        if method == "GET" {
+                            request.body.clear();
+                        }
+                    }
+                    Err(error) => return (Err(error), false),
+                }
+            }
+        });
+        (asked, result)
+    }
+
+    const DONE: Result<(&str, &str), Error> = Ok(("GET", ""));
+
+    #[test]
+    fn a_form_is_never_sent_twice() {
+        let secure = "POST https://old.test/buy 3";
+        let plain = "POST http://old.test/buy 3";
+        let refused = || Err(Error::Connect("refused".into()));
+        // Nobody got it, so it may go over http.
+        for error in [Error::Connect("refused".into()), Error::Tls("no".into())] {
+            let loader = Loader::new();
+            let log = loader.shields.start_page();
+            let (asked, result) = send_form(&loader, &log, vec![Err(error), DONE]);
+            assert_eq!(asked, [secure, plain]);
+            assert!(result.is_ok());
+        }
+        // Somebody may have got it.
+        for error in [Error::Timeout, Error::Io("broken".into())] {
+            let loader = Loader::new();
+            let log = loader.shields.start_page();
+            let (asked, result) = send_form(&loader, &log, vec![Err(error.clone())]);
+            assert_eq!(asked, [secure]);
+            assert_eq!(result.unwrap_err(), error);
+        }
+        // The server has it and leads to an answer on an old server. Only that is asked again.
+        let loader = Loader::new();
+        let log = loader.shields.start_page();
+        let plan = vec![Ok(("GET", "http://done.test/")), refused(), DONE];
+        let (asked, result) = send_form(&loader, &log, plan);
+        let answer = ["GET https://done.test/ 0", "GET http://done.test/ 0"];
+        assert_eq!(asked, [secure, answer[0], answer[1]]);
+        assert_eq!(result.unwrap().method, "GET");
+        assert!(log.redirected());
+        // The server has it and wants it to be sent elsewhere.
+        let loader = Loader::new();
+        let log = loader.shields.start_page();
+        let plan = vec![Ok(("POST", "http://done.test/")), refused()];
+        let (asked, result) = send_form(&loader, &log, plan);
+        assert_eq!(asked, [secure, "POST https://done.test/ 3"]);
+        assert!(matches!(result, Err(Error::Connect(_))));
+    }
+
+    #[test]
+    fn a_strict_site_gets_no_form_over_http() {
+        let loader = Loader::new();
+        let mut settings = loader.shields.settings();
+        settings.https = fang_shields::Https::Strict;
+        loader.shields.set_settings(settings);
+        let refused = || Err(Error::Connect("refused".into()));
+        let log = loader.shields.start_page();
+        let (asked, result) = send_form(&loader, &log, vec![refused()]);
+        assert_eq!(asked, ["POST https://old.test/buy 3"]);
+        assert_eq!(result.unwrap_err(), Error::Insecure);
+        // The page can offer to send it, because nobody has it yet.
+        let plain = log.trying().unwrap();
+        assert_eq!(plain.as_str(), "http://old.test/buy");
+        assert!(!log.redirected());
+        loader.shields.accept_http(&plain);
+        let log = loader.shields.start_page();
+        let (asked, result) = send_form(&loader, &log, vec![DONE]);
+        assert_eq!(asked, ["POST http://old.test/buy 3"]);
+        assert!(result.is_ok());
+
+        let log = loader.shields.start_page();
+        let plan = vec![Ok(("GET", "http://done.test/")), refused()];
+        let (_, result) = send_form(&loader, &log, plan);
+        assert_eq!(result.unwrap_err(), Error::Insecure);
+        assert!(log.redirected(), "this form must not be offered again");
+    }
 }

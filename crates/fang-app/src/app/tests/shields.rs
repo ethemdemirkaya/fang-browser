@@ -6,7 +6,7 @@ use crate::app::shields::Do;
 use fang_shields::{Blocking, Cookies, Https, SiteRules};
 
 /// Runs the calling test again in another program. Returns whether this is that program.
-fn alone() -> bool {
+pub fn alone() -> bool {
     if std::env::var_os("FANG_ALONE").is_some() {
         return true;
     }

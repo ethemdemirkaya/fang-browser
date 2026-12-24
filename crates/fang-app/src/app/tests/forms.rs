@@ -500,3 +500,76 @@ fn keys_go_to_the_page_only_when_it_wants_them() {
     browser.type_text("x");
     assert_eq!(browser.app.address.text(), "x");
 }
+
+/// Nobody can have the address of the form, so nothing leaves the computer.
+#[test]
+fn a_strict_site_shows_its_warning_before_a_form_goes_out() {
+    if !super::shields::alone() {
+        return;
+    }
+    let (text, dir) = (strings(), TempDir::new());
+    let (site, _) = server("<p>nothing");
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    browser.app.act(Action::Set(Settings {
+        https: fang_shields::Https::Strict,
+        ..browser.app.settings
+    }));
+    browser.click_row(5);
+    let loaded = browser.app.tabs.current_mut().loaded.as_mut().unwrap();
+    loaded.url.set_scheme("https").unwrap();
+    loaded.wish(submission("http://240.0.0.1/x"));
+    browser.app.follow_wishes();
+    browser.click_on(text.send_anyway);
+    // The form asked once. This page is about the site.
+    assert!(matches!(browser.app.overlay, Overlay::None));
+    let notice = browser.app.problem().unwrap();
+    assert_eq!(notice.buttons, [text.go_back, text.continue_insecure]);
+    assert!(browser.app.tabs.current().would_send(), "it is still there");
+    // Nothing goes out on its own.
+    browser.press(NONE, "F5");
+    assert!(browser.find(text.send_again).is_some());
+    browser.click_on(text.cancel);
+    browser.app.press_notice_button(1);
+    browser.settle();
+    // It was sent without another question, but nobody is there.
+    assert!(matches!(browser.app.overlay, Overlay::None));
+    let page = browser.app.tabs.current().loaded.as_ref().unwrap();
+    let problem = page.problem.as_ref();
+    assert!(
+        matches!(problem, Some(crate::page::Problem::Load(_))),
+        "{problem:?}"
+    );
+}
+
+#[test]
+fn the_shields_note_no_password() {
+    if !super::shields::alone() {
+        return;
+    }
+    let dir = TempDir::new();
+    let form = "<form action=/in><input name=p type=password></form>";
+    let (site, log) = server(form);
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    let shields = Loader::shared().shields();
+    shields.load(["/in?$document\n".to_owned()]).unwrap();
+    let mut settings = browser.app.settings;
+    settings.blocking = fang_shields::Blocking::Aggressive;
+    browser.app.act(Action::Set(settings));
+    browser.click_row(0);
+    browser.type_text("parolam");
+    browser.press(NONE, "Enter");
+    assert!(sent(&log).is_empty(), "the page is blocked");
+    let page = browser.app.tabs.current().loaded.as_ref().unwrap();
+    assert_eq!(page.log.entries()[0].address, format!("{site}/"));
+    assert!(!format!("{:?}", page.log).contains("parolam"));
+    // Rules for the site are only kept for its host.
+    browser.app.open_shields();
+    let off = crate::app::shields::Do::Toggle(crate::app::shields::Switch::Shields);
+    browser.app.act(Action::Shields(off));
+    browser.settle();
+    let sites = shields.sites();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].0, "127.0.0.1");
+    browser.close();
+    assert_nothing_kept(&dir, "parolam");
+}

@@ -327,10 +327,14 @@ fn load_with(
     order: Order,
     notify: Notify,
 ) -> Loading {
+    let log = loader.shields().start_page();
+    if order.secret {
+        log.hide_addresses();
+    }
     let link = Arc::new(Link {
         id,
         process: OnceLock::new(),
-        log: loader.shields().start_page(),
+        log,
         closed: AtomicBool::new(false),
         files: Cancel::new(),
         state: Mutex::new(State {
