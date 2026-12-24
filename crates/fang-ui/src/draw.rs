@@ -353,7 +353,7 @@ pub fn address_text(state: &State, fonts: &Fonts) -> Rect {
     let area = state.address();
     let mut start = area.x + 38.0;
     if !state.editing && state.security == Security::NotSecure {
-        start += fonts.width(SMALL, state.not_secure) + 10.0;
+        start += fonts.width(SMALL, insecure_label(state)) + 10.0;
     }
     if let Some(engine) = engine(state) {
         start += fonts.width(SMALL, engine) + ENGINE_SPACE;
@@ -364,6 +364,15 @@ pub fn address_text(state: &State, fonts: &Fonts) -> Rect {
     };
     let end = area.x + area.width - 12.0 - shields;
     rect(start, area.y, (end - start).max(0.0), 32.0)
+}
+
+/// The words next to the warning sign. A narrow window needs the room for the address.
+fn insecure_label<'a>(state: &State<'a>) -> &'a str {
+    if state.address().width < 250.0 {
+        ""
+    } else {
+        state.not_secure
+    }
 }
 
 /// Byte offset in the address text for a mouse position.
@@ -473,7 +482,8 @@ fn address(state: &State, pen: &mut Pen) {
             1.4,
             WARNING,
         );
-        pen.text(area.x + 32.0, y + 4.0, state.not_secure, SMALL, WARNING);
+        let label = insecure_label(state);
+        pen.text(area.x + 32.0, y + 4.0, label, SMALL, WARNING);
     }
 
     let inside = address_text(state, pen.fonts);

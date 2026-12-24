@@ -485,8 +485,9 @@ mod tests {
     fn the_shields_are_at_the_end_of_the_address() {
         let fonts = Fonts::new();
         let address = TextField::default();
-        for width in [400.0, 1100.0, 3000.0] {
+        for width in [330.0, 400.0, 1100.0, 3000.0] {
             let mut state = state(&[TAB], width, &address);
+            state.security = Security::NotSecure;
             let end = state.address().x + state.address().width;
             assert_eq!(state.hit(&fonts, end - 15.0, 60.0), Some(Hit::Address));
             let room = draw::address_text(&state, &fonts);
