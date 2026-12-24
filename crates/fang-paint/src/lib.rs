@@ -8,6 +8,8 @@ use fang_image::Image;
 use fang_layout::{Item, Page, Rect};
 use fang_text::{Font, Fonts, Pixels, bidi};
 pub use flat::Flat;
+
+use std::ops::Range;
 use std::sync::Arc;
 
 pub struct Canvas<'a> {
@@ -90,14 +92,8 @@ pub fn paint(
             } => {
                 let y = baseline - scroll;
                 if y > -font.size && y < view + 2.0 * font.size {
-                    canvas.run(
-                        fonts,
-                        x * scale,
-                        y * scale,
-                        text,
-                        font.scaled(scale),
-                        *color,
-                    );
+                    let (place, font) = ((x * scale, y * scale), font.scaled(scale));
+                    canvas.run(fonts, place, text, font, *color, canvas.columns());
                 }
             }
         }
@@ -350,15 +346,43 @@ impl Canvas<'_> {
         let mut pen = x;
         for (part, rtl) in bidi::runs(text) {
             let font = Font { rtl, ..font };
-            self.run(fonts, pen, y, part, font, color);
+            self.run(fonts, (pen, y), part, font, color, self.columns());
             pen += fonts.width(font, part);
         }
     }
 
+    /// Draws the text of a page item, but only between two columns.
+    pub fn part_of_text(
+        &mut self,
+        fonts: &Fonts,
+        (x, y): (f32, f32),
+        text: &str,
+        font: Font,
+        color: Color,
+        columns: Range<f32>,
+    ) {
+        let all = self.columns();
+        let from = (columns.start.round() as usize).min(all.end);
+        let to = (columns.end.round() as usize).clamp(from, all.end);
+        self.run(fonts, (x, y), text, font, color, from..to);
+    }
+
+    fn columns(&self) -> Range<usize> {
+        0..self.width
+    }
+
     /// Draws text that has a single direction.
-    fn run(&mut self, fonts: &Fonts, x: f32, y: f32, text: &str, font: Font, color: Color) {
+    fn run(
+        &mut self,
+        fonts: &Fonts,
+        (x, y): (f32, f32),
+        text: &str,
+        font: Font,
+        color: Color,
+        columns: Range<usize>,
+    ) {
         let table = contrast(color);
-        let area = 0.0..self.width as f32;
+        let area = columns.start as f32..columns.end as f32;
         fonts.draw(font, text, (x, y), color, area, |left, top, bitmap| {
             let (width, height) = (self.width as i64, self.height as i64);
             let (left, top) = (i64::from(left), i64::from(top));
@@ -367,9 +391,12 @@ impl Canvas<'_> {
                 Pixels::Color(_) => 4,
             };
             let (Pixels::Mask(data) | Pixels::Color(data)) = &bitmap.pixels;
-            // Columns of the glyph that are inside the canvas.
-            let from = (-left).clamp(0, bitmap.width as i64) as usize;
-            let to = (width - left).clamp(from as i64, bitmap.width as i64) as usize;
+            // Columns of the glyph that are wanted.
+            let inside = |column: usize, least: usize| {
+                (column as i64 - left).clamp(least as i64, bitmap.width as i64) as usize
+            };
+            let from = inside(columns.start, 0);
+            let to = inside(columns.end, from);
             for (row, line) in data.chunks_exact(bitmap.width * bytes).enumerate() {
                 let y = top + row as i64;
                 if !(0..height).contains(&y) || from == to {

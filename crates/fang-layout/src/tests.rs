@@ -918,8 +918,8 @@ fn ends_long_lines_with_an_ellipsis() {
     assert_eq!(lines("<p>one", css), ["one"]);
     let found = page("<p dir=rtl>אחת שתיים שלוש ארבע חמש", css);
     let all = texts(&found);
-    assert_eq!(all[0].0, "…");
-    assert!(all[1].0.starts_with("אחת") && all[1].1 > all[0].1);
+    assert_eq!(all[1].0, "…");
+    assert!(all[0].0.starts_with("אחת") && all[0].1 > all[1].1);
     let hidden = lines("<p>one two <img alt='a picture with text'> three", css);
     assert_eq!(hidden.len(), 1);
 }

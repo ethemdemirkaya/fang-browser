@@ -628,6 +628,10 @@ impl<'a> Flow<'a> {
                 }
             }
         }
+        // The page keeps the order for reading.
+        if !ordered || block.rtl {
+            chunks.sort_by(|a, b| a.from.total_cmp(&b.from));
+        }
         for chunk in chunks {
             if let Some(atom) = chunk.atom {
                 let up = match chunk.style.vertical_align {

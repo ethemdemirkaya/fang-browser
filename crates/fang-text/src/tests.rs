@@ -17,6 +17,26 @@ fn draw(fonts: &Fonts, font: Font, text: &str) -> Vec<(i32, i32, usize, Vec<u8>)
 }
 
 #[test]
+fn places_parts_of_a_text() {
+    let fonts = Fonts::new();
+    let font = Font::new(Family::Sans, 16.0);
+    let width = |text| fonts.width(font, text);
+    let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let place = fonts.place(font, "one two", 4..7);
+    assert!(close(place.start, width("one ")) && close(place.end, width("one two")));
+    let rtl = Font { rtl: true, ..font };
+    let text = "אחת שתיים";
+    let first = fonts.place(rtl, text, 0..6);
+    let second = fonts.place(rtl, text, 7..text.len());
+    assert!(close(first.end, width(text)) && close(second.start, 0.0));
+    assert!(second.end < first.start);
+    // Half of a letter with its accent.
+    let whole = fonts.place(font, "e\u{301}x", 0..1);
+    assert!(close(whole.end, width("e\u{301}")));
+    assert_eq!(fonts.place(font, "", 0..0), 0.0..0.0);
+}
+
+#[test]
 fn measures_text() {
     let fonts = Fonts::new();
     let width = fonts.width(FONT, "Hello");

@@ -146,6 +146,25 @@ impl Fonts {
         shaper.clusters(font, text, self.web.as_ref())
     }
 
+    /// Place of a part of a text, from the left end of the text. Letters that are drawn
+    /// together count as a whole.
+    pub fn place(&self, font: Font, text: &str, part: Range<usize>) -> Range<f32> {
+        let (mut before, mut inside, mut after) = (0.0, 0.0, 0.0);
+        let mut start = 0;
+        for (end, width) in self.clusters(font, text) {
+            if end <= part.start {
+                before += width;
+            } else if start < part.end {
+                inside += width;
+            } else {
+                after += width;
+            }
+            start = end;
+        }
+        let left = if font.rtl { after } else { before };
+        left..left + inside
+    }
+
     /// Length and width of the beginning of `text` that fits into `room`.
     pub fn fit(&self, font: Font, text: &str, room: f32) -> (usize, f32) {
         let mut fits = (0, 0.0);
