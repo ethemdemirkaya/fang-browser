@@ -1,0 +1,16 @@
+[package]
+name = "fang-shields"
+description = "Decides about requests before they are made: ads, trackers, HTTPS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Without "single-thread", so that all loading threads can share one engine.
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+psl = "2.1"
+url = "2.5"
+
+[dev-dependencies]
+fang-net.workspace = true
