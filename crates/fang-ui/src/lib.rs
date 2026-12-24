@@ -9,6 +9,7 @@ mod field;
 pub mod icons;
 pub mod motion;
 mod panel;
+mod shields;
 
 pub use draw::{address_offset, draw};
 use fang_image::Image;
@@ -19,6 +20,7 @@ pub use panel::{
     Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, marked_width,
     text_width,
 };
+pub use shields::ShieldsView;
 
 pub const STRIP_HEIGHT: f32 = 40.0;
 pub const TOOLBAR_HEIGHT: f32 = 40.0;
@@ -53,6 +55,8 @@ pub enum Hit {
     /// The sign at the start of the address bar that tells about the connection.
     Site,
     Address,
+    /// At the right end of the address bar.
+    Shields,
     Bookmark,
     Menu,
     /// Bookmark on the bar.
@@ -145,6 +149,10 @@ pub struct State<'a> {
     /// What lights up under the mouse, and how much, from 0 to 1.
     pub glow: &'a [(Hit, f32)],
     pub menu_open: bool,
+    /// `None` for pages that the shields have nothing to do with.
+    pub shields: Option<ShieldsView>,
+    /// The panel under the button is open.
+    pub shields_open: bool,
     pub bar: Option<Bar<'a>>,
     /// Tab that is being moved, and its left edge.
     pub dragged: Option<(usize, f32)>,
@@ -313,6 +321,7 @@ impl State<'_> {
             Hit::Menu => Some(self.menu_button()),
             Hit::Address => Some(self.address()),
             Hit::Site => self.site_button(fonts),
+            Hit::Shields => self.shields_button(),
             _ => {
                 let mut places = self.bar_places(fonts).into_iter();
                 places
@@ -363,6 +372,12 @@ impl State<'_> {
         {
             return Some(Hit::Site);
         }
+        if self
+            .shields_button()
+            .is_some_and(|rect| rect.contains(x, y))
+        {
+            return Some(Hit::Shields);
+        }
         let buttons = [
             (self.button(20.0), Hit::Back),
             (self.button(50.0), Hit::Forward),
@@ -405,6 +420,8 @@ mod tests {
             maximized: false,
             glow: &[],
             menu_open: false,
+            shields: None,
+            shields_open: false,
             bar: None,
             dragged: None,
             moving: Moving::default(),
@@ -462,6 +479,24 @@ mod tests {
         state.editing = false;
         state.security = Security::Internal;
         assert_eq!(hit(&state, 240.0), Some(Hit::Address));
+    }
+
+    #[test]
+    fn the_shields_are_at_the_end_of_the_address() {
+        let fonts = Fonts::new();
+        let address = TextField::default();
+        for width in [400.0, 1100.0, 3000.0] {
+            let mut state = state(&[TAB], width, &address);
+            let end = state.address().x + state.address().width;
+            assert_eq!(state.hit(&fonts, end - 15.0, 60.0), Some(Hit::Address));
+            let room = draw::address_text(&state, &fonts);
+            let count = u32::MAX;
+            state.shields = Some(ShieldsView { on: true, count });
+            assert_eq!(state.hit(&fonts, end - 15.0, 60.0), Some(Hit::Shields));
+            let button = state.area(Hit::Shields, &fonts).unwrap();
+            let text = draw::address_text(&state, &fonts);
+            assert!(text.width < room.width && text.x + text.width <= button.x);
+        }
     }
 
     #[test]

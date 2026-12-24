@@ -453,6 +453,7 @@ impl App {
                 self.redraw();
             }
             Hit::Site => self.open_site_bubble(),
+            Hit::Shields => {}
             Hit::Address => self.click_field(Focus::Address, double),
             Hit::Bookmark => self.act(Action::Bookmark),
             Hit::Menu => self.open_main_menu(),

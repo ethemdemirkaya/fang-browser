@@ -358,7 +358,12 @@ pub fn address_text(state: &State, fonts: &Fonts) -> Rect {
     if let Some(engine) = engine(state) {
         start += fonts.width(SMALL, engine) + ENGINE_SPACE;
     }
-    rect(start, area.y, area.x + area.width - 12.0 - start, 32.0)
+    let shields = match state.shields {
+        Some(_) => crate::shields::WIDTH - 6.0,
+        None => 0.0,
+    };
+    let end = area.x + area.width - 12.0 - shields;
+    rect(start, area.y, (end - start).max(0.0), 32.0)
 }
 
 /// Byte offset in the address text for a mouse position.
@@ -451,6 +456,7 @@ fn address(state: &State, pen: &mut Pen) {
         pen.rounded(label, 5.0, SELECTION);
         pen.text(label.x + 8.0, area.y + 20.0, engine, SMALL, TEXT);
     }
+    crate::shields::draw(state, pen);
     let (x, y) = (area.x + 16.0, area.y + 16.0);
     if state.editing || state.security == Security::Internal {
         pen.icon(icons::SEARCH, (x, y), 17.0, ICON);

@@ -140,7 +140,11 @@ pub enum Look<'a> {
         label: Cow<'a, str>,
         kind: Button,
     },
-    /// Shows whether something is on, which is 1. On its way it is between 0 and 1.
+    /// The shield of the button in the address bar.
+    Shield {
+        on: bool,
+    },
+    /// Shows whether something is on, which is 1. As large as its area. On its way it is between 0 and 1.
     Switch(f32),
     /// A chapter in a list of chapters.
     Chapter {
@@ -248,16 +252,26 @@ fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
         Look::Blank => {}
         Look::Shade(color) => pen.rounded(area, 10.0, *color),
         Look::Colored { text, kind, color } => label(pen, x, text, *kind, area.width, *color),
+        Look::Shield { on } => {
+            let size = area.width.min(area.height);
+            crate::shields::shield(pen, center(area), size, *on);
+        }
         Look::Switch(on) => {
-            let track = rect(x, middle - 10.0, 36.0, 20.0);
-            pen.rounded(track, 10.0, Color::rgb(0x55555a));
+            let large = area.height / 20.0;
+            let track = rect(x, middle - 10.0 * large, 36.0 * large, 20.0 * large);
+            pen.rounded(track, 10.0 * large, Color::rgb(0x55555a));
             let color = Color {
                 a: (255.0 * on).round() as u8,
                 ..ACCENT
             };
-            pen.rounded(track, 10.0, color);
-            let left = x + 3.0 + 16.0 * on;
-            pen.rounded(rect(left, middle - 7.0, 14.0, 14.0), 7.0, ICON);
+            pen.rounded(track, 10.0 * large, color);
+            let left = x + (3.0 + 16.0 * on) * large;
+            let size = 14.0 * large;
+            pen.rounded(
+                rect(left, middle - size / 2.0, size, size),
+                size / 2.0,
+                ICON,
+            );
         }
         Look::Chapter {
             icon,

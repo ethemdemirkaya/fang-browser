@@ -198,6 +198,8 @@ impl App {
             maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
             glow: &glow,
             menu_open: matches!(&self.overlay, Overlay::Popup(popup) if popup.main),
+            shields: None,
+            shields_open: false,
             bar: self.bar_shown().then_some(Bar {
                 items: &items,
                 other: self.has_other.then_some(text.other_folder),
