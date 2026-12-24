@@ -2,6 +2,7 @@
 
 use crate::Process;
 use crate::message::{FrameHandle, MAX_SIDE};
+use crate::process::give;
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -89,10 +90,10 @@ impl Frame {
         })
     }
 
-    /// Lets the page process paint here.
-    pub fn give(&self, process: &Process) -> io::Result<FrameHandle> {
+    /// Lets a page process paint here. In tests that is a thread of this process.
+    pub fn give(&self, process: Option<&Process>) -> io::Result<FrameHandle> {
         Ok(FrameHandle {
-            handle: process.give(&self.section, FILE_MAP_READ | FILE_MAP_WRITE)?,
+            handle: give(process, &self.section, FILE_MAP_READ | FILE_MAP_WRITE)?,
             width: self.width,
             height: self.height,
         })

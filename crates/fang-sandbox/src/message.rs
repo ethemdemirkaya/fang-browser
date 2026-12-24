@@ -92,14 +92,18 @@ pub enum FromPage {
         ids: Vec<String>,
     },
     /// The document, or the part of it that has arrived, can be shown.
-    Loaded { title: String, complete: bool },
+    Loaded {
+        title: String,
+        complete: bool,
+        /// Height of the whole page in CSS pixels.
+        height: f32,
+    },
     /// New pictures changed the page. It should be shown again.
     Changed,
     Shown {
         number: u32,
         /// The pixels are new.
         painted: bool,
-        /// Height of the whole page in CSS pixels.
         height: f32,
         /// Files that were asked for and are not used yet.
         waiting: u32,
@@ -272,6 +276,15 @@ fn read_names(from: &mut Reader) -> Result<Vec<String>> {
     (0..from.u32()?).map(|_| from.text(MAX_FROM_PAGE)).collect()
 }
 
+fn read_height(from: &mut Reader) -> Result<f32> {
+    let height = from.f32()?;
+    if height >= 0.0 {
+        Ok(height)
+    } else {
+        Err(Broken::Value)
+    }
+}
+
 impl FromPage {
     pub fn send(&self, to: &mut impl Write) -> io::Result<()> {
         let mut out = Writer::default();
@@ -294,10 +307,15 @@ impl FromPage {
                 write_names(&mut out, classes, MAX_FROM_PAGE / 2);
                 write_names(&mut out, ids, MAX_FROM_PAGE);
             }
-            Self::Loaded { title, complete } => {
+            Self::Loaded {
+                title,
+                complete,
+                height,
+            } => {
                 out.u8(3);
                 out.text(title);
                 out.u8((*complete).into());
+                out.f32(*height);
             }
             Self::Changed => out.u8(4),
             Self::Shown {
@@ -347,15 +365,13 @@ impl FromPage {
             3 => Self::Loaded {
                 title: from.text(MAX_TITLE)?,
                 complete: from.bool()?,
+                height: read_height(&mut from)?,
             },
             4 => Self::Changed,
             5 => Self::Shown {
                 number: from.u32()?,
                 painted: from.bool()?,
-                height: match from.f32()? {
-                    height if height >= 0.0 => height,
-                    _ => return Err(Broken::Value),
-                },
+                height: read_height(&mut from)?,
                 waiting: from.u32()?,
                 link: if from.bool()? {
                     Some(from.text(MAX_URL)?)
@@ -433,6 +449,7 @@ mod tests {
             FromPage::Loaded {
                 title: "Işık".into(),
                 complete: false,
+                height: 0.0,
             },
             FromPage::Changed,
             FromPage::Shown {
@@ -501,10 +518,12 @@ mod tests {
         );
         let mut long = Vec::new();
         let title = "x".repeat(MAX_TITLE + 1);
-        let complete = true;
-        FromPage::Loaded { title, complete }
-            .send(&mut long)
-            .unwrap();
+        let message = FromPage::Loaded {
+            title,
+            complete: true,
+            height: 1.0,
+        };
+        message.send(&mut long).unwrap();
         assert!(FromPage::receive(&mut &long[..]).is_err());
     }
 

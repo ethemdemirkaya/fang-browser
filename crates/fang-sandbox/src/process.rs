@@ -532,25 +532,19 @@ impl Process {
         // SAFETY: the handle is valid. It can only fail if the process has already ended.
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
+}
 
-    /// Makes a handle for the page process, with only the rights in `access`.
-    pub(crate) fn give(&self, own: &OwnedHandle, access: u32) -> io::Result<u64> {
-        let mut given = null_mut();
-        // SAFETY: all handles are valid. The new one belongs to the other process.
-        let ok = unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                own.as_raw_handle(),
-                self.process.as_raw_handle(),
-                &mut given,
-                access,
-                0,
-                0,
-            )
-        };
-        check(ok, "shared memory")?;
-        Ok(given as u64)
-    }
+/// Makes a handle for a page process, or for this one, with only the rights in `access`.
+pub(crate) fn give(to: Option<&Process>, own: &OwnedHandle, access: u32) -> io::Result<u64> {
+    let mut given = null_mut();
+    // SAFETY: all handles are valid. The new one belongs to the process `to`.
+    let ok = unsafe {
+        let current = GetCurrentProcess();
+        let to = to.map_or(current, |to| to.process.as_raw_handle());
+        DuplicateHandle(current, own.as_raw_handle(), to, &mut given, access, 0, 0)
+    };
+    check(ok, "shared memory")?;
+    Ok(given as u64)
 }
 
 /// The pipes of a page process, from the last two arguments that [`start`] gave it.

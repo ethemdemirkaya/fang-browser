@@ -254,7 +254,7 @@ fn shares_pixels() {
     let mut from = BufReader::new(started.from).lines().map(Result::unwrap);
     assert_eq!(from.next().as_deref(), Some("ready"));
     let frame = Frame::new(3, 2).unwrap();
-    let given = frame.give(&started.process).unwrap();
+    let given = frame.give(Some(&started.process)).unwrap();
     writeln!(started.to, "{}", given.handle).unwrap();
     assert_eq!(from.next().as_deref(), Some("painted"));
     let mut row = [0; 5];
