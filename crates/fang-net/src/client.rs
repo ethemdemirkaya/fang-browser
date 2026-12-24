@@ -1,5 +1,7 @@
 //! Sends requests: redirects, connection reuse and the headers of the browser.
 
+use crate::cookie::{Context, CookieJar, CookiePolicy};
+use crate::date;
 use crate::error::{Error, Result};
 use crate::http::{self, Headers, Parts};
 use crate::pool::{Connection, Key, Pool, PoolLimits};
@@ -48,6 +50,7 @@ pub enum Verdict {
 pub struct Config {
     pub pool: PoolLimits,
     pub guard: Option<Arc<dyn Guard>>,
+    pub cookies: CookiePolicy,
 }
 
 /// Loads things. Cheap to clone; clones share everything. Use one client per profile
@@ -58,6 +61,7 @@ pub struct Client(Arc<Inner>);
 struct Inner {
     pool: Pool,
     guard: Option<Arc<dyn Guard>>,
+    cookies: CookieJar,
     /// Newest last.
     tls: Mutex<Vec<(Site, Arc<ClientConfig>)>>,
 }
@@ -74,6 +78,8 @@ struct Hop {
     deadline: Instant,
     /// A redirect passed through a third origin, so the first one cannot be vouched for.
     tainted: bool,
+    /// Another site was part of the redirects.
+    cross_site: bool,
 }
 
 impl Client {
@@ -81,6 +87,7 @@ impl Client {
         Self(Arc::new(Inner {
             pool: Pool::new(config.pool),
             guard: config.guard,
+            cookies: CookieJar::new(config.cookies),
             tls: Mutex::default(),
         }))
     }
@@ -91,8 +98,13 @@ impl Client {
             request: request.clone(),
             deadline: Instant::now() + request.timeout,
             tainted: false,
+            cross_site: false,
         };
         self.follow(&mut hop)
+    }
+
+    pub fn cookies(&self) -> &CookieJar {
+        &self.0.cookies
     }
 
     fn follow(&self, hop: &mut Hop) -> Result<Response> {
@@ -122,7 +134,7 @@ impl Client {
             let url = hop
                 .request
                 .url
-                .join(location)
+                .join(&utf8(location))
                 .map_err(|_| Error::Protocol("the redirect has no valid address".into()))?;
             // The web must not lead to local files or other programs.
             check_url(&url)?;
@@ -141,6 +153,13 @@ impl Client {
     fn exchange(&self, hop: &Hop) -> Result<Parts> {
         let request = &hop.request;
         let key = Key::new(&request.url, request.top_site());
+        let mut headers = hop.headers();
+        if request.credentials {
+            let context = Context::of(request, hop.cross_site);
+            if let Some(cookies) = self.0.cookies.header(&context, date::now()) {
+                headers.push(("Cookie".into(), cookies));
+            }
+        }
         // A connection can close just before the request arrives. Then nobody knows if the
         // server acted on it, so only requests without effects use old connections.
         let mut fresh = !request.is_safe();
@@ -161,7 +180,7 @@ impl Client {
             let wire = connection.get_mut().wire();
             wire.deadline = hop.deadline;
             wire.cancel = request.cancel.clone();
-            if let Err(error) = hop.write(&mut connection) {
+            if let Err(error) = hop.write(&headers, &mut connection) {
                 if reused && !matches!(error, Error::Timeout | Error::Cancelled) {
                     fresh = true;
                     continue;
@@ -170,6 +189,12 @@ impl Client {
             }
             let (parts, keep) =
                 http::read(&mut connection, request.method == "HEAD", request.limit())?;
+            if request.credentials {
+                let context = Context::of(request, hop.cross_site);
+                for line in http::all(&parts.headers, "set-cookie") {
+                    self.0.cookies.store(&context, line, date::now());
+                }
+            }
             if keep && connection.buffer().is_empty() {
                 slot.keep(connection);
             }
@@ -204,12 +229,22 @@ impl Client {
     }
 }
 
+/// Header bytes arrive as one char each, but servers mean UTF-8 in addresses.
+fn utf8(text: &str) -> String {
+    let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 impl Hop {
     fn go_to(&mut self, url: Url) {
         let from = &self.request.url;
         let initiator = self.request.initiator.as_ref();
         if !same_origin(from, &url) && initiator.is_some_and(|first| !same_origin(first, from)) {
             self.tainted = true;
+        }
+        // The visited site chose the next address, so a file request can now be a forgery.
+        if self.request.kind != Kind::Document && Site::of(from) != Site::of(&url) {
+            self.cross_site = true;
         }
         self.request.go_to(url);
     }
@@ -267,7 +302,7 @@ impl Hop {
     }
 
     /// Writes the request and waits for the first byte of the answer.
-    fn write(&self, connection: &mut Connection) -> Result<()> {
+    fn write(&self, headers: &Headers, connection: &mut Connection) -> Result<()> {
         let Request {
             method, url, body, ..
         } = &self.request;
@@ -282,7 +317,7 @@ impl Hop {
             head += &format!(":{port}");
         }
         head += "\r\n";
-        for (name, value) in self.headers() {
+        for (name, value) in headers {
             head += &format!("{name}: {value}\r\n");
         }
         if !body.is_empty() || !self.request.is_safe() {
@@ -290,7 +325,9 @@ impl Hop {
         }
         head += "\r\n";
         let stream = connection.get_mut();
-        stream.write_all(head.as_bytes())?;
+        // Every char of a header is one byte. `Request::check` refuses others.
+        let head: Vec<u8> = head.chars().map(|c| c as u8).collect();
+        stream.write_all(&head)?;
         stream.write_all(body)?;
         stream.flush()?;
         if connection.fill_buf()?.is_empty() {

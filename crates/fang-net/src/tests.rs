@@ -333,6 +333,33 @@ fn asks_the_guard_about_every_hop() {
     assert_eq!(server.seen().len(), 2);
 }
 
+#[test]
+fn keeps_cookies_to_their_site() {
+    let server = Server::start(|request| match path(request) {
+        "/login" => "HTTP/1.1 302 X\r\nSet-Cookie: id=\u{e7}; HttpOnly\r\nSet-Cookie: b=2\r\n\
+             Location: /home\r\nContent-Length: 0\r\n\r\n"
+            .into(),
+        _ => ok("", "ok"),
+    });
+    let client = Client::default();
+    client.send(&Request::page(server.at("/login"))).unwrap();
+    let top = Url::parse("http://other.test/").unwrap();
+    let image = Request::resource(Kind::Image, server.at("/image"), &top);
+    client.send(&image).unwrap();
+    let mut private = Request::page(server.at("/"));
+    private.credentials = false;
+    client.send(&private).unwrap();
+    let seen = server.seen();
+    // The bytes of the value come back unchanged.
+    assert!(
+        seen[1].contains("\r\nCookie: id=\u{e7}; b=2\r\n"),
+        "{}",
+        seen[1]
+    );
+    assert!(!seen[2].contains("Cookie"));
+    assert!(!seen[3].contains("Cookie"));
+}
+
 /// Needs the internet: `cargo test -p fang-net -- --ignored`.
 #[test]
 #[ignore]

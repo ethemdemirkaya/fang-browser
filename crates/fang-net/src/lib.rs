@@ -1,6 +1,8 @@
 //! Loads things from the web: connections, TLS, redirects and limits.
 
 mod client;
+mod cookie;
+mod date;
 mod error;
 mod http;
 mod pool;
@@ -11,6 +13,7 @@ mod stream;
 mod tests;
 
 pub use client::{Client, Config, Guard, Response, Verdict};
+pub use cookie::{Cookie, CookieJar, CookiePolicy, SameSite};
 pub use error::{CertificateProblem, Error, Result};
 pub use pool::PoolLimits;
 pub use request::{Cancel, Kind, Request};

@@ -51,7 +51,8 @@ pub struct Request {
     pub method: String,
     pub url: Url,
     /// Extra headers. `Host`, `Cookie`, `Origin`, `Referer` and headers about the
-    /// connection are made by the client and are refused here.
+    /// connection are made by the client and are refused here. Each `char` of a value is
+    /// sent as one byte.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub kind: Kind,
@@ -143,7 +144,9 @@ impl Request {
         }
         for (name, value) in &self.headers {
             let value_ok = value.len() <= 16 * 1024
-                && value.bytes().all(|b| b == b'\t' || (b >= b' ' && b != 127));
+                && value
+                    .chars()
+                    .all(|c| c == '\t' || (' '..='\u{ff}').contains(&c) && c != '\x7f');
             if !is_token(name) || !value_ok || is_reserved(name) {
                 return Err(Error::BadRequest(format!("header {name:?}")));
             }
@@ -303,6 +306,8 @@ mod tests {
             ("X", "a\r\nCookie: x"),
             ("X", "a\nb"),
             ("X", "a\0"),
+            // Cut to one byte, this would become a line break.
+            ("X", "a\u{10a}b"),
             ("X: y", ""),
             ("", "x"),
             ("cookie", "a=b"),
