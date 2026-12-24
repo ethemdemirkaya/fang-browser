@@ -22,6 +22,21 @@ pub struct Canvas<'a> {
 pub trait Pictures {
     /// The pixels for drawing at about this size in device pixels, if they are available.
     fn get(&self, node: NodeId, size: (u32, u32)) -> Option<Arc<Image>>;
+
+    /// Draws the inside of a control, if this is one. Returns whether it is. The places are in
+    /// device pixels, with `scale` of them per CSS pixel.
+    fn draw(&self, node: NodeId, place: Place, canvas: &mut Canvas) -> bool {
+        let _ = (node, place, canvas);
+        false
+    }
+}
+
+/// Where a control is, and which part of it can be seen.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub rect: Rect,
+    pub clip: Rect,
+    pub scale: f32,
 }
 
 pub struct NoPictures;
@@ -74,6 +89,9 @@ pub fn paint(
                         height: rect.height * scale,
                     };
                     let (rect, clip) = (scaled(rect), scaled(clip));
+                    if pictures.draw(*node, Place { rect, clip, scale }, canvas) {
+                        continue;
+                    }
                     let size = (rect.width.ceil() as u32, rect.height.ceil() as u32);
                     if size.0 > 0
                         && size.1 > 0
@@ -122,6 +140,31 @@ impl Canvas<'_> {
             };
             let green = mix(*pixel >> 8, old >> 8) & 0xff;
             *pixel = (mix(*pixel, *old) & 0xff_00ff) | green << 8;
+        }
+    }
+
+    /// Draws only inside `clip`. `draw` gets a smaller canvas and the place of its corner.
+    pub fn inside(&mut self, clip: Rect, draw: impl FnOnce(&mut Canvas, (f32, f32))) {
+        let left = (clip.x.floor() as usize).min(self.width);
+        let right = ((clip.x + clip.width).ceil() as usize).clamp(left, self.width);
+        let top = (clip.y.floor() as usize).min(self.height);
+        let bottom = ((clip.y + clip.height).ceil() as usize).clamp(top, self.height);
+        if left == right || top == bottom {
+            return;
+        }
+        let row = |y: usize| y * self.width + left..y * self.width + right;
+        let mut part = Vec::with_capacity((right - left) * (bottom - top));
+        for y in top..bottom {
+            part.extend_from_slice(&self.pixels[row(y)]);
+        }
+        let mut canvas = Canvas {
+            pixels: &mut part,
+            width: right - left,
+            height: bottom - top,
+        };
+        draw(&mut canvas, (left as f32, top as f32));
+        for (y, pixels) in (top..bottom).zip(part.chunks_exact(right - left)) {
+            self.pixels[row(y)].copy_from_slice(pixels);
         }
     }
 
@@ -514,6 +557,32 @@ mod tests {
         canvas.ring((10.0, 10.0), 50.0, 1.0, Some((0.0, 1.0)), Color::WHITE);
         assert_eq!((pixels[2 * 20 + 2], pixels[7 * 20 + 7]), (0, 0xffffff));
         assert_eq!((pixels[7 * 20 + 2], pixels[7 * 20 + 1]), (0xffffff, 0));
+    }
+
+    #[test]
+    fn draws_only_inside() {
+        let mut pixels = vec![0; 100];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 10,
+            height: 10,
+        };
+        let clip = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let all = clip(-100.0, -100.0, 200.0, 200.0);
+        canvas.inside(clip(2.0, -3.0, 3.0, 5.0), |canvas, corner| {
+            assert_eq!((canvas.width, canvas.height, corner), (3, 2, (2.0, 0.0)));
+            canvas.fill(all, Color::WHITE);
+        });
+        for area in [clip(20.0, 0.0, 5.0, 5.0), clip(f32::NAN, 0.0, -5.0, 5.0)] {
+            canvas.inside(area, |_, _| panic!("nothing to draw"));
+        }
+        assert_eq!(pixels.iter().filter(|pixel| **pixel != 0).count(), 6);
+        assert_eq!((pixels[2], pixels[14], pixels[15]), (0xffffff, 0xffffff, 0));
     }
 
     #[test]
