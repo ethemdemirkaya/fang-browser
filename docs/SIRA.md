@@ -21,13 +21,13 @@ JavaScript istemeyen sitelerde rahat gezinme.
 
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
-| 5 | Dalga 1'i birleştirme: sayfada resim, dış CSS dosyası, çerez, engelleme | RAM-09 | Şart | 1, 2, 3, 4 | Bitti (eksik: site simgeleri) |
+| 5 | Dalga 1'i birleştirme: sayfada resim, dış CSS dosyası, çerez, engelleme | RAM-09 | Şart | 1, 2, 3, 4 | Bitti |
 | 6 | Yazı: Arapça, emoji, web fontu, doğru satır kırma | ENG-05 | Şart | 5 | Sürüyor |
 | 7 | Formlar: giriş alanı, seçim, dosya, gönderme | ENG-08 | Şart | 5 | Bekliyor |
 | 8 | Yer imi, geçmiş, oturum, sayfada bul, veri silme, sekme işlemleri | COR-01…03, COR-05, COR-10, TAB-01, TAB-11, TAB-13, TAB-15 | Şart | 4 | Bitti (eksik: geçmişte konu kümeleri, sekmeyi sessize alma, çubuktaki yer imlerini sürükleme) |
-| 9 | Adres çubuğu önerileri, arama motorları, site bilgisi | OMN-01…03, OMN-07 | Şart | 8 | Bekliyor |
+| 9 | Adres çubuğu önerileri, arama motorları, site bilgisi | OMN-01…03, OMN-07 | Şart | 8 | Bitti (eksik: Qwant ve elle eklenen motorlarda arama önerisi, listelerde sayfa başına ayrı simge, sayfa tümüyle diskten geldiyse sertifika bilgisi) |
 | 10 | Kalkan düğmesi ve paneli, liste güncelleme, HTTPS, çerez denetimi | SHD-02…03, SHD-10…12, SHD-25…26 | Şart | 3, 5 | Bekliyor |
-| 11 | Yeni sekme sayfası: çizimler, saat, istatistik, sık siteler | NTP-01…03 | Önemli | 4, 10 | Büyük bölümü bitti (eksik: kendi resmini seçme, renk seçimi, elle site ekleme, site simgeleri) |
+| 11 | Yeni sekme sayfası: çizimler, saat, istatistik, sık siteler | NTP-01…03 | Önemli | 4, 10 | Büyük bölümü bitti (eksik: kendi resmini seçme, renk seçimi, elle site ekleme) |
 | 12 | Sayfaları yetkisiz ayrı süreçte çalıştırma | ENG-20 | Şart | 5 | Bitti (eksik: ağ hâlâ ana süreçte; [GUVENLIK.md](GUVENLIK.md)) |
 | 13 | Uyumluluk testleri ve RAM ölçümü, her sürümde | ENG-21 | Şart | 5 | Bekliyor |
 
