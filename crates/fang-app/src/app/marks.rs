@@ -672,13 +672,18 @@ impl App {
         match &mut self.inner {
             Some(Inner::History(page)) => Some(&mut page.search),
             Some(Inner::Bookmarks(page)) => Some(&mut page.search),
-            _ => None,
+            Some(Inner::Settings(page)) => Some(&mut page.search),
+            Some(Inner::Start(page)) => Some(&mut page.search),
+            None => None,
         }
     }
 
     pub fn search_changed(&mut self) {
         self.tabs.current_mut().scroll = 0.0;
-        self.refresh_inner();
+        // The new tab page does not depend on its search text.
+        if !matches!(self.inner, Some(Inner::Start(_))) {
+            self.refresh_inner();
+        }
     }
 }
 

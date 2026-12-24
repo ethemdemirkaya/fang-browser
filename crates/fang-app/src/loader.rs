@@ -117,6 +117,15 @@ impl Loader {
         &SHARED
     }
 
+    pub fn set_shields(&self, settings: fang_shields::Settings) {
+        self.shields.set_settings(settings);
+    }
+
+    /// Ads and trackers that were blocked since the start.
+    pub fn blocked(&self) -> u64 {
+        self.shields.blocked()
+    }
+
     /// Loads a page. `from` is the page with the link, if there was one. `watch` sees the
     /// page while it arrives, and must be quick.
     pub fn page(

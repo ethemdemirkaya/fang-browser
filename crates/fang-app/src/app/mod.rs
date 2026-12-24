@@ -8,6 +8,7 @@ mod input;
 mod marks;
 mod options;
 mod popup;
+mod start;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -30,7 +31,10 @@ use history::HistoryPage;
 pub use input::Button;
 use input::{Drag, Over};
 use marks::{Editor, MarksPage};
+use options::{Chapter, SettingsPage};
 use popup::Popup;
+use start::{Drawing, StartPage};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -78,6 +82,15 @@ pub enum Action {
     MatchCase,
     CloseFind,
     Show(Place),
+    ShowSettings(Chapter),
+    Chapter(Chapter),
+    /// Opens a site from the new tab page.
+    OpenSite(usize),
+    OpenSiteInTab(usize),
+    HideSite(usize),
+    StartSearch,
+    /// Shows where the program comes from.
+    OpenSource,
     /// Adds the page to the bookmarks, or edits its bookmark.
     Bookmark,
     ToggleBar,
@@ -145,16 +158,19 @@ enum Overlay {
 enum Inner {
     History(HistoryPage),
     Bookmarks(MarksPage),
-    Settings,
+    Settings(SettingsPage),
+    /// The page of an empty tab, which has no address.
+    Start(StartPage),
 }
 
 impl Inner {
-    fn place(&self) -> Place {
-        match self {
+    fn place(&self) -> Option<Place> {
+        Some(match self {
             Self::History(_) => Place::History,
             Self::Bookmarks(_) => Place::Bookmarks,
-            Self::Settings => Place::Settings,
-        }
+            Self::Settings(_) => Place::Settings,
+            Self::Start(_) => return None,
+        })
     }
 }
 
@@ -189,6 +205,11 @@ pub struct App {
     tabs: Tabs,
     requests: u64,
     settings: Settings,
+    /// Requests that were blocked before this start, and how many of them are saved.
+    blocked: u64,
+    blocked_saved: u64,
+    drawing: RefCell<Drawing>,
+    next_drawing: usize,
     /// Zoom in percent by host.
     zooms: HashMap<String, u32>,
     bar: Vec<Bookmark>,
@@ -214,6 +235,8 @@ pub struct App {
     /// Shows tabs and toolbar over a full screen page.
     reveal: bool,
     save_at: Option<Instant>,
+    /// When the clock of the new tab page changes.
+    minute: Option<Instant>,
     expired: Instant,
     started: Instant,
     recovering: bool,
@@ -248,6 +271,7 @@ impl App {
             last,
             crashes_again,
             trouble,
+            blocked,
             ..
         } = profile;
         let bounds = last.windows.first().map(|window| Bounds {
@@ -287,6 +311,11 @@ impl App {
             tabs,
             requests: 0,
             settings,
+            blocked: blocked as u64,
+            blocked_saved: blocked as u64,
+            drawing: RefCell::default(),
+            // Not the same one after every start.
+            next_drawing: now().rem_euclid(997) as usize,
             zooms,
             bar: Vec::new(),
             has_other: false,
@@ -306,6 +335,7 @@ impl App {
             full_screen: false,
             reveal: false,
             save_at: None,
+            minute: None,
             expired: Instant::now(),
             started: Instant::now(),
             recovering: last.crashed,
@@ -317,6 +347,7 @@ impl App {
         if let Some(trouble) = trouble {
             app.trouble(&trouble);
         }
+        Loader::shared().set_shields(settings.shields());
         app.worker.run(|store| store.expire_history(now()));
         app.marks_changed();
         if load {
@@ -430,17 +461,22 @@ impl App {
 
     /// When [`Self::tick`] has something to do. `None` while nothing changes.
     pub fn next_tick(&self) -> Option<Instant> {
-        self.save_at
+        self.save_at.into_iter().chain(self.next_minute()).min()
     }
 
     pub fn tick(&mut self) {
         if self.save_at.is_some_and(|at| at <= Instant::now()) {
             self.save();
         }
+        if self.minute.is_some_and(|at| at <= Instant::now()) {
+            self.redraw();
+        }
+        self.minute = self.next_minute();
     }
 
     fn save(&mut self) {
         self.save_at = None;
+        self.save_blocked();
         let mut windows = vec![self.session(true)];
         windows.extend_from_slice(&self.offer);
         // The restored tab works, so it was not the cause of the crash.
@@ -453,6 +489,16 @@ impl App {
             store.save_cookies(Loader::shared().cookies())?;
             store.save_session(&windows)
         });
+    }
+
+    /// Adds what the shields blocked to the number from earlier sessions.
+    fn save_blocked(&mut self) {
+        let blocked = self.blocked + Loader::shared().blocked();
+        if blocked != self.blocked_saved {
+            self.blocked_saved = blocked;
+            self.worker
+                .run(move |store| store.set_setting(&keys::BLOCKED, &(blocked as i64)));
+        }
     }
 
     fn session(&self, with_tabs: bool) -> fang_store::Window {
@@ -481,6 +527,7 @@ impl App {
 
     /// Saves everything before the program ends.
     pub fn finish(&mut self) {
+        self.save_blocked();
         let clear = self.settings.clear_on_exit;
         let window = self.session(self.settings.restore && !clear);
         self.worker.run(move |store| {
@@ -698,13 +745,28 @@ impl App {
         if self.tabs.current().is_waiting() {
             return self.load(self.tabs.active(), None, Reload::Nothing);
         }
-        let place = self.tabs.current().url().and_then(Place::of);
-        if place != self.inner.as_ref().map(Inner::place) {
-            self.inner = place.map(|place| match place {
-                Place::History => Inner::History(HistoryPage::default()),
-                Place::Bookmarks => Inner::Bookmarks(MarksPage::default()),
-                Place::Settings => Inner::Settings,
+        let url = self.tabs.current().url();
+        // Nothing for a web page, and no place for an empty tab.
+        let wanted = match url {
+            Some(url) => Place::of(url).map(Some),
+            None => Some(None),
+        };
+        if wanted != self.inner.as_ref().map(Inner::place) {
+            self.inner = wanted.map(|place| match place {
+                Some(Place::History) => Inner::History(HistoryPage::default()),
+                Some(Place::Bookmarks) => Inner::Bookmarks(MarksPage::default()),
+                Some(Place::Settings) => Inner::Settings(SettingsPage::default()),
+                None => Inner::Start(StartPage::default()),
             });
+            if matches!(self.inner, Some(Inner::Start(_))) {
+                let next = &mut self.next_drawing;
+                self.tabs.current_mut().drawing.get_or_insert_with(|| {
+                    *next += 1;
+                    *next
+                });
+            } else {
+                self.drawing.take();
+            }
             self.tabs.current_mut().page = None;
             self.tabs.current_mut().scroll = 0.0;
             self.refresh_inner();
@@ -867,6 +929,9 @@ impl App {
 
     fn set(&mut self, settings: Settings) {
         let old = std::mem::replace(&mut self.settings, settings);
+        if settings.shields() != old.shields() {
+            Loader::shared().set_shields(settings.shields());
+        }
         self.worker.run(move |store| {
             settings.write(old, store)?;
             if settings.history_days != old.history_days {
@@ -926,6 +991,16 @@ impl App {
             Action::MatchCase => self.toggle_match_case(),
             Action::CloseFind => self.close_find(),
             Action::Show(place) => self.show(place),
+            Action::ShowSettings(chapter) => {
+                self.show(Place::Settings);
+                self.show_chapter(chapter);
+            }
+            Action::Chapter(chapter) => self.show_chapter(chapter),
+            Action::OpenSite(index) => self.open_site(index, false),
+            Action::OpenSiteInTab(index) => self.open_site(index, true),
+            Action::HideSite(index) => self.hide_site(index),
+            Action::StartSearch => self.start_search(),
+            Action::OpenSource => self.open_source(),
             Action::Bookmark => self.bookmark_page(),
             Action::ToggleBar => {
                 let bar = match self.settings.bar {
@@ -1042,8 +1117,18 @@ impl App {
         match &self.inner {
             Some(Inner::History(_)) => self.read_history(),
             Some(Inner::Bookmarks(_)) => self.read_marks(),
-            Some(Inner::Settings) | None => {}
+            Some(Inner::Start(_)) => self.read_start(),
+            Some(Inner::Settings(_)) | None => {}
         }
+    }
+
+    fn show_chapter(&mut self, chapter: Chapter) {
+        if let Some(Inner::Settings(page)) = &mut self.inner {
+            page.chapter = chapter;
+            page.search.set("");
+        }
+        self.focus = Focus::Page;
+        self.scroll_to(0.0);
     }
 
     /// The button or bookmark under the toolbar that a menu belongs to.

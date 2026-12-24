@@ -5,9 +5,11 @@
 //! `--profile-dir folder` in front of them keeps bookmarks, history and settings there.
 
 mod app;
+mod backdrop;
 mod find;
 mod instance;
 mod loader;
+mod memory;
 mod page;
 mod pictures;
 mod place;

@@ -13,7 +13,9 @@ pub use draw::{address_offset, draw};
 use fang_layout::Rect;
 use fang_text::Fonts;
 pub use field::{Move, TextField};
-pub use panel::{Button, Element, Look, Type, draw_panel, field_offset, hit_panel, text_width};
+pub use panel::{
+    Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, text_width,
+};
 
 pub const STRIP_HEIGHT: f32 = 40.0;
 pub const TOOLBAR_HEIGHT: f32 = 40.0;

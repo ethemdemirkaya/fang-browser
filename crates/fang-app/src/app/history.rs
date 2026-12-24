@@ -53,15 +53,21 @@ impl HistoryPage {
 /// "Today", "Yesterday" or the date, for a local time.
 fn day_name(time: Time, now: Time, text: &Strings) -> String {
     let (day, today) = (time.div_euclid(DAY), now.div_euclid(DAY));
-    let (year, month, date) = civil(day);
-    // 1 January 1970 was a Thursday.
-    let weekday = text.weekdays[(day + 3).rem_euclid(7) as usize];
-    let date = (text.date)(date, text.months[month as usize - 1], year, weekday);
+    let date = date(time, text);
     match today - day {
         0 => format!("{} - {date}", text.today),
         1 => format!("{} - {date}", text.yesterday),
         _ => date,
     }
+}
+
+/// The date of a local time, as people write it.
+pub fn date(time: Time, text: &Strings) -> String {
+    let day = time.div_euclid(DAY);
+    let (year, month, date) = civil(day);
+    // 1 January 1970 was a Thursday.
+    let weekday = text.weekdays[(day + 3).rem_euclid(7) as usize];
+    (text.date)(date, text.months[month as usize - 1], year, weekday)
 }
 
 /// Year, month and day for a number of days since 1970.

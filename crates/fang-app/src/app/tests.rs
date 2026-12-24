@@ -942,3 +942,138 @@ fn keeps_the_place_while_a_page_arrives() {
     browser.settle();
     assert_eq!(browser.app.tabs.current().scroll, 0.0);
 }
+
+#[test]
+fn an_empty_tab_shows_the_sites_that_are_used_most() {
+    let dir = TempDir::new();
+    let sites = [("news", 9), ("wiki", 5), ("shop", 3), ("mail", 2)];
+    let mut saved = store(&dir);
+    for (name, visits) in sites {
+        for _ in 0..visits {
+            let url = format!("https://www.{name}.test/a");
+            saved
+                .add_visit(&url, &format!("{name} sayfası"), now(), false)
+                .unwrap();
+        }
+    }
+    drop(saved);
+    let mut browser = Browser::start(dir.path(), None);
+    let tiles = |browser: &Browser| -> Vec<String> {
+        let elements = browser.app.inner_elements();
+        let labels = elements.iter().filter_map(|element| match &element.look {
+            Look::Tile { label, .. } => Some(label.to_string()),
+            _ => None,
+        });
+        labels.collect()
+    };
+    assert_eq!(tiles(&browser)[0], "news sayfası");
+    assert_eq!(tiles(&browser).len(), 4);
+    for number in 0..crate::backdrop::COUNT {
+        let backdrop = crate::profile::Backdrop::One(number);
+        browser.app.act(Action::Set(Settings {
+            backdrop,
+            ..browser.app.settings
+        }));
+        browser.settle();
+        browser.picture(&format!("start-{number}.png"));
+    }
+    // Removing a site, with the cross that shows up under the mouse.
+    let place = |browser: &Browser, wanted: Action| {
+        let elements = browser.app.inner_elements();
+        let found = elements
+            .iter()
+            .find(|element| element.action == Some(wanted));
+        found.map(|element| {
+            (
+                element.area.x + 5.0,
+                element.area.y + 12.0 + browser.app.top(),
+            )
+        })
+    };
+    assert_eq!(place(&browser, Action::HideSite(1)), None);
+    let (x, y) = place(&browser, Action::OpenSite(1)).unwrap();
+    browser.app.mouse_moved(x, y);
+    browser.picture("start-hover.png");
+    let cross = place(&browser, Action::HideSite(1)).unwrap();
+    browser.click(cross, Button::Left);
+    assert_eq!(
+        tiles(&browser),
+        ["news sayfası", "shop sayfası", "mail sayfası"]
+    );
+    browser.close();
+    let browser = Browser::start(dir.path(), None);
+    assert_eq!(tiles(&browser).len(), 3, "a removed site stays away");
+}
+
+#[test]
+fn searches_from_the_new_tab_page() {
+    let (dir, site) = (TempDir::new(), site());
+    let mut browser = Browser::start(dir.path(), None);
+    let field = browser.app.inner_elements().iter().find_map(|element| {
+        let field = element.action == Some(Action::Focus(Focus::Search));
+        field.then_some((element.area.x + 50.0, element.area.y + 20.0))
+    });
+    let (x, y) = field.unwrap();
+    browser.click((x, y + browser.app.top()), Button::Left);
+    browser.type_text(&format!("{site}/x"));
+    browser.picture("start-search.png");
+    browser.press(ModifiersState::empty(), "Enter");
+    assert_eq!(browser.address(), format!("{site}/x"));
+    assert!(browser.app.inner.is_none());
+    assert!(
+        browser.app.drawing.borrow().flat_size() == (0, 0),
+        "no memory for the drawing"
+    );
+}
+
+#[test]
+fn small_windows_show_what_fits() {
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), None);
+    for size in [(400.0, 200.0), (500.0, 700.0), (1900.0, 1000.0)] {
+        browser.app.resized(size);
+        browser.go("fang://settings");
+        for chapter in ["Look", "Start", "About"] {
+            browser.app.act(Action::Chapter(match chapter {
+                "Look" => Chapter::Look,
+                "Start" => Chapter::Start,
+                _ => Chapter::About,
+            }));
+            browser.picture(&format!("settings-{}-{chapter}.png", size.0));
+        }
+        browser.press(CTRL, "t");
+        browser.picture(&format!("start-{}.png", size.0));
+        let view = browser.app.viewport();
+        for element in browser.app.inner_elements() {
+            let area = element.area;
+            assert!(
+                area.x >= 0.0 && area.x + area.width <= view.width + 1.0,
+                "{size:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_have_chapters_and_a_search() {
+    let (text, dir) = (strings(), TempDir::new());
+    let mut browser = Browser::start(dir.path(), None);
+    browser.go("fang://settings");
+    assert!(browser.find(text.restore_tabs).is_some());
+    assert!(browser.find(text.show_clock).is_none());
+    browser.app.act(Action::Chapter(Chapter::Shields));
+    browser.picture("settings-shields.png");
+    browser.app.act(Action::Chapter(Chapter::Privacy));
+    browser.picture("settings-privacy.png");
+    browser.app.act(Action::Focus(Focus::Search));
+    browser.type_text("SAAT");
+    let turkish = text.show_clock == "Saati göster";
+    assert_eq!(browser.find(text.show_clock).is_some(), turkish);
+    browser.app.act(Action::Chapter(Chapter::Start));
+    assert!(browser.find(text.show_clock).is_some());
+    browser.click_on(text.show_clock);
+    assert!(!browser.app.settings.clock);
+    browser.close();
+    let browser = Browser::start(dir.path(), None);
+    assert!(!browser.app.settings.clock, "the change is saved");
+}

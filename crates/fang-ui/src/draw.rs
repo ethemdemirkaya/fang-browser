@@ -85,8 +85,13 @@ impl Pen<'_, '_> {
             .text(self.fonts, x * s, baseline * s, text, font, color);
     }
 
+    pub fn flat(&mut self, flat: &fang_paint::Flat, (x, y): (f32, f32)) {
+        let place = |at: f32| (at * self.scale).round() as i32;
+        self.canvas.flat(flat, place(x), place(y));
+    }
+
     /// Draws an icon in a square of `size`.
-    fn icon(&mut self, icon: Icon, (x, y): (f32, f32), size: f32, color: Color) {
+    pub fn icon(&mut self, icon: Icon, (x, y): (f32, f32), size: f32, color: Color) {
         let s = self.scale;
         self.canvas
             .outlines(icon, (x * s, y * s), size * s / icons::SIZE, color);

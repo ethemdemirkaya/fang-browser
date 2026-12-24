@@ -6,9 +6,13 @@ use crate::icons::Icon;
 use crate::{TextField, rect};
 use fang_css::{Color, Family};
 use fang_layout::Rect;
-use fang_paint::Canvas;
+use fang_paint::{Canvas, Flat};
 use fang_text::{Font, Fonts};
 use std::borrow::Cow;
+use std::rc::Rc;
+
+/// Background of [`Look::Card`], for pictures that lie on one.
+pub const CARD: Color = Color::rgb(0x1f1f23);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -18,6 +22,8 @@ pub enum Type {
     Heading,
     /// Name of a page or dialog.
     Title,
+    Number,
+    Clock,
 }
 
 impl Type {
@@ -27,6 +33,8 @@ impl Type {
             Self::Normal => (14.0, false),
             Self::Heading => (14.0, true),
             Self::Title => (20.0, true),
+            Self::Number => (26.0, true),
+            Self::Clock => (52.0, false),
         };
         Font {
             family: Family::Sans,
@@ -56,16 +64,47 @@ pub enum Look<'a> {
     /// Plain background, which also stops clicks.
     Ground(Color),
     Line,
+    /// Background of rows that belong together.
+    Card,
+    /// Rounded, and lets something of what is behind it through.
+    Shade(Color),
     /// Lights up under the mouse.
     Row,
+    /// Nothing to see. Keeps the place of something that comes and goes.
+    Blank,
     Text {
         text: Cow<'a, str>,
         kind: Type,
         dim: bool,
     },
+    /// Text in a color of its own.
+    Colored {
+        text: Cow<'a, str>,
+        kind: Type,
+        color: Color,
+    },
     Button {
         label: Cow<'a, str>,
         kind: Button,
+    },
+    /// Shows whether something is on.
+    Switch(bool),
+    /// A chapter in a list of chapters.
+    Chapter {
+        icon: Icon,
+        label: Cow<'a, str>,
+        chosen: bool,
+    },
+    /// A site: a letter on a square, with a name below.
+    Tile {
+        letter: char,
+        color: Color,
+        label: Cow<'a, str>,
+    },
+    /// A picture in its own size at the left upper corner of the area.
+    Picture {
+        flat: Rc<Flat>,
+        chosen: bool,
     },
     /// An icon, turned clockwise by a number of quarters.
     Icon(Icon, u8),
@@ -148,6 +187,61 @@ fn draw_element<A>(element: &Element<A>, hover: bool, pen: &mut Pen) {
             if hover {
                 pen.rounded(area, 6.0, HOVER);
             }
+        }
+        Look::Card => pen.rounded(area, 10.0, CARD),
+        Look::Blank => {}
+        Look::Shade(color) => pen.rounded(area, 10.0, *color),
+        Look::Colored { text, kind, color } => label(pen, x, text, *kind, area.width, *color),
+        Look::Switch(on) => {
+            let track = rect(x, middle - 10.0, 36.0, 20.0);
+            let color = if *on { ACCENT } else { Color::rgb(0x55555a) };
+            pen.rounded(track, 10.0, color);
+            let left = if *on { x + 19.0 } else { x + 3.0 };
+            pen.rounded(rect(left, middle - 7.0, 14.0, 14.0), 7.0, ICON);
+        }
+        Look::Chapter {
+            icon,
+            label: text,
+            chosen,
+        } => {
+            if *chosen {
+                pen.rounded(area, 8.0, CARD);
+                pen.rounded(rect(x, middle - 9.0, 3.0, 18.0), 1.5, ACCENT);
+            } else if hover {
+                pen.rounded(area, 8.0, HOVER);
+            }
+            let color = if *chosen { TEXT } else { DIM };
+            pen.icon(icon, (x + 24.0, middle), 16.0, color);
+            if area.width > 60.0 {
+                label(pen, x + 44.0, text, Type::Normal, area.width - 52.0, color);
+            }
+        }
+        Look::Tile {
+            letter,
+            color,
+            label: text,
+        } => {
+            if hover {
+                pen.rounded(area, 10.0, HOVER);
+            }
+            let square = rect(x + (area.width - 48.0) / 2.0, area.y + 10.0, 48.0, 48.0);
+            pen.rounded(square, 14.0, *color);
+            let font = Type::Number.font();
+            let letter = letter.to_string();
+            let left = x + (area.width - pen.fonts.width(font, &letter)) / 2.0;
+            pen.text(left, area.y + 43.0, &letter, font, ICON);
+            let font = Type::Small.font();
+            let text = fit(pen.fonts, font, text, area.width - 10.0);
+            let left = x + (area.width - pen.fonts.width(font, &text)) / 2.0;
+            pen.text(left, area.y + 77.0, &text, font, TEXT);
+        }
+        Look::Picture { flat, chosen } => {
+            if *chosen || hover {
+                let color = if *chosen { ACCENT } else { DIM };
+                let edge = rect(x - 3.0, area.y - 3.0, area.width + 6.0, area.height + 6.0);
+                pen.rounded(edge, 5.0, color);
+            }
+            pen.flat(flat, (x, area.y));
         }
         Look::Text { text, kind, dim } => {
             let color = if *dim { DIM } else { TEXT };
@@ -271,7 +365,19 @@ mod tests {
                     label: "x".repeat(200).into(),
                     kind: Button::Primary,
                 },
+                Look::Card,
+                Look::Switch(true),
                 Look::Icon(icons::BACK, 1),
+                Look::Chapter {
+                    icon: icons::LOCK,
+                    label: "x".repeat(200).into(),
+                    chosen: true,
+                },
+                Look::Colored {
+                    text: "x".repeat(200).into(),
+                    kind: Type::Normal,
+                    color: Color::WHITE,
+                },
                 Look::Check {
                     label: "a".into(),
                     on: true,

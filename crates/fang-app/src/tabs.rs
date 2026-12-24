@@ -52,6 +52,8 @@ pub struct Tab {
     /// Where to scroll as soon as enough of the page has arrived.
     pub target: Option<f32>,
     pub pinned: bool,
+    /// Which drawing an empty tab shows, if they take turns.
+    pub drawing: Option<usize>,
     /// Title from the last time, until the page is loaded.
     old_title: Box<str>,
     /// Counts up each time a tab is shown.

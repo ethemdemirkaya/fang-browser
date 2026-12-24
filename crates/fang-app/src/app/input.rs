@@ -358,6 +358,7 @@ impl App {
         }
         let action = match action {
             Action::OpenMark(id) if new_tab => Action::OpenMarkInTab(id),
+            Action::OpenSite(index) if new_tab => Action::OpenSiteInTab(index),
             Action::OpenVisit(id) if new_tab => Action::OpenVisitInTab(id),
             action => action,
         };
@@ -769,6 +770,7 @@ impl App {
                 }
             }
             Focus::Find => self.find_next(!shift),
+            Focus::Search => self.start_search(),
             _ => {}
         }
     }

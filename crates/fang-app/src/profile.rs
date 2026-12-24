@@ -2,6 +2,7 @@
 //! history never holds up the interface.
 
 use crate::app::{App, Event, SendEvent};
+use fang_shields::Blocking;
 use fang_store::{Clear, Cookie, Error, Key, LastSession, Result, Store, Value, keys, now};
 use std::collections::HashMap;
 use std::path::Path;
@@ -32,6 +33,49 @@ pub enum BarMode {
     Never,
 }
 
+/// Background of the new tab page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    /// Another drawing for every new tab.
+    Rotate,
+    Plain,
+    One(usize),
+}
+
+impl Backdrop {
+    fn parse(text: &str) -> Self {
+        match text.parse() {
+            Ok(number) if number < crate::backdrop::COUNT => Self::One(number),
+            _ if text == "plain" => Self::Plain,
+            _ => Self::Rotate,
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Rotate => "rotate".into(),
+            Self::Plain => "plain".into(),
+            Self::One(number) => number.to_string(),
+        }
+    }
+}
+
+fn blocking(text: &str) -> Blocking {
+    match text {
+        "off" => Blocking::Off,
+        "aggressive" => Blocking::Aggressive,
+        _ => Blocking::Standard,
+    }
+}
+
+fn blocking_name(blocking: Blocking) -> String {
+    match blocking {
+        Blocking::Off => "off".into(),
+        Blocking::Standard => "standard".into(),
+        Blocking::Aggressive => "aggressive".into(),
+    }
+}
+
 /// The settings that the interface needs all the time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -43,6 +87,14 @@ pub struct Settings {
     pub last_tab_closes: bool,
     /// In percent.
     pub zoom: u32,
+    pub backdrop: Backdrop,
+    pub clock: bool,
+    pub sites: bool,
+    pub numbers: bool,
+    pub blocking: Blocking,
+    pub upgrade_https: bool,
+    pub strip_tracking: bool,
+    pub debounce: bool,
 }
 
 impl Settings {
@@ -59,7 +111,24 @@ impl Settings {
             warn_close: store.setting(&keys::WARN_CLOSE)?,
             last_tab_closes: store.setting(&keys::LAST_TAB_CLOSES)?,
             zoom: store.setting(&keys::ZOOM)?.clamp(25, 500) as u32,
+            backdrop: Backdrop::parse(&store.setting(&keys::START_PICTURE)?),
+            clock: store.setting(&keys::START_CLOCK)?,
+            sites: store.setting(&keys::START_SITES)?,
+            numbers: store.setting(&keys::START_NUMBERS)?,
+            blocking: blocking(&store.setting(&keys::BLOCKING)?),
+            upgrade_https: store.setting(&keys::UPGRADE_HTTPS)?,
+            strip_tracking: store.setting(&keys::STRIP_TRACKING)?,
+            debounce: store.setting(&keys::DEBOUNCE)?,
         })
+    }
+
+    pub fn shields(self) -> fang_shields::Settings {
+        fang_shields::Settings {
+            blocking: self.blocking,
+            upgrade_https: self.upgrade_https,
+            strip_tracking: self.strip_tracking,
+            debounce: self.debounce,
+        }
     }
 
     /// Writes what is different from `old`, so that untouched settings keep their default.
@@ -101,7 +170,35 @@ impl Settings {
             old.last_tab_closes,
             self.last_tab_closes,
         )?;
-        put(store, &keys::ZOOM, old.zoom.into(), self.zoom.into())
+        put(store, &keys::ZOOM, old.zoom.into(), self.zoom.into())?;
+        put(
+            store,
+            &keys::START_PICTURE,
+            old.backdrop.name(),
+            self.backdrop.name(),
+        )?;
+        put(
+            store,
+            &keys::BLOCKING,
+            blocking_name(old.blocking),
+            blocking_name(self.blocking),
+        )?;
+        let switches = [
+            (&keys::START_CLOCK, old.clock, self.clock),
+            (&keys::START_SITES, old.sites, self.sites),
+            (&keys::START_NUMBERS, old.numbers, self.numbers),
+            (&keys::UPGRADE_HTTPS, old.upgrade_https, self.upgrade_https),
+            (
+                &keys::STRIP_TRACKING,
+                old.strip_tracking,
+                self.strip_tracking,
+            ),
+            (&keys::DEBOUNCE, old.debounce, self.debounce),
+        ];
+        for (key, old, new) in switches {
+            put(store, key, old, new)?;
+        }
+        Ok(())
     }
 }
 
@@ -113,6 +210,8 @@ pub struct Profile {
     pub zooms: HashMap<String, u32>,
     pub last: LastSession,
     pub cookies: Vec<Cookie>,
+    /// Requests that were blocked in all earlier sessions.
+    pub blocked: i64,
     /// The tabs of the last time crashed Fang twice in a row.
     pub crashes_again: bool,
     pub trouble: Option<Trouble>,
@@ -168,6 +267,7 @@ impl Profile {
         }
         Ok(Self {
             cookies: store.cookies()?,
+            blocked: store.setting(&keys::BLOCKED)?,
             settings,
             zooms,
             last,
@@ -245,6 +345,13 @@ impl Worker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// The files must be closed when the program or a test goes on.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 

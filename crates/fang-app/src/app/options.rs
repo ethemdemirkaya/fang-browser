@@ -1,155 +1,507 @@
-//! The page with the settings. It only has what works.
+//! The page with the settings: chapters at the left, and cards with rows at the right.
+//! It only has what works.
 
-use super::view::{Panel, rect};
-use super::{Action, App};
-use crate::profile::{BarMode, Settings};
+use super::view::{GROUND, Panel, rect};
+use super::{Action, App, Focus};
+use crate::backdrop;
+use crate::profile::{Backdrop, BarMode, Settings};
 use crate::strings::strings;
 use crate::tabs::zoom_step;
-use fang_ui::{Button, Type};
+use fang_paint::Flat;
+use fang_shields::Blocking;
+use fang_store::fold;
+use fang_ui::{Button, CARD, Look, TextField, Type, icons, text_width};
+use std::cell::RefCell;
+use std::rc::Rc;
 
-const ROW: f32 = 46.0;
-const GROUP: f32 = 48.0;
-const TOP: f32 = 64.0;
-pub const SETTINGS_HEIGHT: f32 = TOP + 4.0 * GROUP + 8.0 * ROW + 40.0;
+const HEADER: f32 = 76.0;
+const ROW: f32 = 60.0;
+const CHAPTER_ROW: f32 = 44.0;
+const GAP: f32 = 24.0;
+/// Width of everything together, if there is room.
+const WIDTH: f32 = 1000.0;
+/// Size of a small background picture.
+const PICTURE: (f32, f32) = (136.0, 76.0);
+const PICTURE_GAP: f32 = 12.0;
+const LOGO: f32 = 56.0;
+const SOURCE: &str = "https://github.com/ethemdemirkaya/fang-browser";
 
-/// Puts rows below each other.
-struct List<'a, 'b> {
-    app: &'a App,
-    panel: &'b mut Panel<'a>,
-    x: f32,
-    width: f32,
-    y: f32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Chapter {
+    #[default]
+    Tabs,
+    Look,
+    Start,
+    Shields,
+    Privacy,
+    About,
 }
 
-impl List<'_, '_> {
-    fn group(&mut self, name: &'static str) {
-        let area = rect(self.x, self.y + 12.0, self.width, GROUP - 12.0);
-        self.panel.text(area, name, Type::Heading);
-        self.y += GROUP;
-    }
+impl Chapter {
+    const ALL: [Self; 6] = [
+        Self::Tabs,
+        Self::Look,
+        Self::Start,
+        Self::Shields,
+        Self::Privacy,
+        Self::About,
+    ];
 
-    fn check(&mut self, label: &'static str, on: bool, change: Settings) {
-        let area = rect(self.x + 12.0, self.y, self.width - 24.0, ROW - 8.0);
-        self.panel.check(area, label, on, Action::Set(change));
-        self.y += ROW;
-    }
-
-    /// A row of buttons of which one is chosen.
-    fn choice(&mut self, label: &'static str, choices: &[(&'static str, Settings)]) {
-        let text = rect(self.x + 12.0, self.y, self.width - 24.0, ROW - 8.0);
-        self.panel.text(text, label, Type::Normal);
-        let mut end = self.x + self.width - 12.0;
-        for (label, change) in choices.iter().rev() {
-            let width = self.app.button_width(label);
-            let kind = if *change == self.app.settings {
-                Button::Chosen
-            } else {
-                Button::Plain
-            };
-            let area = rect(end - width, self.y + 4.0, width, 30.0);
-            self.panel.button(area, *label, kind, Action::Set(*change));
-            end -= width + 6.0;
+    fn name(self) -> &'static str {
+        let text = strings();
+        match self {
+            Self::Tabs => text.tabs,
+            Self::Look => text.appearance,
+            Self::Start => text.start_page,
+            Self::Shields => text.shields,
+            Self::Privacy => text.privacy,
+            Self::About => text.about,
         }
-        self.y += ROW;
     }
+
+    fn icon(self) -> icons::Icon {
+        match self {
+            Self::Tabs => icons::HOME,
+            Self::Look => icons::SIDEBAR,
+            Self::Start => icons::PLUS,
+            Self::Shields => icons::SHIELD,
+            Self::Privacy => icons::LOCK,
+            Self::About => icons::GLOBE,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsPage {
+    pub chapter: Chapter,
+    pub search: TextField,
+    /// Small pictures in the size they are shown in.
+    pictures: RefCell<Vec<(usize, Rc<Flat>)>>,
+}
+
+/// Number of the logo in [`SettingsPage::pictures`].
+const LOGO_NUMBER: usize = usize::MAX;
+
+impl SettingsPage {
+    fn picture(&self, number: usize, scale: f32) -> Rc<Flat> {
+        let pixels = |length: f32| (length * scale).round() as usize;
+        let (width, height) = match number {
+            LOGO_NUMBER => (pixels(LOGO), pixels(LOGO)),
+            _ => (pixels(PICTURE.0), pixels(PICTURE.1)),
+        };
+        let mut pictures = self.pictures.borrow_mut();
+        let same = |(other, flat): &&(usize, Rc<Flat>)| *other == number && flat.size().0 == width;
+        if let Some((_, flat)) = pictures.iter().find(same) {
+            return flat.clone();
+        }
+        let flat = Rc::new(match number {
+            LOGO_NUMBER => backdrop::logo(width, CARD),
+            _ => backdrop::background(number, width, height),
+        });
+        pictures.retain(|(other, _)| *other != number);
+        pictures.push((number, flat.clone()));
+        flat
+    }
+}
+
+/// One thing that can be set.
+struct Row {
+    chapter: Chapter,
+    label: &'static str,
+    /// A sentence below the label.
+    detail: &'static str,
+    control: Control,
+}
+
+enum Control {
+    Switch(bool, Settings),
+    /// Buttons of which one is chosen.
+    Choice(Vec<(&'static str, Settings)>),
+    Zoom,
+    Button(&'static str, Action),
+    Backdrops,
+    Fact(String),
+    /// Logo, name and version.
+    Name,
 }
 
 impl App {
-    pub fn settings_panel<'a>(&'a self, panel: &mut Panel<'a>) {
+    fn rows(&self) -> Vec<Row> {
         let text = strings();
         let now = self.settings;
-        let (x, width) = self.column();
-        let y = TOP - self.tabs.current().scroll;
-        panel.text(rect(x, y - 44.0, width, 32.0), text.settings, Type::Title);
-        let mut list = List {
-            app: self,
-            panel,
-            x,
-            width,
-            y,
+        let mut rows = Vec::new();
+        let mut chapter = Chapter::Tabs;
+        let mut add = |chapter, label, detail, control| {
+            rows.push(Row {
+                chapter,
+                label,
+                detail,
+                control,
+            });
         };
-        list.group(text.on_start);
-        let change = Settings {
-            restore: !now.restore,
-            ..now
-        };
-        list.check(text.restore_tabs, now.restore, change);
-        if now.clear_on_exit {
-            let area = rect(x + 38.0, list.y - 18.0, width - 50.0, 16.0);
-            list.panel.dim(area, text.restore_tabs_off);
+        macro_rules! switch {
+            ($field:ident, $label:expr, $detail:expr) => {
+                let change = Settings {
+                    $field: !now.$field,
+                    ..now
+                };
+                add(
+                    chapter,
+                    $label,
+                    $detail,
+                    Control::Switch(now.$field, change),
+                );
+            };
+        }
+        macro_rules! choice {
+            ($field:ident, $label:expr, $detail:expr, $($name:expr => $value:expr),+) => {
+                let choices = vec![$(($name, Settings { $field: $value, ..now })),+];
+                add(chapter, $label, $detail, Control::Choice(choices));
+            };
         }
 
-        list.group(text.tabs);
-        let change = Settings {
-            warn_close: !now.warn_close,
-            ..now
+        let restore_off = if now.clear_on_exit {
+            text.restore_tabs_off
+        } else {
+            ""
         };
-        list.check(text.warn_close, now.warn_close, change);
-        let last_tab = |last_tab_closes| Settings {
-            last_tab_closes,
-            ..now
-        };
-        list.choice(
-            text.last_tab,
-            &[
-                (text.last_tab_window, last_tab(true)),
-                (text.last_tab_new, last_tab(false)),
-            ],
-        );
+        switch!(restore, text.restore_tabs, restore_off);
+        switch!(warn_close, text.warn_close, "");
+        choice!(last_tab_closes, text.last_tab, "",
+            text.last_tab_window => true, text.last_tab_new => false);
 
-        list.group(text.appearance);
-        let bar = |bar| Settings { bar, ..now };
-        list.choice(
-            text.bar_folder,
-            &[
-                (text.bar_always, bar(BarMode::Always)),
-                (text.bar_new_tab, bar(BarMode::NewTab)),
-                (text.bar_never, bar(BarMode::Never)),
-            ],
-        );
-        self.zoom_row(&mut list);
+        chapter = Chapter::Look;
+        choice!(bar, text.bar_folder, "",
+            text.bar_always => BarMode::Always,
+            text.bar_new_tab => BarMode::NewTab,
+            text.bar_never => BarMode::Never);
+        add(chapter, text.default_zoom, "", Control::Zoom);
 
-        list.group(text.privacy);
-        let days = |history_days| Settings {
-            history_days,
-            ..now
-        };
-        list.choice(
-            text.keep_history,
-            &[
-                (text.days_7, days(7)),
-                (text.days_30, days(30)),
-                (text.days_90, days(90)),
-                (text.days_365, days(365)),
-                (text.forever, days(0)),
-            ],
+        chapter = Chapter::Start;
+        let detail = text.background_detail;
+        add(chapter, text.background, detail, Control::Backdrops);
+        switch!(clock, text.show_clock, "");
+        switch!(sites, text.show_sites, text.show_sites_detail);
+        switch!(numbers, text.show_numbers, text.show_numbers_detail);
+
+        chapter = Chapter::Shields;
+        choice!(blocking, text.blocking, text.blocking_detail,
+            text.blocking_off => Blocking::Off,
+            text.blocking_standard => Blocking::Standard,
+            text.blocking_aggressive => Blocking::Aggressive);
+        switch!(upgrade_https, text.upgrade_https, text.upgrade_https_detail);
+        switch!(
+            strip_tracking,
+            text.strip_tracking,
+            text.strip_tracking_detail
         );
-        let change = Settings {
-            clear_on_exit: !now.clear_on_exit,
-            ..now
-        };
-        list.check(text.clear_on_exit, now.clear_on_exit, change);
-        let button = self.button_width(text.clear_data);
-        let area = rect(x + 12.0, list.y, button, 32.0);
-        list.panel
-            .button(area, text.clear_data, Button::Plain, Action::ClearData);
+        switch!(debounce, text.debounce, text.debounce_detail);
+
+        chapter = Chapter::Privacy;
+        choice!(history_days, text.keep_history, "",
+            text.days_7 => 7, text.days_30 => 30, text.days_90 => 90,
+            text.days_365 => 365, text.forever => 0);
+        switch!(clear_on_exit, text.clear_on_exit, "");
+        let delete = Control::Button(text.delete, Action::ClearData);
+        add(chapter, text.clear_data, "", delete);
+
+        chapter = Chapter::About;
+        add(chapter, "Fang", text.about_detail, Control::Name);
+        if let Some(used) = crate::memory::used() {
+            let used = Control::Fact(super::start::megabytes(used));
+            add(chapter, text.memory_used, "", used);
+        }
+        let source = Control::Button(text.open, Action::OpenSource);
+        add(chapter, text.source, text.license, source);
+        rows
     }
 
-    fn zoom_row(&self, list: &mut List) {
+    pub fn open_source(&mut self) {
+        self.open_saved(SOURCE, true);
+        let index = self.tabs.active() + 1;
+        self.select_tab(index);
+    }
+
+    /// Left edge and width of the cards, and width of the list of chapters.
+    fn settings_columns(&self) -> (f32, f32, f32) {
+        let view = self.viewport().width - super::input::SCROLLBAR;
+        let all = (view - 32.0).min(WIDTH);
+        // In a narrow window the chapters are only icons.
+        let chapters = if all < 720.0 { 48.0 } else { 240.0 };
+        let x = (view - all) / 2.0;
+        (x + chapters + GAP, all - chapters - GAP, chapters)
+    }
+
+    /// Puts the rows below each other. Returns where they end.
+    fn settings_rows<'a>(
+        &'a self,
+        page: &'a SettingsPage,
+        mut panel: Option<&mut Panel<'a>>,
+    ) -> f32 {
+        let (x, width, _) = self.settings_columns();
+        let scroll = self.tabs.current().scroll;
+        let words = fold(page.search.text());
+        let words: Vec<_> = words.split_whitespace().collect();
+        let mut rows = self.rows();
+        rows.retain(|row| {
+            let text = fold(&format!(
+                "{} {} {}",
+                row.chapter.name(),
+                row.label,
+                row.detail
+            ));
+            if words.is_empty() {
+                row.chapter == page.chapter
+            } else {
+                words.iter().all(|word| text.contains(word))
+            }
+        });
+        let mut y = HEADER;
+        if rows.is_empty()
+            && let Some(panel) = &mut panel
+        {
+            panel.dim(rect(x, y, width, 40.0), strings().nothing_found);
+        }
+        for rows in rows.chunk_by(|a, b| a.chapter == b.chapter) {
+            let heights: Vec<_> = rows.iter().map(|row| self.row_height(row, width)).collect();
+            let height: f32 = heights.iter().sum();
+            if let Some(panel) = &mut panel {
+                let top = y - scroll;
+                let name = rows[0].chapter.name();
+                panel.text(rect(x + 4.0, top, width, 36.0), name, Type::Heading);
+                let mut top = top + 40.0;
+                panel.add(rect(x, top, width, height), Look::Card, None);
+                for (index, (row, height)) in rows.iter().zip(&heights).enumerate() {
+                    if index > 0 {
+                        let line = rect(x + 18.0, top, width - 36.0, 1.0);
+                        panel.add(line, Look::Line, None);
+                    }
+                    self.settings_row(page, row, rect(x, top, width, *height), panel);
+                    top += height;
+                }
+            }
+            y += 40.0 + height + GAP;
+        }
+        y
+    }
+
+    /// Width of the buttons of a row, and whether they fit next to the label.
+    fn choice_width(&self, row: &Row, width: f32) -> (f32, bool) {
+        let Control::Choice(choices) = &row.control else {
+            return (0.0, true);
+        };
+        let buttons = choices
+            .iter()
+            .map(|(name, _)| self.button_width(name) + 6.0);
+        let buttons = buttons.sum::<f32>() - 6.0;
+        let label = text_width(&self.fonts, Type::Normal, row.label);
+        let detail = text_width(&self.fonts, Type::Small, row.detail);
+        (buttons, buttons + label.max(detail) + 56.0 < width)
+    }
+
+    fn row_height(&self, row: &Row, width: f32) -> f32 {
+        match row.control {
+            Control::Backdrops => {
+                let columns = ((width - 36.0 + PICTURE_GAP) / (PICTURE.0 + PICTURE_GAP)).max(1.0);
+                // Two more for "changes" and "none".
+                let lines = (backdrop::COUNT + 2).div_ceil(columns as usize);
+                ROW + lines as f32 * (PICTURE.1 + PICTURE_GAP) + 8.0
+            }
+            Control::Name => LOGO + 36.0,
+            _ if !self.choice_width(row, width).1 => ROW + 38.0,
+            _ => ROW,
+        }
+    }
+
+    fn settings_row<'a>(
+        &'a self,
+        page: &'a SettingsPage,
+        row: &Row,
+        area: fang_layout::Rect,
+        panel: &mut Panel<'a>,
+    ) {
+        let (left, end) = (area.x + 18.0, area.x + area.width - 18.0);
+        let head = rect(area.x, area.y, area.width, ROW);
+        if let Control::Switch(_, change) = row.control {
+            let inside = rect(area.x + 4.0, area.y + 4.0, area.width - 8.0, ROW - 8.0);
+            panel.add(inside, Look::Row, Some(Action::Set(change)));
+        }
+        let mut label = left;
+        if matches!(row.control, Control::Name) {
+            let flat = page.picture(LOGO_NUMBER, self.scale() * self.zoom());
+            let place = rect(left, area.y + 18.0, LOGO, LOGO);
+            let chosen = false;
+            panel.add(place, Look::Picture { flat, chosen }, None);
+            label += LOGO + 18.0;
+        }
+        let (middle, width) = (area.y + head.height.min(area.height) / 2.0, end - label);
+        let middle = match row.control {
+            Control::Name => area.y + area.height / 2.0,
+            _ => middle,
+        };
+        if row.detail.is_empty() {
+            panel.text(
+                rect(label, middle - 12.0, width, 24.0),
+                row.label,
+                Type::Normal,
+            );
+        } else {
+            panel.text(
+                rect(label, middle - 21.0, width, 22.0),
+                row.label,
+                Type::Normal,
+            );
+            let detail = rect(label, middle + 1.0, width, 18.0);
+            let room = match row.control {
+                Control::Switch(..) | Control::Button(..) => width - 60.0,
+                _ => width,
+            };
+            panel.dim(rect(detail.x, detail.y, room, detail.height), row.detail);
+        }
+        match &row.control {
+            Control::Switch(on, _) => {
+                panel.add(
+                    rect(end - 36.0, middle - 10.0, 36.0, 20.0),
+                    Look::Switch(*on),
+                    None,
+                );
+            }
+            Control::Choice(choices) => {
+                let (buttons, fits) = self.choice_width(row, area.width);
+                let (mut x, y) = if fits {
+                    (end - buttons, middle - 15.0)
+                } else {
+                    (left, area.y + ROW - 6.0)
+                };
+                for (name, change) in choices {
+                    let width = self.button_width(name);
+                    let kind = if *change == self.settings {
+                        Button::Chosen
+                    } else {
+                        Button::Plain
+                    };
+                    panel.button(rect(x, y, width, 30.0), *name, kind, Action::Set(*change));
+                    x += width + 6.0;
+                }
+            }
+            Control::Zoom => self.zoom_buttons(end, middle, panel),
+            Control::Button(name, action) => {
+                let width = self.button_width(name);
+                let area = rect(end - width, middle - 16.0, width, 32.0);
+                panel.button(area, *name, Button::Plain, *action);
+            }
+            Control::Backdrops => self.backdrops(page, left, area.y + ROW, end, panel),
+            Control::Fact(fact) => {
+                let width = text_width(&self.fonts, Type::Normal, fact) + 1.0;
+                let area = rect(end - width, middle - 12.0, width, 24.0);
+                panel.text(area, fact.clone(), Type::Normal);
+            }
+            Control::Name => {
+                let version = concat!("v", env!("CARGO_PKG_VERSION"));
+                let width = text_width(&self.fonts, Type::Normal, version) + 1.0;
+                panel.text(
+                    rect(end - width, middle - 12.0, width, 24.0),
+                    version,
+                    Type::Normal,
+                );
+            }
+        }
+    }
+
+    fn zoom_buttons(&self, end: f32, middle: f32, panel: &mut Panel) {
         let now = self.settings;
-        let end = list.x + list.width - 12.0;
-        let area = rect(list.x + 12.0, list.y, list.width - 160.0, ROW - 8.0);
-        list.panel.text(area, strings().default_zoom, Type::Normal);
         for (x, sign, closer) in [(end - 132.0, "−", false), (end - 32.0, "+", true)] {
             let zoom = zoom_step(now.zoom, closer);
-            let area = rect(x, list.y + 4.0, 32.0, 30.0);
-            let change = Action::Set(Settings { zoom, ..now });
-            list.panel.button(area, sign, Button::Plain, change);
+            let area = rect(x, middle - 15.0, 32.0, 30.0);
+            panel.button(
+                area,
+                sign,
+                Button::Plain,
+                Action::Set(Settings { zoom, ..now }),
+            );
         }
         let percent = strings().percent.replace("{}", &now.zoom.to_string());
-        let width = fang_ui::text_width(&self.fonts, Type::Normal, &percent);
-        let area = rect(end - 66.0 - width / 2.0, list.y + 4.0, width + 1.0, 30.0);
-        list.panel.text(area, percent, Type::Normal);
-        list.y += ROW;
+        let width = text_width(&self.fonts, Type::Normal, &percent);
+        let area = rect(end - 66.0 - width / 2.0, middle - 15.0, width + 1.0, 30.0);
+        panel.text(area, percent, Type::Normal);
+    }
+
+    /// Small pictures to choose the background from.
+    fn backdrops<'a>(
+        &'a self,
+        page: &'a SettingsPage,
+        left: f32,
+        top: f32,
+        end: f32,
+        panel: &mut Panel<'a>,
+    ) {
+        let text = strings();
+        let scale = self.scale() * self.zoom();
+        let kinds = [
+            (Backdrop::Rotate, Some(text.background_rotate)),
+            (Backdrop::Plain, Some(text.background_plain)),
+        ];
+        let pictures = (0..backdrop::COUNT).map(|number| (Backdrop::One(number), None));
+        let (mut x, mut y) = (left, top);
+        for (kind, name) in kinds.into_iter().chain(pictures) {
+            if x + PICTURE.0 > end + 1.0 {
+                (x, y) = (left, y + PICTURE.1 + PICTURE_GAP);
+            }
+            let area = rect(x, y, PICTURE.0, PICTURE.1);
+            let chosen = kind == self.settings.backdrop;
+            let action = Action::Set(Settings {
+                backdrop: kind,
+                ..self.settings
+            });
+            if let Some(name) = name {
+                let kind = if chosen {
+                    Button::Chosen
+                } else {
+                    Button::Plain
+                };
+                panel.button(area, name, kind, action);
+            } else if let Backdrop::One(number) = kind {
+                let flat = page.picture(number, scale);
+                panel.add(area, Look::Picture { flat, chosen }, Some(action));
+            }
+            x += PICTURE.0 + PICTURE_GAP;
+        }
+    }
+
+    pub fn settings_height(&self, page: &SettingsPage) -> f32 {
+        self.settings_rows(page, None)
+    }
+
+    pub fn settings_panel<'a>(&'a self, page: &'a SettingsPage, panel: &mut Panel<'a>) {
+        let text = strings();
+        self.settings_rows(page, Some(&mut *panel));
+        let (x, width, chapters) = self.settings_columns();
+        let view = self.viewport().width;
+        panel.add(
+            rect(0.0, 0.0, view, HEADER - 8.0),
+            Look::Ground(GROUND),
+            None,
+        );
+        let left = x - GAP - chapters;
+        if chapters > 100.0 {
+            panel.text(
+                rect(left + 4.0, 20.0, chapters, 32.0),
+                text.settings,
+                Type::Title,
+            );
+        }
+        let field = rect(x, 18.0, width.min(420.0), 36.0);
+        let (search, now) = (&page.search, self.focus);
+        panel.field(field, search, text.search_settings, Focus::Search, now);
+        for (index, chapter) in Chapter::ALL.into_iter().enumerate() {
+            let y = HEADER + index as f32 * CHAPTER_ROW;
+            let look = Look::Chapter {
+                icon: chapter.icon(),
+                label: chapter.name().into(),
+                chosen: chapter == page.chapter && page.search.text().trim().is_empty(),
+            };
+            let area = rect(left, y, chapters, CHAPTER_ROW - 4.0);
+            panel.add(area, look, Some(Action::Chapter(chapter)));
+        }
     }
 }

@@ -16,7 +16,7 @@ use fang_ui::{
 use std::borrow::Cow;
 
 /// Background of an empty tab and of the browser's own pages.
-const GROUND: Color = Color::rgb(0x121212);
+pub const GROUND: Color = Color::rgb(0x121212);
 const NOTICE_HEIGHT: f32 = 40.0;
 /// Width of the content of the browser's own pages.
 const COLUMN: f32 = 760.0;
@@ -95,6 +95,12 @@ const SPIN_TURN: f32 = 0.9;
 impl App {
     pub fn button_width(&self, label: &str) -> f32 {
         text_width(&self.fonts, Type::Small, label).ceil() + 28.0
+    }
+
+    /// Pixels per logical pixel.
+    pub fn scale(&self) -> f32 {
+        let window = self.window.as_ref();
+        window.map_or(1.0, |window| window.scale_factor() as f32)
     }
 
     /// Left edge and width of the content of the browser's own pages.
@@ -294,7 +300,8 @@ impl App {
         match &self.inner {
             Some(Inner::History(page)) => self.history_panel(page, &mut panel),
             Some(Inner::Bookmarks(page)) => self.marks_panel(page, &mut panel),
-            Some(Inner::Settings) => self.settings_panel(&mut panel),
+            Some(Inner::Settings(page)) => self.settings_panel(page, &mut panel),
+            Some(Inner::Start(page)) => self.start_panel(page, &mut panel),
             None => {}
         }
         panel.elements
@@ -304,8 +311,9 @@ impl App {
         match &self.inner {
             Some(Inner::History(page)) => page.height(),
             Some(Inner::Bookmarks(page)) => page.height(),
-            Some(Inner::Settings) => super::options::SETTINGS_HEIGHT,
-            None => 0.0,
+            Some(Inner::Settings(page)) => self.settings_height(page),
+            // Always fits, and leaves out what does not.
+            Some(Inner::Start(_)) | None => 0.0,
         }
     }
 
@@ -359,8 +367,10 @@ impl App {
         let tab = self.tabs.current();
         let zoom = scale * self.zoom();
         match (&tab.page, &self.inner) {
-            (_, Some(_)) => {
-                canvas.pixels.fill(pixel(GROUND));
+            (_, Some(inner)) => {
+                if !matches!(inner, Inner::Start(_)) || !self.draw_backdrop(canvas) {
+                    canvas.pixels.fill(pixel(GROUND));
+                }
                 let hover = match self.over {
                     Over::Inner(index) => Some(index),
                     _ => None,
