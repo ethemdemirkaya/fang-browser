@@ -1,0 +1,13 @@
+[package]
+name = "fang-net"
+description = "URL loading over HTTP/1.1 and TLS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2 = "1.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2.5"
+webpki-roots = "1"
