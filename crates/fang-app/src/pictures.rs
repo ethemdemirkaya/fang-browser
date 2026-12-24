@@ -44,6 +44,13 @@ impl Pictures {
 
     pub fn find(doc: &Document, base: &Url) -> Self {
         let mut found = Self::none();
+        found.search(doc, base);
+        found
+    }
+
+    /// Finds the pictures again after more of the page arrived. Files stay.
+    pub fn search(&mut self, doc: &Document, base: &Url) {
+        self.urls.clear();
         for id in doc.ids() {
             let address = doc
                 .element(id)
@@ -65,20 +72,20 @@ impl Pictures {
             };
             match url.scheme() {
                 "http" | "https" => {}
+                "data" if self.asked.contains(&url) => {}
                 "data" => {
                     let file = DataUrl::process(url.as_str()).ok();
                     let bytes = file.and_then(|file| Some(file.decode_to_vec().ok()?.0));
-                    found.asked.insert(url.clone());
-                    found.add(bytes.map(|bytes| (url.clone(), bytes)));
+                    self.asked.insert(url.clone());
+                    self.add(bytes.map(|bytes| (url.clone(), bytes)));
                 }
                 _ => continue,
             }
-            found.urls.insert(id, url);
-            if found.urls.len() == MAX_PICTURES {
+            self.urls.insert(id, url);
+            if self.urls.len() == MAX_PICTURES {
                 break;
             }
         }
-        found
     }
 
     /// Pictures that should be downloaded now. Each one is returned only once.

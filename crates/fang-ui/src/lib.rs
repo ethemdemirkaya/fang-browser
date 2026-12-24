@@ -72,6 +72,8 @@ pub struct State<'a> {
     pub width: f32,
     pub tabs: &'a [TabView<'a>],
     pub active: usize,
+    /// How far the sign of loading tabs has turned, from 0 to 1.
+    pub spin: f32,
     pub address: &'a TextField,
     pub editing: bool,
     /// Shown in the empty address bar.
@@ -226,6 +228,7 @@ mod tests {
             width,
             tabs: &tabs,
             active: 0,
+            spin: 0.0,
             address: &TextField::default(),
             editing: false,
             placeholder: "",

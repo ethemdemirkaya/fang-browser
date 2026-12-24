@@ -155,8 +155,16 @@ impl Canvas<'_> {
         });
     }
 
-    /// Draws a circle outline. `gap` leaves out the part from straight up to the right.
-    pub fn ring(&mut self, center: (f32, f32), radius: f32, width: f32, gap: bool, color: Color) {
+    /// Draws a circle outline. `gap` leaves out a part, whose middle is at this angle: 0 is
+    /// right, a quarter turn is down.
+    pub fn ring(
+        &mut self,
+        center: (f32, f32),
+        radius: f32,
+        width: f32,
+        gap: Option<f32>,
+        color: Color,
+    ) {
         let half = width / 2.0;
         let bounds = Rect {
             x: center.0 - radius - half - 1.0,
@@ -166,7 +174,7 @@ impl Canvas<'_> {
         };
         self.shape(bounds, color, |x, y| {
             let (dx, dy) = (x - center.0, y - center.1);
-            if gap && dx > 0.0 && dy < 0.0 && -dy > dx * 0.4 {
+            if gap.is_some_and(|gap| dx * gap.cos() + dy * gap.sin() > 0.8 * dx.hypot(dy)) {
                 return f32::MAX;
             }
             (dx.hypot(dy) - radius).abs() - half
@@ -402,9 +410,29 @@ mod tests {
         };
         canvas.rounded(square, 4.0, Color::WHITE);
         canvas.line((-5.0, 15.0), (50.0, 15.0), 1.0, Color::WHITE);
-        canvas.ring((10.0, 10.0), 50.0, 1.0, true, Color::WHITE);
+        canvas.ring((10.0, 10.0), 50.0, 1.0, Some(0.0), Color::WHITE);
         assert_eq!((pixels[2 * 20 + 2], pixels[7 * 20 + 7]), (0, 0xffffff));
         assert_eq!((pixels[7 * 20 + 2], pixels[7 * 20 + 1]), (0xffffff, 0));
+    }
+
+    #[test]
+    fn turns_the_gap_of_a_ring() {
+        let ring = |gap| {
+            let mut pixels = vec![0; 21 * 21];
+            let mut canvas = Canvas {
+                pixels: &mut pixels,
+                width: 21,
+                height: 21,
+            };
+            canvas.ring((10.5, 10.5), 8.0, 3.0, gap, Color::WHITE);
+            // Right, bottom, left, top.
+            [(18, 10), (10, 18), (2, 10), (10, 2)].map(|(x, y)| pixels[y * 21 + x] != 0)
+        };
+        use std::f32::consts::{FRAC_PI_2, PI};
+        assert_eq!(ring(None), [true; 4]);
+        assert_eq!(ring(Some(0.0)), [false, true, true, true]);
+        assert_eq!(ring(Some(FRAC_PI_2)), [true, false, true, true]);
+        assert_eq!(ring(Some(PI)), [true, true, false, true]);
     }
 
     #[test]

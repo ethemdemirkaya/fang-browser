@@ -51,7 +51,7 @@ fn screenshot(url: &Url, file: &str) -> Result<(), Box<dyn Error>> {
         width: width as f32,
         height: height as f32,
     };
-    let mut loaded = page::load(url, None);
+    let mut loaded = page::load(url, None, &mut |_| {});
     let mut page = loaded.layout(&fonts, viewport);
     // New pictures can move others into view, so look twice.
     for _ in 0..2 {

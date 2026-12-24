@@ -74,15 +74,23 @@ impl Tab {
         self.at = self.history.len() - 1;
     }
 
-    pub fn finish(&mut self, loaded: Box<Loaded>) {
-        self.shown = self.request.take();
+    /// Shows a page that has arrived, or the part of it that has arrived so far.
+    pub fn show(&mut self, mut loaded: Box<Loaded>) {
+        if self.shown != self.request {
+            self.scroll = 0.0;
+        } else if let Some(old) = self.loaded.take() {
+            loaded.replace(*old);
+        }
+        self.shown = self.request;
+        if loaded.complete {
+            self.request = None;
+        }
         // Going back must not land on an address that only redirects.
         if let Some(url) = self.history.get_mut(self.at) {
             *url = loaded.url.clone();
         }
         self.loaded = Some(loaded);
         self.page = None;
-        self.scroll = 0.0;
     }
 
     pub fn shown(&self) -> Option<u64> {

@@ -29,9 +29,12 @@ const MIN_THUMB: f32 = 30.0;
 /// Distance from the window edge that resizes it.
 const EDGE: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// Time between two pictures of the turning sign, and for a whole turn.
+const SPIN_STEP: Duration = Duration::from_millis(33);
+const SPIN_TURN: Duration = Duration::from_millis(900);
 const EMPTY_PAGE: u32 = 0x0012_1212;
 
-/// A finished download and the number of the request for its page.
+/// Something that arrived and the number of the request for its page.
 enum Finished {
     Page(u64, Box<Loaded>),
     Pictures(u64, Files),
@@ -93,6 +96,8 @@ struct App {
     drag: Drag,
     last_click: Option<Instant>,
     modifiers: ModifiersState,
+    started: Instant,
+    next_spin: Instant,
     error: Option<Box<dyn Error>>,
 }
 
@@ -117,6 +122,8 @@ pub fn run(url: Option<Url>) -> Result<(), Box<dyn Error>> {
         drag: Drag::None,
         last_click: None,
         modifiers: ModifiersState::empty(),
+        started: Instant::now(),
+        next_spin: Instant::now(),
         error: None,
     };
     events.run_app(&mut app)?;
@@ -182,6 +189,7 @@ impl App {
             width: self.size().0,
             tabs: &views,
             active: self.tabs.active(),
+            spin: (self.started.elapsed().as_secs_f32() / SPIN_TURN.as_secs_f32()).fract(),
             address: &self.address,
             editing: self.editing,
             placeholder: text.placeholder,
@@ -215,7 +223,11 @@ impl App {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             // Sending only fails when the window is already closed.
-            let _ = proxy.send_event(Finished::Page(request, Box::new(load(&url, from.as_ref()))));
+            let mut show = |loaded| {
+                let _ = proxy.send_event(Finished::Page(request, Box::new(loaded)));
+            };
+            let whole = load(&url, from.as_ref(), &mut show);
+            show(whole);
         });
         self.sync();
     }
@@ -785,6 +797,51 @@ impl App {
         buffer.present()
     }
 
+    /// Draws only the tabs and the toolbar, so the turning sign costs almost nothing.
+    fn draw_top(&mut self) -> Result<(), softbuffer::SoftBufferError> {
+        let (Some(window), Some(mut surface)) = (self.window.clone(), self.surface.take()) else {
+            return Ok(());
+        };
+        let result = self.draw_top_on(&window, &mut surface);
+        self.surface = Some(surface);
+        result
+    }
+
+    fn draw_top_on(
+        &self,
+        window: &Window,
+        surface: &mut Surface,
+    ) -> Result<(), softbuffer::SoftBufferError> {
+        let size = window.inner_size();
+        let scale = window.scale_factor() as f32;
+        let height = ((HEIGHT * scale).round() as u32).min(size.height);
+        let (Some(columns), Some(rows)) = (NonZeroU32::new(size.width), NonZeroU32::new(height))
+        else {
+            return Ok(());
+        };
+        // Before the first picture, the surface has no size yet.
+        surface.resize(columns, NonZeroU32::new(size.height).unwrap_or(rows))?;
+        let mut buffer = surface.buffer_mut()?;
+        let pixels = size.width as usize * size.height as usize;
+        // The menu covers the page. Without the last picture, everything is needed too.
+        if self.menu_open || buffer.age() != 1 || buffer.len() != pixels {
+            window.request_redraw();
+            return Ok(());
+        }
+        let mut canvas = Canvas {
+            pixels: &mut buffer[..size.width as usize * height as usize],
+            width: size.width as usize,
+            height: height as usize,
+        };
+        self.with_state(|state| fang_ui::draw(state, &self.fonts, &mut canvas, scale));
+        buffer.present_with_damage(&[softbuffer::Rect {
+            x: 0,
+            y: 0,
+            width: columns,
+            height: rows,
+        }])
+    }
+
     fn create(&mut self, events: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
         let attributes = Window::default_attributes()
             .with_title("Fang")
@@ -828,12 +885,38 @@ impl ApplicationHandler<Finished> for App {
         }
     }
 
+    /// Turns the sign of loading tabs. Without one, nothing wakes the browser up.
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let loading = self.tabs.list().iter().any(|tab| tab.request.is_some());
+        let visible = self
+            .window()
+            .is_some_and(|window| window.is_minimized() != Some(true));
+        if !loading || !visible {
+            events.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.next_spin {
+            self.next_spin = now + SPIN_STEP;
+            if let Err(error) = self.draw_top() {
+                self.error = Some(error.into());
+                events.exit();
+            }
+        }
+        events.set_control_flow(ControlFlow::WaitUntil(self.next_spin));
+    }
+
     fn user_event(&mut self, _: &ActiveEventLoop, finished: Finished) {
         // The tab may be closed, or already show something else.
         match finished {
-            Finished::Page(request, loaded) => {
+            Finished::Page(request, mut loaded) => {
+                // The old page stays until there is something to see.
+                let first = !loaded.complete && self.tabs.by_page(request).is_none();
+                if first && loaded.layout(&self.fonts, self.viewport()).items.is_empty() {
+                    return;
+                }
                 if let Some(tab) = self.tabs.by_request(request) {
-                    tab.finish(loaded);
+                    tab.show(loaded);
                     self.sync();
                 }
             }

@@ -9,9 +9,15 @@ use fang_dom::{Document, NodeId};
 use fang_layout::Page;
 use fang_net::{Cancel, Kind, Response, Url};
 use fang_text::Fonts;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
+use std::thread::Scope;
+use std::time::{Duration, Instant};
 
 const MAX_STYLESHEETS: usize = 32;
+const HTML: &str = "text/html";
+/// A growing page is not laid out more often, because that holds up the window.
+const BETWEEN_PARTS: Duration = Duration::from_millis(500);
 
 /// A downloaded page. It is kept so the page can be laid out again after a resize.
 pub struct Loaded {
@@ -19,6 +25,8 @@ pub struct Loaded {
     pub title: String,
     /// The page explains a problem instead of showing what the address contains.
     pub failed: bool,
+    /// `false` while more of the page is arriving.
+    pub complete: bool,
     base: Url,
     doc: Document,
     css: Vec<String>,
@@ -38,47 +46,241 @@ impl Drop for Downloads {
     }
 }
 
-/// Loads a page. Failures become a page that explains the problem.
-pub fn load(url: &Url, from: Option<&Url>) -> Loaded {
-    let loader = Loader::shared();
-    match loader.page(url, from) {
-        Ok(response) => from_response(loader, response),
-        Err(error) => message(url.clone(), strings().load_failed, &error.to_string()),
+/// Loads a page. Failures become a page that explains the problem. `show` gets the page so
+/// far, as soon as there is something to see and its style sheets are there.
+pub fn load(url: &Url, from: Option<&Url>, show: &mut dyn FnMut(Loaded)) -> Loaded {
+    load_with(Loader::shared(), url, from, show)
+}
+
+/// What the threads that load a page tell the one that puts it together.
+enum News {
+    /// More of the page. `start` is its position, which is 0 again after a retry.
+    Piece {
+        url: Url,
+        kind: String,
+        start: usize,
+        bytes: Vec<u8>,
+    },
+    Sheet(Url, Option<String>),
+    End(Result<Response, fang_net::Error>),
+}
+
+fn load_with(
+    loader: &Loader,
+    url: &Url,
+    from: Option<&Url>,
+    show: &mut dyn FnMut(Loaded),
+) -> Loaded {
+    let (send, news) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let sender = send.clone();
+        scope.spawn(move || {
+            let mut sent = 0;
+            let result = loader.page(url, from, &mut |partial| {
+                if partial.body.len() < sent {
+                    sent = 0;
+                }
+                let kind = find_header(partial.headers, "content-type");
+                let _ = sender.send(News::Piece {
+                    url: partial.url.clone(),
+                    kind: kind.unwrap_or(HTML).to_owned(),
+                    start: sent,
+                    bytes: partial.body[sent..].to_vec(),
+                });
+                sent = partial.body.len();
+            });
+            let _ = sender.send(News::End(result));
+        });
+        let sheets = Sheets {
+            loader,
+            scope,
+            send,
+            files: HashMap::new(),
+        };
+        assemble(sheets, &news, url, show)
+    })
+}
+
+/// Puts the page together from what arrives, and shows it in between.
+fn assemble(
+    mut sheets: Sheets,
+    news: &mpsc::Receiver<News>,
+    asked: &Url,
+    show: &mut dyn FnMut(Loaded),
+) -> Loaded {
+    let (mut body, mut place) = (Vec::new(), None);
+    // The newest part of the page that is waiting for style sheets.
+    let mut draft: Option<Draft> = None;
+    let mut parsed = 0;
+    let mut shown: Option<Instant> = None;
+    loop {
+        // A part that is only held back by the pause must not wait for the next piece.
+        let pause = shown.map_or(Duration::ZERO, |time| {
+            BETWEEN_PARTS.saturating_sub(time.elapsed())
+        });
+        let first = match &draft {
+            Some(draft) if draft.has_content() && sheets.load(draft) => {
+                news.recv_timeout(pause).ok()
+            }
+            // The sender in `sheets` is still there, so this does not fail.
+            _ => news.recv().ok(),
+        };
+        for item in first.into_iter().chain(news.try_iter()) {
+            match item {
+                News::Piece {
+                    url,
+                    kind,
+                    start,
+                    bytes,
+                } => {
+                    if start == 0 {
+                        parsed = 0;
+                        draft = None;
+                    }
+                    body.truncate(start);
+                    body.extend(bytes);
+                    place = Some((url, kind));
+                }
+                News::Sheet(url, css) => {
+                    sheets.files.insert(url, Some(css));
+                }
+                News::End(result) => {
+                    draft = Some(match (result, place.take()) {
+                        (Ok(response), _) => match from_response(response) {
+                            Ok(draft) => draft,
+                            Err(failed) => return *failed,
+                        },
+                        // What is already visible stays when the connection breaks.
+                        (Err(_), Some((url, kind))) if shown.is_some() => {
+                            Draft::new(url, &decode(&body, &kind), true)
+                        }
+                        (Err(error), _) => {
+                            let detail = error.to_string();
+                            return message(asked.clone(), strings().load_failed, &detail);
+                        }
+                    });
+                    body = Vec::new();
+                }
+            }
+        }
+        // Reading the start again is quick, but not for every piece of a long page.
+        if let Some((url, kind)) = &place
+            && is_html(kind)
+            && body.len() >= parsed + (parsed / 2).max(1)
+            && let Some(end) = body.iter().rposition(|byte| *byte == b'>')
+        {
+            parsed = body.len();
+            // Ends after a tag, so neither tags nor characters are cut apart.
+            draft = Some(Draft::new(url.clone(), &decode(&body[..=end], kind), false));
+        }
+        let Some(ready) = &draft else { continue };
+        if !sheets.load(ready) {
+            continue;
+        }
+        if ready.complete {
+            return draft.map_or_else(
+                || message(asked.clone(), strings().load_failed, ""),
+                |draft| draft.finish(&sheets),
+            );
+        }
+        let pause = shown.is_none_or(|time| time.elapsed() >= BETWEEN_PARTS);
+        if pause
+            && ready.has_content()
+            && let Some(draft) = draft.take()
+        {
+            show(draft.finish(&sheets));
+            shown = Some(Instant::now());
+        }
     }
 }
 
-fn from_response(loader: &Loader, response: Response) -> Loaded {
-    let kind = response.header("content-type").unwrap_or("text/html");
+fn is_html(kind: &str) -> bool {
+    matches!(
+        mime(kind).as_str(),
+        "text/html" | "application/xhtml+xml" | ""
+    )
+}
+
+fn mime(kind: &str) -> String {
     let mime = kind.split(';').next().unwrap_or("").trim();
-    let mime = mime.to_ascii_lowercase();
-    let html = matches!(mime.as_str(), "text/html" | "application/xhtml+xml" | "");
+    mime.to_ascii_lowercase()
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let (_, value) = headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+    Some(value)
+}
+
+/// The page, or else a page that explains why it cannot be shown.
+fn from_response(response: Response) -> Result<Draft, Box<Loaded>> {
+    let kind = response.header("content-type").unwrap_or(HTML);
+    let (html, mime) = (is_html(kind), mime(kind));
     if !html && !mime.starts_with("text/") && mime != "application/json" {
-        return message(
+        return Err(Box::new(message(
             response.url,
             strings().unsupported,
             &format!("{} {mime}", strings().file_type),
-        );
+        )));
     }
-    let text = decode(&response.body, kind);
-    if html {
-        build(loader, response.url, &text)
-    } else {
-        build(
-            loader,
-            response.url,
-            &format!("<pre>{}</pre>", escape(&text)),
-        )
+    let mut text = decode(&response.body, kind);
+    if !html {
+        text = format!("<pre>{}</pre>", escape(&text));
     }
+    Ok(Draft::new(response.url, &text, true))
 }
 
-fn build(loader: &Loader, url: Url, html: &str) -> Loaded {
-    let doc = fang_html::parse(html);
-    let base = base(&doc, &url);
-    let mut css = stylesheets(loader, &doc, &url, &base);
-    css.push(hiding_css(loader, &doc, &url));
-    Loaded {
-        pictures: Pictures::find(&doc, &base),
-        ..with_css(url, base, doc, css)
+/// A page, or the start of one, that may still wait for style sheets.
+struct Draft {
+    url: Url,
+    base: Url,
+    doc: Document,
+    sheets: Vec<Sheet>,
+    complete: bool,
+}
+
+impl Draft {
+    fn new(url: Url, html: &str, complete: bool) -> Self {
+        let doc = fang_html::parse(html);
+        let base = base(&doc, &url);
+        let sheets = doc
+            .ids()
+            .filter_map(|id| stylesheet(&doc, &base, id))
+            .take(MAX_STYLESHEETS)
+            .collect();
+        Self {
+            url,
+            base,
+            doc,
+            sheets,
+            complete,
+        }
+    }
+
+    /// Whether there is anything to see yet.
+    fn has_content(&self) -> bool {
+        let names = [
+            "p", "h1", "h2", "h3", "a", "img", "li", "td", "pre", "span", "button",
+        ];
+        self.doc
+            .ids()
+            .filter_map(|id| self.doc.element(id))
+            .any(|element| names.contains(&&*element.name))
+    }
+
+    fn finish(self, sheets: &Sheets) -> Loaded {
+        let mut css: Vec<_> = self
+            .sheets
+            .iter()
+            .filter_map(|sheet| sheets.css(sheet))
+            .collect();
+        css.push(hiding_css(sheets.loader, &self.doc, &self.url));
+        Loaded {
+            pictures: Pictures::find(&self.doc, &self.base),
+            complete: self.complete,
+            ..with_css(self.url, self.base, self.doc, css)
+        }
     }
 }
 
@@ -95,6 +297,7 @@ fn with_css(url: Url, base: Url, doc: Document, css: Vec<String>) -> Loaded {
         title: title.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
         url,
         failed: false,
+        complete: true,
         base,
         doc,
         css,
@@ -135,36 +338,50 @@ enum Source {
     Link(Url),
 }
 
-/// All style sheets in their order. Files are loaded at the same time.
-fn stylesheets(loader: &Loader, doc: &Document, page: &Url, base: &Url) -> Vec<String> {
-    let sheets: Vec<_> = doc
-        .ids()
-        .filter_map(|id| stylesheet(doc, base, id))
-        .take(MAX_STYLESHEETS)
-        .collect();
-    std::thread::scope(|scope| {
-        let running: Vec<_> = sheets
-            .into_iter()
-            .map(|Sheet { source, media }| {
-                let running = match source {
-                    Source::Text(text) => Err(text),
-                    Source::Link(url) => Ok(scope.spawn(|| load_css(loader, url, page))),
-                };
-                (running, media)
-            })
-            .collect();
-        running
-            .into_iter()
-            .filter_map(|(sheet, media)| {
-                let css = sheet.map_or_else(Some, |thread| thread.join().ok()?)?;
-                Some(if media.is_empty() {
-                    css
-                } else {
-                    format!("@media {media} {{\n{css}\n}}")
-                })
-            })
-            .collect()
-    })
+/// The style sheet files of a page. They are loaded at the same time.
+struct Sheets<'scope, 'env> {
+    loader: &'env Loader,
+    scope: &'scope Scope<'scope, 'env>,
+    send: mpsc::Sender<News>,
+    /// `None` while a file is loading, `Some(None)` if that failed.
+    files: HashMap<Url, Option<Option<String>>>,
+}
+
+impl Sheets<'_, '_> {
+    /// Starts loading what is missing. Returns whether everything is there.
+    fn load(&mut self, draft: &Draft) -> bool {
+        let mut ready = true;
+        for sheet in &draft.sheets {
+            let Source::Link(url) = &sheet.source else {
+                continue;
+            };
+            if let Some(file) = self.files.get(url) {
+                ready &= file.is_some();
+                continue;
+            }
+            ready = false;
+            self.files.insert(url.clone(), None);
+            let (loader, send) = (self.loader, self.send.clone());
+            let (url, page) = (url.clone(), draft.url.clone());
+            self.scope.spawn(move || {
+                let css = load_css(loader, url.clone(), &page);
+                let _ = send.send(News::Sheet(url, css));
+            });
+        }
+        ready
+    }
+
+    fn css(&self, sheet: &Sheet) -> Option<String> {
+        let css = match &sheet.source {
+            Source::Text(text) => text,
+            Source::Link(url) => self.files.get(url)?.as_ref()?.as_ref()?,
+        };
+        Some(if sheet.media.is_empty() {
+            css.clone()
+        } else {
+            format!("@media {} {{\n{css}\n}}", sheet.media)
+        })
+    }
 }
 
 fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
@@ -252,6 +469,13 @@ impl Loaded {
         fang_layout::layout_with_images(&self.doc, styles, fonts, viewport, &self.pictures)
     }
 
+    /// Takes over from an earlier part of the same page, with its pictures and downloads.
+    pub fn replace(&mut self, old: Loaded) {
+        self.pictures = old.pictures;
+        self.pictures.search(&self.doc, &self.base);
+        self.downloads = old.downloads;
+    }
+
     /// Frees what a page in the background does not need.
     pub fn rest(&mut self) {
         self.styles = None;
@@ -273,9 +497,95 @@ impl Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn build(loader: &Loader, response: Response) -> Loaded {
+        let (send, news) = mpsc::channel();
+        send.send(News::End(Ok(response))).unwrap();
+        std::thread::scope(|scope| {
+            let sheets = Sheets {
+                loader,
+                scope,
+                send,
+                files: HashMap::new(),
+            };
+            let url = Url::parse("https://a.test").unwrap();
+            assemble(sheets, &news, &url, &mut |_| {})
+        })
+    }
 
     fn from_response(response: Response) -> Loaded {
-        super::from_response(&Loader::new(), response)
+        build(&Loader::new(), response)
+    }
+
+    /// Answers one request with pieces, and waits for a signal between them.
+    fn serve(pieces: &'static [&'static str], next: mpsc::Receiver<()>) -> Url {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let length: usize = pieces.iter().map(|piece| piece.len()).sum();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {length}\r\n\r\n"
+            )
+            .unwrap();
+            for piece in pieces {
+                stream.write_all(piece.as_bytes()).unwrap();
+                if next.recv().is_err() {
+                    return;
+                }
+            }
+        });
+        Url::parse(&format!("http://{address}/")).unwrap()
+    }
+
+    #[test]
+    fn shows_a_page_before_all_of_it_is_there() {
+        let (go, next) = mpsc::channel();
+        let url = serve(&["<title>Işık</title><p>one<p>tw", "o<p>three"], next);
+        let mut parts = Vec::new();
+        let whole = load_with(&Loader::new(), &url, None, &mut |part| {
+            parts.push((part.title.clone(), part.doc.text(part.doc.root())));
+            assert!(!part.complete);
+            // The rest of the page is only sent after this.
+            go.send(()).unwrap();
+        });
+        assert_eq!(parts, [("Işık".into(), "Işıkone".into())]);
+        assert!(whole.complete && !whole.failed);
+        assert_eq!(whole.doc.text(whole.doc.root()), "Işıkonetwothree");
+    }
+
+    #[test]
+    fn keeps_the_visible_part_when_the_connection_breaks() {
+        let (go, next) = mpsc::channel();
+        let mut go = Some(go);
+        let url = serve(&["<p>one</p>two", "never sent"], next);
+        let whole = load_with(&Loader::new(), &url, None, &mut |_| drop(go.take()));
+        assert!(whole.complete && !whole.failed);
+        assert_eq!(whole.doc.text(whole.doc.root()), "onetwo");
+    }
+
+    #[test]
+    fn keeps_pictures_while_the_page_grows() {
+        let page = |html: &str| from_response(response(HTML, html.as_bytes()));
+        let empty = |loaded: &mut Loaded| {
+            let view = Viewport {
+                width: 500.0,
+                height: 500.0,
+            };
+            let page = loaded.layout(&Fonts::new(), view);
+            loaded.pictures.wanted(&page, 0.0, 500.0).len()
+        };
+        let mut old = page("<img src=a>");
+        assert_eq!(empty(&mut old), 1);
+        let cancel = old.cancel().clone();
+        let mut new = page("<img src=a><img src=b>");
+        new.replace(old);
+        assert!(!cancel.is_cancelled());
+        assert_eq!(empty(&mut new), 1);
     }
 
     fn response(kind: &str, body: &[u8]) -> Response {
@@ -308,7 +618,7 @@ mod tests {
         let page = "<p>text<p class='ad-box x'>ad<p id=banner>ad<p class=other>more";
         let shown = |rules| {
             let loader = Loader::with_rules(rules);
-            let mut loaded = super::from_response(&loader, response("text/html", page.as_bytes()));
+            let mut loaded = build(&loader, response("text/html", page.as_bytes()));
             let view = Viewport {
                 width: 500.0,
                 height: 500.0,

@@ -1,6 +1,8 @@
 //! Connects the network client with the shields.
 
-use fang_net::{Cancel, Client, Config, Error, Guard, Kind, Request, Response, Url, Verdict};
+use fang_net::{
+    Cancel, Client, Config, Error, Guard, Kind, Partial, Request, Response, Url, Verdict,
+};
 use fang_shields::{Decision, LISTS, Shields};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -69,14 +71,20 @@ impl Loader {
         &SHARED
     }
 
-    /// Loads a page. `from` is the page with the link, if there was one.
-    pub fn page(&self, url: &Url, from: Option<&Url>) -> Result<Response, Error> {
+    /// Loads a page. `from` is the page with the link, if there was one. `watch` sees the
+    /// page while it arrives, and must be quick.
+    pub fn page(
+        &self,
+        url: &Url,
+        from: Option<&Url>,
+        watch: &mut dyn FnMut(Partial),
+    ) -> Result<Response, Error> {
         let request = match from {
             Some(from) => Request::link(url.clone(), from),
             None => Request::page(url.clone()),
         };
         self.shields.start_page(url);
-        let result = self.client.send(&request);
+        let result = self.client.send_watched(&request, watch);
         match result {
             // The shields tried https first, but some old servers only speak http.
             Err(
@@ -87,7 +95,7 @@ impl Loader {
                 | Error::Io(_),
             ) if url.scheme() == "http" => {
                 self.shields.allow_http(url);
-                self.client.send(&request)
+                self.client.send_watched(&request, watch)
             }
             result => result,
         }

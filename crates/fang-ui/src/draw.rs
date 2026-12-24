@@ -66,7 +66,7 @@ impl Pen<'_, '_> {
         }
     }
 
-    fn ring(&mut self, center: (f32, f32), radius: f32, gap: bool, color: Color) {
+    fn ring(&mut self, center: (f32, f32), radius: f32, gap: Option<f32>, color: Color) {
         let s = self.scale;
         let center = (center.0 * s, center.1 * s);
         self.canvas.ring(center, radius * s, 1.5 * s, gap, color);
@@ -148,7 +148,12 @@ fn tabs(state: &State, pen: &mut Pen) {
         // A very narrow active tab has room for the close button only.
         if close.is_none_or(|close| close.x > area.x + 30.0) {
             if tab.loading {
-                pen.ring((x, y), 6.0, true, ACCENT);
+                pen.ring(
+                    (x, y),
+                    6.0,
+                    Some(state.spin * std::f32::consts::TAU),
+                    ACCENT,
+                );
             } else {
                 pen.icon(icons::GLOBE, (x, y), 16.0, color);
             }
