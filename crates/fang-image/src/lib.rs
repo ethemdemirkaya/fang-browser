@@ -11,6 +11,8 @@ mod ico;
 mod jpeg;
 mod png;
 mod rows;
+#[cfg(feature = "svg")]
+mod svg;
 mod webp;
 
 pub use animation::{Animation, Frame, is_animated};
@@ -96,6 +98,9 @@ pub enum Format {
     WebP,
     Ico,
     Bmp,
+    /// Only with the cargo feature `svg`.
+    #[cfg(feature = "svg")]
+    Svg,
 }
 
 /// Finds the format from the first bytes.
@@ -121,6 +126,8 @@ pub fn sniff(bytes: &[u8]) -> Option<Format> {
         ] => Format::WebP,
         [0, 0, 1, 0, ..] => Format::Ico,
         [b'B', b'M', ..] => Format::Bmp,
+        #[cfg(feature = "svg")]
+        _ if svg::is_svg(bytes) => Format::Svg,
         _ => return None,
     })
 }
@@ -153,6 +160,8 @@ pub fn read_info(bytes: &[u8], limits: &Limits) -> Result<ImageInfo, Error> {
         Format::WebP => webp::size(bytes)?,
         Format::Ico => ico::size(bytes)?,
         Format::Bmp => ico::bmp_size(bytes)?,
+        #[cfg(feature = "svg")]
+        Format::Svg => svg::size(bytes)?,
     };
     limits.check_size((width, height))?;
     Ok(ImageInfo {
@@ -165,7 +174,8 @@ pub fn read_info(bytes: &[u8], limits: &Limits) -> Result<ImageInfo, Error> {
 /// Decodes an image, or the first frame of an animation.
 ///
 /// `target` is the size it will be drawn at, in device pixels. Each side of the result is the
-/// smaller of the target and the natural size: images are never enlarged here. For an icon file
+/// smaller of the target and the natural size: images are never enlarged here, except SVG, which
+/// is always drawn at the target size. For an icon file
 /// the target also picks the best of the icons inside.
 ///
 /// PNG, and JPEG that is not progressive, are shrunk row by row. The other formats need a
@@ -178,5 +188,7 @@ pub fn decode(bytes: &[u8], target: Option<(u32, u32)>, limits: &Limits) -> Resu
         Format::WebP => webp::decode(bytes, target, limits),
         Format::Ico => ico::decode(bytes, target, limits),
         Format::Bmp => ico::decode_bmp(bytes, target, limits),
+        #[cfg(feature = "svg")]
+        Format::Svg => svg::decode(bytes, target, limits),
     }
 }

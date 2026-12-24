@@ -97,7 +97,6 @@ fn decodes_every_format() {
     }
     assert_eq!(pixel(&full(GREY), 8, 8)[3], 255);
     near(pixel(&full(CMYK), 8, 8), [200, 30, 30, 255]);
-    assert_eq!(sniff(b"<svg/>"), None);
     assert_eq!(decode(b"hello", None, &limits()), Err(Error::UnknownFormat));
 }
 
@@ -371,4 +370,33 @@ fn cache_remembers_broken_images() {
     assert_eq!(cache.get("x", (4, 4)).unwrap(), first);
     assert!(cache.insert("y", *b"not an image").is_err());
     assert!(cache.info("y").is_none());
+}
+
+#[cfg(feature = "svg")]
+#[test]
+fn draws_svg() {
+    let file = br##"<?xml version="1.0"?><!-- x --><svg xmlns="http://www.w3.org/2000/svg"
+        width="10" height="20"><rect width="10" height="10" fill="#f00" fill-opacity="0.5"/>
+        <image href="C:/Windows/System32/@wlogo.png" width="9" height="9"/></svg>"##;
+    let info = read_info(file, &limits()).unwrap();
+    assert_eq!(
+        (info.format, info.width, info.height),
+        (Format::Svg, 10, 20)
+    );
+    let image = decode(file, Some((40, 80)), &limits()).unwrap();
+    assert_eq!((image.width, image.height), (40, 80));
+    near(pixel(&image, 5, 5), [128, 0, 0, 128]);
+    assert_eq!(pixel(&image, 5, 60), [0; 4]);
+
+    // Small file, ten million shapes.
+    let mut bomb = String::from("<svg xmlns='http://www.w3.org/2000/svg'><g id='a0'><path/></g>");
+    for level in 1..8 {
+        let uses = format!("<use href='#a{}'/>", level - 1).repeat(10);
+        bomb += &format!("<g id='a{level}'>{uses}</g>");
+    }
+    assert!(decode((bomb + "</svg>").as_bytes(), None, &limits()).is_err());
+    let deep = "<g opacity='0.5'>".repeat(5000);
+    let deep = format!("<svg xmlns='http://www.w3.org/2000/svg'>{deep}");
+    assert!(decode(deep.as_bytes(), None, &limits()).is_err());
+    assert!(read_info(b"<svg width='1e30' height='1e30'", &limits()).is_err());
 }

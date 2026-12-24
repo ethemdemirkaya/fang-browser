@@ -103,9 +103,13 @@ impl ImageCache {
                     let want = want.clamp(1, natural.max(1));
                     have >= want && have <= want.saturating_mul(2)
                 };
-                if fits(image.width, width, entry.info.width)
-                    && fits(image.height, height, entry.info.height)
-                {
+                let natural = match entry.info.format {
+                    // Drawn at any size asked, also above the natural one.
+                    #[cfg(feature = "svg")]
+                    crate::Format::Svg => (u32::MAX, u32::MAX),
+                    _ => (entry.info.width, entry.info.height),
+                };
+                if fits(image.width, width, natural.0) && fits(image.height, height, natural.1) {
                     return Some(Ok(image.clone()));
                 }
             }

@@ -11,8 +11,13 @@ gif = { version = "0.14", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "ico"] }
 image-webp = "0.2"
 png = "0.18"
+resvg = { version = "0.51", default-features = false, optional = true }
 zune-core = { version = "0.5", default-features = false }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86"] }
+
+[features]
+# Adds 1.1 MB to the program. SVG text would add 1.3 MB more, so it is left out.
+svg = ["dep:resvg"]
 
 [dev-dependencies]
 flate2 = "1.1"
