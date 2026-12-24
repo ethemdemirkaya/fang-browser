@@ -37,6 +37,7 @@ fn private_store_never_writes_to_disk() {
         store.history("secret", 0..i64::MAX, 0, 50).unwrap().len(),
         50
     );
+    assert_eq!(store.suggest("sec", 20_000, 5).unwrap().len(), 5);
     store
         .set_zoom("https://secret.example", Some(150), 1)
         .unwrap();

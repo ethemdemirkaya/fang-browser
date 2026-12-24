@@ -20,17 +20,21 @@ mod fold;
 mod history;
 mod netscape;
 mod schema;
+mod search;
 mod session;
 mod settings;
 mod sites;
+mod suggest;
 
 pub use bookmarks::{Bookmark, OTHER, TOOLBAR};
 pub use downloads::{Download, DownloadState, NewDownload};
 pub use fold::fold;
 pub use history::Visit;
+pub use search::{BUILT_IN_ENGINES, SearchEngine};
 pub use session::{LastSession, Tab, Window};
 pub use settings::{Key, Value, keys};
 pub use sites::{Decision, Permission};
+pub use suggest::Suggestion;
 
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
 use std::ops::Range;
