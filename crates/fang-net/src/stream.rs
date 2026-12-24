@@ -10,8 +10,11 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use url::{Host, Url};
 
-/// How long to try one address of a host if there is another one.
-const ADDRESS_TIMEOUT: Duration = Duration::from_secs(4);
+/// After this time without a connection, another attempt starts next to the first. One
+/// lost packet would otherwise cost whole seconds.
+const NEXT_ATTEMPT: Duration = Duration::from_millis(250);
+/// Different addresses that are tried.
+const MAX_ADDRESSES: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A server that sends nothing for this long is given up.
 pub(crate) const SILENCE: Duration = Duration::from_secs(20);
@@ -228,25 +231,69 @@ fn try_all(target: Target, cancel: &Cancel, deadline: Instant) -> Result<TcpStre
             Err(_) => return Err(Error::Dns(name)),
         },
     };
+    race(&attempts(&addresses), cancel, deadline)
+}
+
+/// The order of the attempts: IPv6 and IPv4 take turns, because one of them can be broken.
+/// The first two addresses are tried twice, because a packet can get lost.
+fn attempts(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let first_kind = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let (same, other): (Vec<_>, Vec<_>) = addresses
+        .iter()
+        .copied()
+        .partition(|address| address.is_ipv6() == first_kind);
+    let mut order = Vec::new();
+    for at in 0..addresses.len() {
+        order.extend(same.get(at));
+        order.extend(other.get(at));
+    }
+    order.truncate(MAX_ADDRESSES);
+    order.extend_from_within(..order.len().min(2));
+    order
+}
+
+/// Starts one attempt after the other and takes the first connection.
+fn race(attempts: &[SocketAddr], cancel: &Cancel, deadline: Instant) -> Result<TcpStream> {
+    let (sender, results) = mpsc::channel();
+    let mut waiting = attempts.iter();
+    let mut running = 0;
     let mut last = Error::Connect("the host has no address".into());
-    for (at, address) in addresses.iter().enumerate() {
+    loop {
         cancel.check()?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Error::Timeout);
         }
-        let patience = if at + 1 < addresses.len() {
-            left.min(ADDRESS_TIMEOUT)
+        if let Some(address) = waiting.next().copied() {
+            let sender = sender.clone();
+            // Late winners are closed when nobody takes them from the channel.
+            std::thread::Builder::new()
+                .name("fang-connect".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let _ = sender.send(TcpStream::connect_timeout(&address, left));
+                })?;
+            running += 1;
+        } else if running == 0 {
+            return Err(last);
+        }
+        let patience = if waiting.len() > 0 {
+            NEXT_ATTEMPT
         } else {
             left
         };
-        match TcpStream::connect_timeout(address, patience) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => last = Error::Timeout,
-            Err(error) => last = Error::Connect(error.to_string()),
+        match results.recv_timeout(patience.min(left)) {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => {
+                running -= 1;
+                last = match error.kind() {
+                    io::ErrorKind::TimedOut => Error::Timeout,
+                    _ => Error::Connect(error.to_string()),
+                };
+            }
+            Err(_) => {}
         }
     }
-    Err(last)
 }
 
 /// TLS settings with their own memory of earlier sessions. Servers can recognise a
@@ -270,4 +317,42 @@ pub(crate) fn tls_config() -> Arc<ClientConfig> {
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config.resumption = Resumption::in_memory_sessions(16);
     Arc::new(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn mixes_address_kinds() {
+        let list = |text: &[&str]| -> Vec<SocketAddr> {
+            text.iter().map(|text| text.parse().unwrap()).collect()
+        };
+        let found = attempts(&list(&["[::1]:1", "[::2]:1", "[::3]:1", "1.1.1.1:1"]));
+        let want = [
+            "[::1]:1",
+            "1.1.1.1:1",
+            "[::2]:1",
+            "[::3]:1",
+            "[::1]:1",
+            "1.1.1.1:1",
+        ];
+        assert_eq!(found, list(&want));
+        assert_eq!(attempts(&list(&["1.1.1.1:1"])).len(), 2);
+        assert!(attempts(&[]).is_empty());
+    }
+
+    #[test]
+    fn does_not_wait_for_a_silent_address() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Reserved for documentation, so nobody answers there.
+        let silent = "192.0.2.1:9".parse().unwrap();
+        let start = Instant::now();
+        let order = [silent, server.local_addr().unwrap()];
+        let deadline = start + Duration::from_secs(10);
+        let stream = race(&order, &Cancel::new(), deadline).unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), server.local_addr().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 }
