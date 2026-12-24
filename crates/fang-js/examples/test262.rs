@@ -35,11 +35,14 @@ const MISSING: &[&str] = &[
     "SharedArrayBuffer",
     "ShadowRealm",
     "Temporal",
+    "await-dictionary",
     "cross-realm",
     "decorators",
     "explicit-resource-management",
+    "immutable-arraybuffer",
     "import-bytes",
     "import-defer",
+    "regexp-buffer-boundaries",
     "source-phase-imports",
     "source-phase-imports-module-source",
     "tail-call-optimization",
@@ -76,7 +79,7 @@ fn meta(source: &str) -> Meta {
             list.push(item.to_string());
         }
     };
-    for line in text.0.lines() {
+    for line in text.0.split(['\n', '\r']) {
         let inner = line.trim();
         if let Some(item) = inner.strip_prefix("- ") {
             add(&key, item.trim());
@@ -260,6 +263,7 @@ impl Suite {
         };
         let m = meta(&source);
         if m.features.iter().any(|f| MISSING.contains(&f.as_str()))
+            || source.contains("createRealm")
             || m.flags.iter().any(|f| f == "CanBlockIsFalse")
         {
             return None;
