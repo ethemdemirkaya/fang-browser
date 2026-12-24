@@ -29,6 +29,7 @@ Hepsini `crates/fang-sandbox/tests/restrictions.rs` sürecin içinden dener. Ayn
 | Bellekte yeni kod oluşturmak | Dinamik kod yasağı |
 | 1 GB'tan fazla bellek almak | İş nesnesi sınırı |
 | Tarayıcının açık dosyalarını devralmak | Açık tutamaç listesi (yalnızca iki boru) |
+| Aldığı yazı tipi dosyasını değiştirmek ya da çalıştırmak | Yalnızca okuma izinli tutamaç |
 
 Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, sıkı tutamaç denetimi, CFG (yalnızca sistem DLL'leri için), gölge yığın (işlemci destekliyorsa), Spectre önlemleri, uzantı noktaları kapalı.
 
@@ -36,7 +37,9 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - Boyut, sayı, metin ve adres sınırlıdır. Kuralı bozan sayfa süreci kapatılır.
 - Sayfanın adresini tarayıcı kendisi bilir, mesajdan almaz. Engelleme, çerez ve karışık içerik kararları ona göre verilir.
 - Çerezler sayfa sürecine hiç gönderilmez.
-- Sayfa yalnızca CSS ve resim isteyebilir. Gelen yanıt gerçekten CSS ya da resim değilse verilmez. Böylece ele geçirilmiş bir sayfa, başka sitedeki e-postanı "resim" diye okuyamaz.
+- Sayfa yalnızca CSS, resim ve yazı tipi isteyebilir. Gelen yanıt gerçekten bunlardan biri değilse verilmez. Böylece ele geçirilmiş bir sayfa, başka sitedeki e-postanı "resim" diye okuyamaz.
+- Bilgisayardaki yazı tiplerini yalnızca adıyla isteyebilir (en çok 500 kez, en çok 256 bayt). Ad hiçbir zaman dosya yolu sayılmaz, yalnızca kurulu yazı tiplerinin adlarıyla karşılaştırılır. Sayfa, dosyayı yalnızca okunabilen paylaşılan bellek olarak alır. Windows'un yazı tipi klasöründe olmayan dosyaların yolu kullanıcı adını içerebilir; bu yüzden onların yolsuz bir kopyası verilir.
+- Sayfanın getirdiği yazı tipleri (`@font-face`) yalnızca sayfa sürecinde açılır ve yorumlanır.
 - Site simgesini de sayfa süreci çözer. Tarayıcıya en çok 32×32 piksel gönderir, sayfa başına bir kez. Tarayıcı bunu kendi yazdığı küçük bir PNG olarak saklar ve sonra yalnızca o dosyayı okur.
 - Yalnızca `http` ve `https` bağlantıları açılır. Sayfa, `fang://` sayfalarını açamaz.
 - Mesaj yağmuru pencereyi kilitlemez.
@@ -63,6 +66,7 @@ Pencere boyundaki paylaşılan piksel belleği (yaklaşık 3 MB) bu sayılara da
 - **Kendi sayfasının verisi.** Ele geçirilen süreç, açtığı sayfayı ve o sayfanın resimlerini okuyabilir.
 - **Sahte siteler.** Yalıtım, kandırılmayı engellemez.
 - **Dışarı bilgi sızdırma.** Sayfa, resim adresinin içine bilgi koyup kendi sunucusuna gönderebilir.
+- **Kurulu yazı tiplerini öğrenme.** Ele geçirilen süreç hangi yazı tiplerinin kurulu olduğunu ad ad sorabilir. Bu, seni tanımaya yarayabilir.
 - **Yan kanal saldırıları.** Önlemler açık, garanti değildir.
 - **Yerel ağa istek.** Sayfa, evdeki cihazlara resim isteği gönderebilir; yanıtı yalnızca gerçekten resimse görür.
 
