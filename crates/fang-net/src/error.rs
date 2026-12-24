@@ -26,6 +26,8 @@ pub enum Error {
     TooManyRedirects,
     /// A secure page asked for something over plain http.
     MixedContent,
+    /// A secure server wanted a form to be repeated over plain http.
+    InsecureForm,
     /// The guard of the client refused this address.
     Blocked,
     Cancelled,
@@ -65,6 +67,9 @@ impl fmt::Display for Error {
             Self::TooLarge(limit) => write!(f, "The file is larger than {} MB", limit >> 20),
             Self::TooManyRedirects => f.write_str("The server redirected too many times"),
             Self::MixedContent => f.write_str("A secure page asked for an insecure file"),
+            Self::InsecureForm => {
+                f.write_str("The server wanted to send the form on without protection")
+            }
             Self::Blocked => f.write_str("The request was blocked"),
             Self::Cancelled => f.write_str("Loading was stopped"),
             Self::Protocol(why) => write!(f, "The server sent a broken answer: {why}"),

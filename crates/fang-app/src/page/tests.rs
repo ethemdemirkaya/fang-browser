@@ -488,6 +488,7 @@ fn notices_pages_that_hang() {
 fn gives_a_page_only_files_that_it_can_use() {
     let response = |kind: Option<&str>, status, body: &[u8]| Response {
         url: Url::parse("https://mail.test/").unwrap(),
+        method: "GET".into(),
         status,
         headers: kind
             .map(|kind| ("Content-Type".into(), kind.into()))

@@ -165,6 +165,15 @@ impl Request {
         Ok(())
     }
 
+    /// What was entered on the way to a secure server must not be repeated for everyone to read,
+    /// even if that server asks for it.
+    pub(crate) fn check_body(&self, was_secure: bool) -> Result<()> {
+        if was_secure && self.url.scheme() == "http" && !self.body.is_empty() {
+            return Err(Error::InsecureForm);
+        }
+        Ok(())
+    }
+
     /// Points the request to another address, after a redirect or a decision of the guard.
     /// Secrets that were meant for the first server do not go along.
     pub(crate) fn go_to(&mut self, mut url: Url) {

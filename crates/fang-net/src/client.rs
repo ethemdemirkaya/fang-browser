@@ -34,6 +34,8 @@ const USER_AGENT: &str = concat!("Fang/", env!("CARGO_PKG_VERSION"));
 pub struct Response {
     /// Final address after redirects.
     pub url: Url,
+    /// How the final address was asked. Most redirects turn a POST into a GET.
+    pub method: String,
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -50,6 +52,7 @@ impl Response {
 pub struct Partial<'a> {
     /// Address after the redirects.
     pub url: &'a Url,
+    pub method: &'a str,
     pub status: u16,
     pub headers: &'a [(String, String)],
     /// Everything since the start, decompressed.
@@ -127,6 +130,8 @@ struct Hop<'a> {
     tainted: bool,
     /// Another site was part of the redirects.
     cross_site: bool,
+    /// The body was already sent over https.
+    was_secure: bool,
     watch: RefCell<&'a mut dyn FnMut(Partial)>,
 }
 
@@ -161,6 +166,7 @@ impl Client {
             deadline: Instant::now() + request.timeout,
             tainted: false,
             cross_site: false,
+            was_secure: false,
             watch: RefCell::new(watch),
         };
         self.follow(&mut hop)
@@ -183,6 +189,8 @@ impl Client {
             }
             // Only now, because the guard can turn http into https.
             hop.request.check_mixed()?;
+            hop.request.check_body(hop.was_secure)?;
+            hop.was_secure |= hop.request.url.scheme() == "https";
             let parts = self.load(hop)?;
             let next = match parts.status {
                 301 | 302 | 303 | 307 | 308 => http::header(&parts.headers, "location"),
@@ -191,6 +199,7 @@ impl Client {
             let Some(location) = next else {
                 return Ok(Response {
                     url: hop.request.url.clone(),
+                    method: hop.request.method.clone(),
                     status: parts.status,
                     headers: parts.headers,
                     body: parts.body,
@@ -480,6 +489,7 @@ impl Hop<'_> {
         if !(300..400).contains(&status) {
             (self.watch.borrow_mut())(Partial {
                 url: &self.request.url,
+                method: &self.request.method,
                 status,
                 headers,
                 body,

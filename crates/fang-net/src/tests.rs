@@ -110,6 +110,38 @@ fn follows_redirects() {
 }
 
 #[test]
+fn repeats_forms_only_when_asked() {
+    let server = Server::start(|request| match path(request) {
+        "/303" => redirect("/next").replace("302", "303"),
+        "/307" => redirect("/next").replace("302", "307"),
+        _ => ok("", "ok"),
+    });
+    let client = Client::default();
+    let send = |path| {
+        let request = Request {
+            method: "POST".into(),
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: b"a=b".into(),
+            ..Request::page(server.at(path))
+        };
+        client.send(&request).unwrap().method
+    };
+    assert_eq!(
+        (send("/303").as_str(), send("/307").as_str()),
+        ("GET", "POST")
+    );
+    let seen = server.seen();
+    assert!(!seen[1].contains("Content-") && !seen[1].ends_with("a=b"));
+    assert!(seen[3].starts_with("POST /next ") && seen[3].ends_with("a=b"));
+
+    let mut request = Request::page(Url::parse("http://a.test/").unwrap());
+    assert_eq!(request.check_body(true), Ok(()));
+    request.body = b"a=b".into();
+    assert_eq!(request.check_body(false), Ok(()));
+    assert_eq!(request.check_body(true), Err(Error::InsecureForm));
+}
+
+#[test]
 fn refuses_redirects_out_of_the_web() {
     for target in [
         "file:///C:/secret",
