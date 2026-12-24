@@ -67,11 +67,48 @@ struct Compound {
     parts: Vec<Part>,
 }
 
+/// A set of ids, classes and tag names that may wrongly contain more than was added.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NameSet([u64; 4]);
+
+impl NameSet {
+    fn add(&mut self, kind: char, name: &str) {
+        // FNV-1a: short, and good enough to spread names over 256 bits.
+        let bytes = std::iter::once(kind as u8).chain(name.bytes());
+        let hash = bytes.fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let bit = hash >> 56;
+        self.0[(bit / 64) as usize] |= 1 << (bit % 64);
+    }
+
+    /// Adds all names of an element.
+    pub fn add_element(&mut self, element: &Element) {
+        self.add('t', &element.name);
+        if let Some(id) = element.attr("id") {
+            self.add('#', id);
+        }
+        let classes = element.attr("class").unwrap_or("");
+        for class in classes.split_ascii_whitespace() {
+            self.add('.', class);
+        }
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(&other.0)
+            .all(|(own, other)| own & other == *other)
+    }
+}
+
 /// One selector, stored from right to left because it is matched that way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selector {
     last: Compound,
     rest: Vec<(Combinator, Compound)>,
+    /// Names that some ancestor of the element must have.
+    above: NameSet,
     pub specificity: u32,
     pub pseudo: Option<Pseudo>,
 }
@@ -314,6 +351,19 @@ impl Compound {
             })
     }
 
+    fn add_names(&self, names: &mut NameSet) {
+        if let Some(tag) = &self.tag {
+            names.add('t', tag);
+        }
+        for part in &self.parts {
+            match part {
+                Part::Id(id) => names.add('#', id),
+                Part::Class(class) => names.add('.', class),
+                _ => {}
+            }
+        }
+    }
+
     fn specificity(&self) -> u32 {
         let most = |list: &[Selector]| list.iter().map(|s| s.specificity).max().unwrap_or(0);
         let parts = self.parts.iter().map(|part| match part {
@@ -438,9 +488,17 @@ impl Selector {
             .iter()
             .map(|(_, compound)| compound.specificity())
             .fold(last.specificity(), u32::saturating_add);
+        let mut above = NameSet::default();
+        for (combinator, compound) in &rest {
+            // Ancestors of a sibling are ancestors of the element too.
+            if matches!(combinator, Combinator::Descendant | Combinator::Child) {
+                compound.add_names(&mut above);
+            }
+        }
         Some(Self {
             last,
             rest,
+            above,
             specificity,
             pseudo: None,
         })
@@ -456,6 +514,11 @@ impl Selector {
             }
         }
         key
+    }
+
+    /// Quick test that sorts out most selectors: `above` has the names of all ancestors.
+    pub fn may_match(&self, above: &NameSet) -> bool {
+        above.contains(&self.above)
     }
 
     /// Whether the selector matches the element. `::before` and `::after` are ignored.
@@ -521,7 +584,18 @@ mod tests {
         let selector = Selector::parse(selector).expect(selector);
         let matcher = Matcher::new(&doc);
         let ids = doc.ids();
-        ids.filter(|id| selector.matches(&matcher, *id)).count()
+        let found = ids.filter(|id| selector.matches(&matcher, *id));
+        let above = |id| {
+            let mut names = NameSet::default();
+            let parents = std::iter::successors(doc.parent(id), |id| doc.parent(*id));
+            parents
+                .filter_map(|id| doc.element(id))
+                .for_each(|element| names.add_element(element));
+            names
+        };
+        found
+            .inspect(|id| assert!(selector.may_match(&above(*id))))
+            .count()
     }
 
     #[test]

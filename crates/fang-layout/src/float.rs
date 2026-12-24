@@ -2,6 +2,7 @@
 
 use crate::Rect;
 use crate::flow::{Elem, Flow, across, along, margins};
+use crate::inline::SLACK;
 use fang_css::{Clear, Float};
 use fang_dom::NodeId;
 use std::cell::Cell;
@@ -118,11 +119,11 @@ impl<'a> Flow<'a> {
 
     /// Moves the current position below floats until a line of this width fits.
     pub fn find_room(&mut self, width: f32) {
-        if self.cx.floats.list.is_empty() || width <= self.line_space().1 + 0.01 {
+        if self.cx.floats.list.is_empty() || width <= self.line_space().1 + SLACK {
             return;
         }
         self.commit();
-        while width > self.line_space().1 + 0.01 {
+        while width > self.line_space().1 + SLACK {
             match self.cx.floats.next_end(self.cx.y) {
                 Some(end) => self.cx.y = end,
                 None => return,
@@ -174,7 +175,7 @@ impl<'a> Flow<'a> {
         let floats = &self.cx.floats;
         let mut y = self.cx.y + self.cx.margin;
         y = y.max(floats.top).max(floats.end(style.clear));
-        while outer > self.space_at(y).1 + 0.01 {
+        while outer > self.space_at(y).1 + SLACK {
             match self.cx.floats.next_end(y) {
                 Some(end) => y = end,
                 None => break,
@@ -215,7 +216,7 @@ impl<'a> Flow<'a> {
                 Some(self.cx.floats.bottom()).filter(|end| *end > self.cx.y)
             };
             match end {
-                Some(end) if width > right - left + 0.01 => self.cx.y = end,
+                Some(end) if width > right - left + SLACK => self.cx.y = end,
                 _ => {
                     let x = self.cx.left + self.block_x(style, width);
                     return (x.min(right - width).max(left), width);

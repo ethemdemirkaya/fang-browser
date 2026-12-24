@@ -2,6 +2,7 @@
 
 use crate::Rect;
 use crate::flow::{Elem, Flow, Placed, across, along, margins, sides};
+use crate::inline::SLACK;
 use crate::measure::Widths;
 use fang_css::{Edges, ItemAlign, Justify, Overflow, Size, Style};
 
@@ -250,7 +251,7 @@ impl<'a> Flow<'a> {
         let mut lines = Vec::new();
         let (mut start, mut used) = (0, 0.0);
         for (at, item) in items.iter().enumerate() {
-            if rare.flex_wrap && at > start && used + item.outer() > width + 0.01 {
+            if rare.flex_wrap && at > start && used + item.outer() > width + SLACK {
                 lines.push(start..at);
                 (start, used) = (at, 0.0);
             }

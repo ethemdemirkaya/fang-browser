@@ -2,7 +2,7 @@
 
 use crate::hints::hints;
 use crate::parser::{Declaration, Property, Stylesheet, declarations, find};
-use crate::selector::{Key, Matcher, Pseudo};
+use crate::selector::{Key, Matcher, NameSet, Pseudo};
 use crate::style::{Content, Display, Draft, Style};
 use crate::value::{Units, Viewport};
 use crate::vars::Vars;
@@ -132,11 +132,15 @@ impl<'a> Cascade<'a> {
         with: &Matcher,
         id: NodeId,
         element: &Element,
+        above: &NameSet,
     ) -> Vec<RuleRef> {
         let selector = |(s, r): RuleRef| &self.sheets[s as usize].rules[r as usize].selector;
         let mut found: Vec<RuleRef> = rules
             .candidates(element)
-            .filter(|rule| selector(*rule).matches(with, id))
+            .filter(|rule| {
+                let selector = selector(*rule);
+                selector.may_match(above) && selector.matches(with, id)
+            })
             .collect();
         found.sort_unstable_by_key(|(s, r)| (*s > 0, selector((*s, *r)).specificity, *s, *r));
         found.dedup();
@@ -210,8 +214,15 @@ impl<'a> Cascade<'a> {
         }) as u32
     }
 
-    fn element(&mut self, with: &Matcher, id: NodeId, element: &Element, parent: u32) -> u32 {
-        let found = self.matching(&self.rules, with, id, element);
+    fn element(
+        &mut self,
+        with: &Matcher,
+        id: NodeId,
+        element: &Element,
+        parent: u32,
+        above: &NameSet,
+    ) -> u32 {
+        let found = self.matching(&self.rules, with, id, element, above);
         let hints = hints(with.doc, id, element);
         let inline = element.attr("style").map(declarations).unwrap_or_default();
         let inputs = (parent, found, hints);
@@ -243,8 +254,9 @@ impl<'a> Cascade<'a> {
         id: NodeId,
         element: &Element,
         parent: u32,
+        above: &NameSet,
     ) -> Option<(u32, Box<str>)> {
-        let found = self.matching(&self.pseudo_rules[which], with, id, element);
+        let found = self.matching(&self.pseudo_rules[which], with, id, element, above);
         if found.is_empty() {
             return None;
         }
@@ -336,6 +348,14 @@ fn unescape(text: &str, out: &mut String) {
     }
 }
 
+fn names_above(doc: &Document, id: NodeId) -> NameSet {
+    let mut names = NameSet::default();
+    std::iter::successors(doc.parent(id), |id| doc.parent(*id))
+        .filter_map(|id| doc.element(id))
+        .for_each(|element| names.add_element(element));
+    names
+}
+
 /// Computes the style of every node. `sheets` are the page's own stylesheets, in order.
 pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Styles {
     let built_in = Stylesheet::parse(include_str!("ua.css"), viewport);
@@ -344,6 +364,8 @@ pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Sty
     let matcher = Matcher::new(doc);
     let mut index = vec![0; doc.len()];
     let mut generated = HashMap::new();
+    // Names of all ancestors, for the open elements only.
+    let mut path: Vec<(NodeId, NameSet)> = Vec::new();
     // Parents are always created before their children.
     for id in doc.ids() {
         let Some(parent) = doc.parent(id) else {
@@ -359,14 +381,25 @@ pub fn compute(doc: &Document, sheets: &[Stylesheet], viewport: Viewport) -> Sty
                 continue;
             }
         };
-        let style = cascade.element(&matcher, id, element, parent_style);
+        while path.last().is_some_and(|(open, _)| *open != parent) {
+            path.pop();
+        }
+        let above = match path.last() {
+            Some((_, names)) => *names,
+            // Only when nodes were not created in document order.
+            None => names_above(doc, id),
+        };
+        let mut names = above;
+        names.add_element(element);
+        path.push((id, names));
+        let style = cascade.element(&matcher, id, element, parent_style, &above);
         index[id.index()] = style;
         if parent == doc.root() {
             cascade.units.rem = cascade.list[style as usize].font_size;
         }
         if cascade.list[style as usize].display != Display::None {
             for which in 0..2 {
-                if let Some(found) = cascade.pseudo(which, &matcher, id, element, style) {
+                if let Some(found) = cascade.pseudo(which, &matcher, id, element, style, &above) {
                     generated.insert((id, which == 1), found);
                 }
             }

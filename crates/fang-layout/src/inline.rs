@@ -10,6 +10,8 @@ const MARKER_GAP: f32 = 8.0;
 /// Words are only cut between letters if a line has room for at least this many em.
 /// Narrower boxes would show one letter per line, so there the word sticks out instead.
 const MIN_CUT: f32 = 3.0;
+/// Rounding must not break a line that was measured to fit exactly.
+pub(crate) const SLACK: f32 = 0.01;
 const TAB: &str = "        ";
 
 /// The number or bullet of a list item, waiting for the first line of the item.
@@ -305,7 +307,7 @@ impl<'a> Flow<'a> {
         while !word.is_empty() {
             let (part, rest) = word.split_at(if wraps { unbroken(word) } else { word.len() });
             let width = self.fonts.width(font, part);
-            if wraps && width > self.cx.width && self.cx.width >= MIN_CUT * font.size {
+            if wraps && width > self.cx.width + SLACK && self.cx.width >= MIN_CUT * font.size {
                 self.long_word(part, style);
             } else {
                 self.push(Part::Text(part), width, style);
@@ -324,7 +326,7 @@ impl<'a> Flow<'a> {
         for (at, char) in word.char_indices() {
             let advance = self.fonts.advance(font, char);
             let used = self.cx.line.width + width;
-            if used > 0.0 && used + advance > self.line_space().1 {
+            if used > 0.0 && used + advance > self.line_space().1 + SLACK {
                 self.push(Part::Text(&word[start..at]), width, style);
                 self.end_line();
                 (start, width) = (at, 0.0);
@@ -349,8 +351,7 @@ impl<'a> Flow<'a> {
         if is_space {
             return;
         }
-        // Rounding must not break a line that was measured to fit exactly.
-        while self.cx.line.width > self.line_space().1 + 0.01 {
+        while self.cx.line.width > self.line_space().1 + SLACK {
             if self.cx.line.cut == 0 {
                 return self.find_room(self.cx.line.width);
             }

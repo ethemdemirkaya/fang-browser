@@ -779,3 +779,23 @@ fn survives_hostile_flex_and_grid() {
     let css = "div{display:grid; grid-template-columns:repeat(500, 1px)}";
     page(&format!("<div>{}", "<b></b>".repeat(5000)), css);
 }
+
+#[test]
+fn breaks_between_unbreakable_links() {
+    let css = "table{width:100px} a{white-space:nowrap} li{display:inline} \
+               li::after{content:' - '}";
+    let html = format!(
+        "<table><td><ul>{}</table>",
+        "<li><a>one two</a></li>".repeat(20)
+    );
+    let found = page(&html, css);
+    assert!(texts(&found).iter().all(|text| text.1 < 100.0));
+}
+
+#[test]
+fn keeps_words_that_fit_exactly() {
+    for word in ["precipitation", "Constantinople", "international"] {
+        let html = format!("<table width=1><td>an <b>{word}</b> or two</table>");
+        find(&page(&html, ""), word);
+    }
+}

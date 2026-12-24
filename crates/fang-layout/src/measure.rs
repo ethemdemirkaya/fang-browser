@@ -32,7 +32,9 @@ struct Meter {
     /// Width of the current line, and of its last part that cannot be broken.
     line: f32,
     run: f32,
-    space: f32,
+    /// A space that waits for the next word, and whether the line may break there. The
+    /// text of the space decides that, not the word after it.
+    space: Option<(f32, bool)>,
 }
 
 impl Meter {
@@ -46,11 +48,22 @@ impl Meter {
         self.run += width;
     }
 
+    fn flush_space(&mut self) {
+        match self.space.take() {
+            Some((width, true)) => {
+                self.cut();
+                self.line += width;
+            }
+            Some((width, false)) => self.add(width),
+            None => {}
+        }
+    }
+
     fn end_line(&mut self) {
         self.cut();
         self.all.max = self.all.max.max(self.line);
         self.line = 0.0;
-        self.space = 0.0;
+        self.space = None;
     }
 }
 
@@ -163,8 +176,9 @@ impl<'a> Flow<'a> {
         } else if style.display.is_inline() {
             // Boxes and pictures between words.
             let widths = self.outer_widths(elem).add(margin);
+            meter.flush_space();
             meter.cut();
-            meter.line += widths.max + std::mem::take(&mut meter.space);
+            meter.line += widths.max;
             meter.all.min = meter.all.min.max(widths.min);
         } else {
             let widths = self.outer_widths(elem).add(margin);
@@ -181,7 +195,7 @@ impl<'a> Flow<'a> {
                 if space.keeps_lines() {
                     meter.end_line();
                 } else if meter.line > 0.0 {
-                    meter.space = self.fonts.advance(font, ' ');
+                    meter.space = Some((self.fonts.advance(font, ' '), space.wraps()));
                 }
             }
             if space.keeps_spaces() {
@@ -197,18 +211,10 @@ impl<'a> Flow<'a> {
             }
             for (at, mut word) in line.split(|c: char| c.is_ascii_whitespace()).enumerate() {
                 if at > 0 && meter.line > 0.0 {
-                    meter.space = self.fonts.advance(font, ' ');
+                    meter.space = Some((self.fonts.advance(font, ' '), space.wraps()));
                 }
                 while !word.is_empty() {
-                    if meter.space > 0.0 {
-                        if space.wraps() {
-                            meter.cut();
-                            meter.line += meter.space;
-                        } else {
-                            meter.add(meter.space);
-                        }
-                        meter.space = 0.0;
-                    }
+                    meter.flush_space();
                     let end = if space.wraps() {
                         unbroken(word)
                     } else {
