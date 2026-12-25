@@ -104,9 +104,14 @@ impl Resolver<'_> {
             return value.as_deref().map(Into::into);
         }
         let Some(raw) = self.raw.get(name) else {
-            let found = self.parent.and_then(|vars| vars.get(name));
-            let initial = || self.registry.get(name)?.initial.as_deref();
-            return found.or_else(initial).map(Into::into);
+            let known = self.registry.get(name);
+            let found = self.parent.and_then(|vars| match known {
+                // Ancestors were already left out, so there is no need to search them.
+                Some(known) if !known.inherits => vars.own.get(name)?.as_deref(),
+                _ => vars.get(name),
+            });
+            let found = found.or_else(|| known?.initial.as_deref());
+            return found.map(Into::into);
         };
         // Until the value is known it counts as invalid, which also ends loops.
         self.done.insert(name.into(), None);

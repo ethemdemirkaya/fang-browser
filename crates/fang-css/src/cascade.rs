@@ -199,24 +199,21 @@ impl<'a> Cascade<'a> {
         element: &Element,
         above: &NameSet,
     ) -> Vec<RuleRef> {
-        let selector = |(s, r): RuleRef| &self.sheets[s as usize].rules[r as usize].selector;
-        let layer = |(s, r): RuleRef| {
-            let layer = self.sheets[s as usize].rules[r as usize].layer;
-            self.layers[s as usize][usize::from(layer)]
-        };
-        let mut found: Vec<RuleRef> = rules
+        let mut found: Vec<_> = rules
             .candidates(element)
-            .filter(|rule| {
-                let selector = selector(*rule);
-                selector.may_match(above) && selector.matches(with, id)
+            .filter_map(|(s, r)| {
+                let rule = &self.sheets[s as usize].rules[r as usize];
+                let selector = &rule.selector;
+                if !selector.may_match(above) || !selector.matches(with, id) {
+                    return None;
+                }
+                let layer = self.layers[s as usize][usize::from(rule.layer)];
+                Some((s > 0, layer, selector.specificity, s, r))
             })
             .collect();
-        found.sort_unstable_by_key(|(s, r)| {
-            let rule = (*s, *r);
-            (*s > 0, layer(rule), selector(rule).specificity, *s, *r)
-        });
+        found.sort_unstable();
         found.dedup();
-        found
+        found.into_iter().map(|(.., s, r)| (s, r)).collect()
     }
 
     /// Applies declarations on top of the parent's style.
