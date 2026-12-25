@@ -386,7 +386,11 @@ impl Page for Stage {
     }
 
     fn arrived(&mut self) -> Vec<(NodeId, bool)> {
-        std::mem::take(&mut self.content.arrived)
+        let mut arrived = std::mem::take(&mut self.content.arrived);
+        // Films do not tell when the picture in front of them is there.
+        let doc = &self.content.doc;
+        arrived.retain(|(id, _)| (doc.element(*id)).is_none_or(|own| &*own.name != "video"));
+        arrived
     }
 
     fn log(&mut self, text: &str) {

@@ -756,6 +756,46 @@ fn shows_what_scripts_change_later() {
 }
 
 #[test]
+fn pictures_follow_scripts() {
+    const RED: &str = "data:image/gif;base64,R0lGODdhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs=";
+    let mut test = html(&format!(
+        "<style>*{{margin:0}} svg,img,video{{display:block;width:300px;height:200px}}</style>\
+         <svg viewBox='0 0 3 2'><path d='M0 0h3v2H0z' fill='#0000ff'/></svg>\
+         <script>let n = 0, svg = document.querySelector('svg'), path = svg.firstChild;\
+         let steps = [() => path.setAttribute('fill', '#00ff00'),\
+         () => path.style.fill = '#00ffff',\
+         () => {{ let p = path.cloneNode(); p.style.fill = '#ffff00'; svg.append(p) }},\
+         () => svg.innerHTML = '<rect width=3 height=2 fill=\"#ff00ff\" />',\
+         () => {{ let i = new Image; i.src = '{RED}'; svg.replaceWith(i) }},\
+         () => document.querySelector('img').src = 'data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"3\" height=\"2\"><rect width=\"3\" height=\"2\" fill=\"lime\"/></svg>',\
+         () => {{ let v = document.createElement('video'); document.querySelector('img').replaceWith(v); v.setAttribute('poster', '{RED}') }}];\
+         addEventListener('keydown', () => {{ steps[n++](); document.title = n }})</script>",
+    ));
+    assert_eq!(pixels(test.complete(), LOOK)[30_150], 0x0000ff);
+    let colors = [
+        0x00ff00, 0x00ffff, 0xffff00, 0xff00ff, 0xff0000, 0x00ff00, 0xff0000,
+    ];
+    for (step, color) in (1..).zip(colors) {
+        let page = test.page.as_mut().unwrap();
+        page.input(Input::Key {
+            key: Key::Escape,
+            shift: false,
+            control: false,
+        });
+        title(&mut test, &step.to_string());
+        loop {
+            let page = test.page.as_mut().unwrap();
+            let shown = pixels(page, LOOK)[30_150];
+            if shown == color {
+                break;
+            }
+            let news = test.events.recv_timeout(Duration::from_secs(5));
+            news.unwrap_or_else(|_| panic!("step {step} shows {shown:06x}"));
+        }
+    }
+}
+
+#[test]
 fn scripts_hear_of_clicks_and_keys() {
     let mut test = html(
         "<body style=margin:0><div id=a style=height:50px></div>\
