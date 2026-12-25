@@ -4,12 +4,13 @@
 //! process is treated as hostile: it may have been taken over by the page.
 
 use crate::forms::{Input, MAX_SUBMISSION, Pick, Private, Status, Submission};
+use crate::target::{MAX_SAVE, Target, put, take};
 use crate::wire::{Broken, Reader, Result, Writer};
 use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -18,8 +19,11 @@ pub const MAX_FROM_PAGE: usize = 1 << 20;
 pub const MAX_URL: usize = 64 << 10;
 pub const MAX_TITLE: usize = 4 << 10;
 const MAX_KIND: usize = 1 << 10;
-/// The tag of the only message from a page that may be longer.
+/// The tags of the messages from a page that may be longer.
 const SUBMIT: u8 = 7;
+const COPY: u8 = 9;
+/// Text that is copied at once. A whole book fits.
+pub const MAX_COPY: usize = 16 << 20;
 /// Text to find in the page.
 pub const MAX_FIND: usize = 4 << 10;
 /// Name of an installed font.
@@ -183,6 +187,8 @@ pub enum FromPage {
         waiting: u32,
         /// The address of the link under the pointer.
         link: Option<String>,
+        /// The link is meant for saving, with this name if there is one.
+        save: Option<String>,
         status: Status,
     },
     Found {
@@ -209,6 +215,11 @@ pub enum FromPage {
     Reveal {
         y: f32,
         height: f32,
+    },
+    /// The answer to [`Input::Menu`] with the same number.
+    Target {
+        number: u32,
+        target: Target,
     },
 }
 
@@ -517,6 +528,7 @@ impl FromPage {
                 height,
                 waiting,
                 link,
+                save,
                 status,
             } => {
                 out.u8(5);
@@ -528,6 +540,7 @@ impl FromPage {
                 if let Some(link) = link {
                     out.text(link);
                 }
+                put(&mut out, save.as_deref(), MAX_SAVE);
                 status.write(&mut out);
             }
             Self::Found { number, found } => {
@@ -568,13 +581,18 @@ impl FromPage {
                 pick.write(&mut out);
             }
             Self::Copy(text) => {
-                out.u8(9);
+                out.u8(COPY);
                 out.text(&text.0);
             }
             Self::Reveal { y, height } => {
                 out.u8(10);
                 out.f32(*y);
                 out.f32(*height);
+            }
+            Self::Target { number, target } => {
+                out.u8(13);
+                out.u32(*number);
+                target.write(&mut out);
             }
         }
         send(to, out, &[])
@@ -583,6 +601,7 @@ impl FromPage {
     pub fn receive(from: &mut impl Read) -> io::Result<Self> {
         let max = |tag| match tag {
             SUBMIT => MAX_SUBMISSION,
+            COPY => MAX_COPY + 5,
             _ => MAX_FROM_PAGE,
         };
         Self::parse(&receive(from, max)?).map_err(io::Error::other)
@@ -625,6 +644,7 @@ impl FromPage {
                 } else {
                     None
                 },
+                save: take(&mut from, MAX_SAVE)?,
                 status: Status::read(&mut from)?,
             },
             6 => Self::Found {
@@ -633,10 +653,14 @@ impl FromPage {
             },
             SUBMIT => Self::Submit(Submission::read(&mut from)?),
             8 => Self::Pick(Pick::read(&mut from)?),
-            9 => Self::Copy(Private(from.text(MAX_FROM_PAGE)?)),
+            9 => Self::Copy(Private(from.text(MAX_COPY)?)),
             10 => Self::Reveal {
                 y: read_height(&mut from)?,
                 height: read_height(&mut from)?,
+            },
+            13 => Self::Target {
+                number: from.u32()?,
+                target: Target::read(&mut from)?,
             },
             11 => Self::Icon(if from.bool()? {
                 Some(read_icon(&mut from)?)
@@ -667,6 +691,7 @@ impl FromPage {
 mod tests {
     use super::*;
     use crate::forms::{Key, Wants};
+    use crate::target::Field;
     use fang_forms::{Encoding, Entry, File, Value};
 
     const LOOK: Look = Look {
@@ -754,6 +779,11 @@ mod tests {
                 y: 1.0,
                 by: -100.0,
             }),
+            ToPage::Input(Input::Menu {
+                number: 6,
+                x: 1.0,
+                y: 2.0,
+            }),
             ToPage::Input(Input::Active(true)),
             ToPage::Input(Input::Files(vec![File {
                 number: 3,
@@ -787,6 +817,7 @@ mod tests {
                 height: 1234.5,
                 waiting: 2,
                 link: Some("https://b.test/".into()),
+                save: Some("ı.txt".into()),
                 status: Status {
                     wants: Wants::Arrows,
                     open: true,
@@ -809,6 +840,7 @@ mod tests {
                 ]),
                 new_tab: true,
                 secret: false,
+                save: None,
             }),
             FromPage::Pick(Pick {
                 multiple: true,
@@ -818,6 +850,25 @@ mod tests {
             FromPage::Reveal {
                 y: 10.0,
                 height: 20.0,
+            },
+            FromPage::Target {
+                number: 6,
+                target: Target {
+                    link: Some("https://a.test/b".into()),
+                    save: None,
+                    picture: Some("https://a.test/c.png".into()),
+                    selected: Private("seçilen".into()),
+                    field: Some(Field {
+                        editable: true,
+                        filled: false,
+                        selected: true,
+                        secret: false,
+                    }),
+                },
+            },
+            FromPage::Target {
+                number: 7,
+                target: Target::default(),
             },
             FromPage::Found {
                 number: 4,
@@ -898,7 +949,7 @@ mod tests {
         let mut from = &[0xff, 0xff, 0xff, 0xff, 0, 0][..];
         assert!(FromPage::receive(&mut from).is_err());
         assert_eq!(from.len(), 1);
-        // Only forms may be longer than other messages.
+        // Only forms and copied text may be longer than other messages.
         let long = |tag| [&[0, 0, 0x20, 0, tag][..], &vec![0; 0x20_0000 - 1]].concat();
         let kind = |tag| {
             let error = FromPage::receive(&mut &long(tag)[..]).unwrap_err();
@@ -906,6 +957,7 @@ mod tests {
         };
         assert_eq!(kind(4), Broken::TooLarge.to_string());
         assert_eq!(kind(7), Broken::Long.to_string());
+        assert_eq!(kind(9), Broken::Long.to_string());
         assert!(FromPage::receive(&mut &[0, 0, 0, 0, 4][..]).is_err());
         // A length that is not there does not reserve memory.
         assert!(FromPage::receive(&mut &[0xff, 0xff, 0x0f, 0, 4][..]).is_err());
@@ -917,6 +969,7 @@ mod tests {
             out.u8(1);
             out.f32(height);
             out.u32(0);
+            out.u8(0);
             out.u8(0);
             Status::default().write(&mut out);
             FromPage::parse(&out.0)

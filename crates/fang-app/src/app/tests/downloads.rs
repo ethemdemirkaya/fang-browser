@@ -53,13 +53,13 @@ impl Browser {
         browser
     }
 
-    fn infos(&self) -> Vec<Info> {
+    pub fn infos(&self) -> Vec<Info> {
         let infos = self.app.download_infos();
         infos.into_iter().map(|(_, info)| info).collect()
     }
 
     /// Waits until this is true for the newest download.
-    fn until(&mut self, done: impl Fn(&Info) -> bool) -> Info {
+    pub fn until(&mut self, done: impl Fn(&Info) -> bool) -> Info {
         let start = Instant::now();
         loop {
             if let Some(info) = self.infos().into_iter().next()
@@ -76,7 +76,7 @@ impl Browser {
         }
     }
 
-    fn until_stage(&mut self, stage: Stage) -> Info {
+    pub fn until_stage(&mut self, stage: Stage) -> Info {
         self.until(|info| info.stage == stage && !info.busy)
     }
 

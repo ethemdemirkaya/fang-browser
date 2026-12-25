@@ -496,6 +496,7 @@ fn does_not_believe_a_page() {
                         height: 5.0,
                         waiting: 0,
                         link: Some("file:///C:/Windows/win.ini".into()),
+                        save: None,
                         status: Default::default(),
                     },
                 );

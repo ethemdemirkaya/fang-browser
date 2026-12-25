@@ -23,7 +23,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(label: impl Into<String>, detail: &'static str, action: Action) -> Self {
+    pub fn new(label: impl Into<String>, detail: &'static str, action: Action) -> Self {
         Self {
             label: label.into(),
             detail,
@@ -75,7 +75,16 @@ fn mark_items(marks: &[Bookmark]) -> Vec<Option<Item>> {
 }
 
 impl App {
-    fn open_popup(&mut self, (x, y): (f32, f32), items: Vec<Option<Item>>) {
+    pub fn open_popup(&mut self, place: (f32, f32), items: Vec<Option<Item>>) {
+        if self.focus == Focus::Address {
+            self.focus = Focus::Page;
+            self.sync();
+        }
+        self.show_popup(place, items);
+    }
+
+    /// Opens a menu that leaves the focus where it is.
+    pub fn show_popup(&mut self, (x, y): (f32, f32), items: Vec<Option<Item>>) {
         self.overlay = Overlay::Popup(Popup {
             x,
             y,
@@ -83,10 +92,6 @@ impl App {
             scroll: 0.0,
             main: false,
         });
-        if self.focus == Focus::Address {
-            self.focus = Focus::Page;
-            self.sync();
-        }
         self.redraw();
     }
 

@@ -421,14 +421,9 @@ impl App {
         );
     }
 
-    /// Another program can hold the clipboard; then nothing happens.
-    pub fn copy_text(&self, text: &str) {
-        // Tests leave the clipboard of the person alone.
-        if !cfg!(test)
-            && let Ok(mut clipboard) = arboard::Clipboard::new()
-        {
-            let _ = clipboard.set_text(text);
-        }
+    pub fn is_saved(&self, id: u64) -> bool {
+        let mut list = self.downloads.list.iter();
+        list.any(|entry| entry.transfer.id == id && entry.opens())
     }
 
     /// Opens the dialog of Windows on its own thread.
@@ -501,7 +496,8 @@ impl App {
             Act::Show => shell::show(&entry.info.path),
             Act::CopyLink => {
                 let address = entry.info.url.to_string();
-                return self.copy_text(&address);
+                self.copy_text(&address);
+                return;
             }
             Act::Remove => return self.remove_download(id),
         }

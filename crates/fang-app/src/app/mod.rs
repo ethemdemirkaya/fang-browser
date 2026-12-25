@@ -3,6 +3,8 @@
 
 mod card;
 mod clear;
+mod clipboard;
+mod context;
 mod downloads;
 mod engines;
 mod find;
@@ -35,6 +37,7 @@ use crate::profile::{BarMode, Profile, Settings, Trouble, Worker, clear_on_exit,
 use crate::strings::strings;
 use crate::tabs::{Tab, Tabs, is_web, shown_address, typed_address, zoom_step};
 use clear::{ClearDialog, CloseDialog, Closing};
+use context::{Choice, Context};
 use downloads::{Act, Downloads, DownloadsPage};
 use engines::EngineDialog;
 use fang_css::Viewport;
@@ -147,6 +150,8 @@ pub enum Action {
     /// Something with the download of this number.
     Download(u64, Act),
     ClearList,
+    /// A row in the menu of a page or a text field.
+    Context(Choice),
     OpenDownloadFolder,
     ChooseDownloadFolder,
     /// Deletes the cookies of the open site.
@@ -305,6 +310,7 @@ pub struct App {
     omnibox: Omnibox,
     focus: Focus,
     grants: Grants,
+    context: Context,
     find: Option<FindBar>,
     overlay: Overlay,
     inner: Option<Inner>,
@@ -438,6 +444,7 @@ impl App {
             omnibox: Omnibox::default(),
             focus: Focus::Page,
             grants: Grants::default(),
+            context: Context::default(),
             find: None,
             overlay: Overlay::None,
             inner: None,
@@ -1350,6 +1357,7 @@ impl App {
                 self.choose_clear(action);
             }
             Action::Download(id, act) => self.do_download(id, act),
+            Action::Context(choice) => self.choose_in_menu(choice),
             Action::ClearList => self.clear_downloads(fang_store::Time::MIN),
             Action::OpenDownloadFolder => {
                 crate::downloads::shell::show(&self.download_folder());

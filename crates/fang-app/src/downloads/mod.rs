@@ -95,7 +95,7 @@ pub struct Info {
     /// The person is choosing a place right now.
     pub choosing: bool,
     chosen: Option<PathBuf>,
-    complete: bool,
+    pub complete: bool,
     kept: bool,
     /// Something was sent without protection although the page was secure.
     insecure: bool,

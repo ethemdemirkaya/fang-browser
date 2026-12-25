@@ -14,7 +14,7 @@ use fang_dom::{Document, NodeId};
 use fang_forms::{Kind, Method, Plan, Step, form_of, is_disabled, labelled};
 use fang_layout::{Page, Rect};
 use fang_net::Url;
-use fang_sandbox::forms::{Input, Key, Pick, Private, Status, Submission, Wants};
+use fang_sandbox::forms::{Input, Key, Pick, Status, Submission, Wants};
 use fang_sandbox::message::{FromPage, Look};
 use fang_text::Fonts;
 use std::time::{Duration, Instant};
@@ -75,6 +75,7 @@ impl Desk<'_> {
             } => self.press(x, y, clicks, shift),
             Input::Drag { x, y } => self.drag(x, y),
             Input::Release { x, y, control } => self.release(x, y, control),
+            Input::Menu { number, x, y } => self.menu(number, (x, y)),
             Input::Key {
                 key,
                 shift,
@@ -101,7 +102,7 @@ impl Desk<'_> {
     }
 
     /// Closes what is open above the page. Returns whether there was something.
-    fn close(&mut self) -> bool {
+    pub(super) fn close(&mut self) -> bool {
         let open = self.forms.popup.take().is_some() | self.forms.bubble.take().is_some();
         if open {
             self.change.add(Change::PAINT);
@@ -111,7 +112,7 @@ impl Desk<'_> {
 
     // The focus.
 
-    fn can_focus(&self, id: NodeId) -> bool {
+    pub(super) fn can_focus(&self, id: NodeId) -> bool {
         let Some(element) = self.doc.element(id) else {
             return false;
         };
@@ -292,8 +293,10 @@ impl Desk<'_> {
         let found = hit(self.layout, x, y + self.look.scroll);
         self.set_active(found);
         let Some(id) = found else {
-            return self.focus(None, false);
+            self.focus(None, false);
+            return self.press_text((x, y), clicks, shift);
         };
+        self.unselect();
         if named(self.doc, id, "label") {
             return;
         }
@@ -332,6 +335,7 @@ impl Desk<'_> {
     }
 
     fn drag(&mut self, x: f32, y: f32) {
+        self.drag_text((x, y));
         if self.forms.selecting
             && let Some(id) = self.forms.focus
             && let Some(at) = self.position(id, x, y)
@@ -345,6 +349,7 @@ impl Desk<'_> {
 
     fn release(&mut self, x: f32, y: f32, control: bool) {
         self.forms.selecting = false;
+        self.forms.selection.mouse = None;
         let pressed = self.forms.active;
         self.set_active(None);
         let found = hit(self.layout, x, y + self.look.scroll);
@@ -423,7 +428,10 @@ impl Desk<'_> {
     }
 
     fn open_link(&mut self, id: NodeId, new_tab: bool) {
-        let href = self.doc.element(id).and_then(|link| link.attr("href"));
+        let link = self.doc.element(id);
+        let href = link.and_then(|link| link.attr("href"));
+        let save = link.and_then(|link| link.attr("download"));
+        let save = save.map(str::to_owned);
         let Some(url) = href.and_then(|href| self.base.join(href.trim()).ok()) else {
             return;
         };
@@ -434,6 +442,7 @@ impl Desk<'_> {
             entries: None,
             new_tab,
             secret: false,
+            save,
         });
     }
 
@@ -474,7 +483,7 @@ impl Desk<'_> {
     }
 
     /// The position in the text of a field at this place of the window.
-    fn position(&self, id: NodeId, x: f32, y: f32) -> Option<usize> {
+    pub(super) fn position(&self, id: NodeId, x: f32, y: f32) -> Option<usize> {
         let rect = inside(self.layout, id)?;
         let view = self.view();
         let text = view.text(id);
@@ -585,8 +594,13 @@ impl Desk<'_> {
         if key == Key::Tab {
             return self.tab(!shift);
         }
-        let Some(id) = self.forms.focus else { return };
-        match kind(self.doc, id) {
+        let focus = self.forms.focus;
+        let field = focus.and_then(|id| kind(self.doc, id));
+        if !field.is_some_and(Kind::is_text) && self.select_key(key) {
+            return;
+        }
+        let Some(id) = focus else { return };
+        match field {
             Some(kind) if kind.is_text() => self.text_key(id, kind, key, shift, control),
             Some(Kind::Select) if is_list(self.doc, id) => match key {
                 Key::Up | Key::Left => self.step(id, false),
@@ -672,7 +686,7 @@ impl Desk<'_> {
                     .editor(id)
                     .map(|editor| editor.selected());
                 if let Some(text) = selected.filter(|text| !text.is_empty() && !secret) {
-                    self.out.push(FromPage::Copy(Private(text.to_owned())));
+                    self.copy(text.to_owned());
                     if key == Key::Cut && editable {
                         self.change_text(id, |editor| editor.insert(""));
                     }
@@ -983,6 +997,7 @@ impl Desk<'_> {
             entries: Some(plan.entries),
             new_tab: new_tab || plan.new_tab,
             secret: plan.secret,
+            save: None,
         };
         if submission.fits() {
             self.send(submission);
@@ -1029,6 +1044,7 @@ impl Desk<'_> {
             status.up = scroll > 0.0;
             status.down = scroll + room + 1.0 < content;
         }
+        status.text |= hit(self.layout, x, y + self.look.scroll).is_none() && self.is_text((x, y));
         status
     }
 

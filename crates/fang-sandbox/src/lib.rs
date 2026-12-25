@@ -15,6 +15,7 @@ mod pixels;
 mod process;
 #[cfg(windows)]
 mod shared;
+pub mod target;
 mod wire;
 
 #[cfg(windows)]

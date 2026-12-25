@@ -1,6 +1,7 @@
 //! Messages about using a page: what the person does with it, and what forms want in return.
 
 use crate::message::MAX_URL;
+use crate::target::{MAX_SAVE, put as put_text, take as take_text};
 use crate::wire::{Broken, Reader, Result, Writer};
 use fang_forms::{Encoding, Entry, File, Value};
 use std::fmt;
@@ -102,6 +103,13 @@ pub enum Input {
         y: f32,
         by: f32,
     },
+    /// The right mouse button went down. Answered with
+    /// [`crate::message::FromPage::Target`] and the same number.
+    Menu {
+        number: u32,
+        x: f32,
+        y: f32,
+    },
     /// Whether keys go to the page now, and not to the interface.
     Active(bool),
     /// The answer to [`crate::message::FromPage::Pick`].
@@ -127,7 +135,7 @@ pub struct Status {
     pub wants: Wants,
     /// A list or a message is open, which Escape closes.
     pub open: bool,
-    /// There is text to edit under the pointer.
+    /// There is text to edit or to select under the pointer.
     pub text: bool,
     /// What is under the pointer can be scrolled up and down on its own.
     pub up: bool,
@@ -148,6 +156,8 @@ pub struct Submission {
     pub new_tab: bool,
     /// There is a password in it.
     pub secret: bool,
+    /// The link is meant for saving, with this name if there is one.
+    pub save: Option<String>,
 }
 
 impl fmt::Debug for Submission {
@@ -231,6 +241,12 @@ impl Input {
                 out.u8(6);
                 out.u8((*active).into());
             }
+            Self::Menu { number, x, y } => {
+                out.u8(8);
+                out.u32(*number);
+                out.f32(*x);
+                out.f32(*y);
+            }
             Self::Files(files) => {
                 out.u8(7);
                 out.u32(files.len() as u32);
@@ -286,6 +302,11 @@ impl Input {
                 };
                 Self::Files((0..count).map(file).collect::<Result<_>>()?)
             }
+            8 => Self::Menu {
+                number: from.u32()?,
+                x: from.f32()?,
+                y: from.f32()?,
+            },
             _ => return Err(Broken::Value),
         })
     }
@@ -336,7 +357,7 @@ impl Submission {
         let total: usize = entries.iter().map(size).sum();
         self.url.len() <= MAX_URL
             && entries.len() <= MAX_ENTRIES as usize
-            && total + self.url.len() + 64 <= MAX_SUBMISSION
+            && total + self.url.len() + MAX_SAVE + 64 <= MAX_SUBMISSION
     }
 
     pub(crate) fn write(&self, out: &mut Writer) {
@@ -349,6 +370,7 @@ impl Submission {
         });
         out.u8(self.new_tab.into());
         out.u8(self.secret.into());
+        put_text(out, self.save.as_deref(), MAX_SAVE);
         out.u8(self.entries.is_some().into());
         let Some(entries) = &self.entries else { return };
         out.u32(entries.len() as u32);
@@ -379,6 +401,7 @@ impl Submission {
             },
             new_tab: from.bool()?,
             secret: from.bool()?,
+            save: take_text(from, MAX_SAVE)?,
             entries: if from.bool()? {
                 let count = from.u32()?;
                 if count > MAX_ENTRIES {
@@ -434,6 +457,7 @@ mod tests {
             }]),
             new_tab: false,
             secret: true,
+            save: None,
         };
         assert!(!format!("{submission:?}").contains("geheim"));
         assert!(submission.fits());
@@ -443,7 +467,7 @@ mod tests {
     fn refuses_too_many_entries() {
         let mut out = Writer::default();
         out.text("https://a.test/");
-        for flag in [1, 0, 0, 0, 1] {
+        for flag in [1, 0, 0, 0, 0, 1] {
             out.u8(flag);
         }
         out.u32(MAX_ENTRIES + 1);

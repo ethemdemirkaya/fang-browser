@@ -30,6 +30,7 @@ mod post;
 mod private;
 mod profile;
 mod renderer;
+mod select;
 mod strings;
 mod tabs;
 #[cfg(test)]

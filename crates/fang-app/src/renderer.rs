@@ -7,6 +7,7 @@ use crate::content::{Assembly, Content, Step};
 use crate::find::{self, Match};
 use crate::fonts::finder;
 use crate::forms::Change;
+use crate::select;
 use crate::strings::strings;
 use data_url::DataUrl;
 use fang_css::Viewport;
@@ -508,6 +509,10 @@ impl<W: Write> Renderer<W> {
                 let matches = (&find.matches[..], at as usize);
                 find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
             }
+            let selection = content.selection();
+            if !selection.is_empty() {
+                select::draw(layout, fonts, selection.range(), scroll, scale, &mut canvas);
+            }
             content.paint_above(layout, fonts, scroll, scale, &mut canvas);
             let pictures = &content.pictures;
             pictures.release_hidden(first, height as f32, old.is_some());
@@ -515,7 +520,8 @@ impl<W: Write> Renderer<W> {
         }
         let known = content.status(layout, &self.fonts, look);
         let (link, status) = known.unwrap_or((None, Status::default()));
-        let link = link.map(String::from).filter(|url| url.len() <= MAX_URL);
+        let link = link.filter(|(url, _)| url.as_str().len() <= MAX_URL);
+        let (link, save) = link.map_or((None, None), |(url, save)| (Some(url.into()), save));
         let height = finite(layout.height);
         for url in content.pictures.wanted(layout, scroll, look.height) {
             self.ask(Wanted::Image, url)?;
@@ -527,6 +533,7 @@ impl<W: Write> Renderer<W> {
             height,
             waiting: waiting as u32,
             link,
+            save,
             status,
         })
     }

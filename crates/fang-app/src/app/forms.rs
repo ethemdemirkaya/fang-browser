@@ -12,6 +12,7 @@ use fang_forms::query;
 use fang_net::Url;
 use fang_sandbox::forms::{Input, Key as PageKey, MAX_TEXT, Pick, Private, Submission, Wants};
 use fang_ui::Type;
+use fang_ui::motion::KEY_SCROLL;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use winit::keyboard::{Key, NamedKey};
@@ -45,7 +46,7 @@ pub struct Grants {
     asked: Option<Instant>,
 }
 
-fn take_fresh(at: &mut Option<Instant>) -> bool {
+pub fn take_fresh(at: &mut Option<Instant>) -> bool {
     at.take().is_some_and(|at| at.elapsed() < GRANT)
 }
 
@@ -73,6 +74,15 @@ impl App {
     pub fn drag_page(&mut self) {
         let (x, y) = self.page_mouse();
         self.use_page(Input::Drag { x, y });
+        // Text goes on above and below the window. A field scrolls itself.
+        let status = self.tabs.current().loaded.as_ref().map(|page| page.status);
+        if status.is_some_and(|status| status.wants != Wants::Text) {
+            let below = (y - self.viewport().height).max(0.0);
+            let way = below + y.min(0.0);
+            if way != 0.0 {
+                self.glide(2.0 * way, KEY_SCROLL);
+            }
+        }
     }
 
     pub fn release_page(&mut self) {
@@ -138,33 +148,25 @@ impl App {
         let named = match key.as_ref() {
             Key::Named(key) => key,
             Key::Character(letter) if control => {
-                if !typing {
+                let letter = letter.to_lowercase();
+                // Text of the page can be selected and copied without a field.
+                if !typing && !matches!(&*letter, "a" | "c") {
                     return false;
                 }
-                let key = match letter.to_lowercase().as_str() {
+                let key = match &*letter {
                     "a" => PageKey::SelectAll,
                     "z" if self.modifiers.shift_key() => PageKey::Redo,
                     "z" => PageKey::Undo,
                     "y" => PageKey::Redo,
-                    "c" | "x" => {
-                        self.grants.copying = Some(Instant::now());
-                        if letter.eq_ignore_ascii_case("c") {
-                            PageKey::Copy
-                        } else {
-                            PageKey::Cut
-                        }
-                    }
+                    "c" => PageKey::Copy,
+                    "x" => PageKey::Cut,
                     "v" => {
-                        // Another program can hold the clipboard; then nothing happens.
-                        let text = arboard::Clipboard::new().and_then(|mut all| all.get_text());
-                        if let Ok(text) = text {
-                            self.send_text(&text);
-                        }
+                        self.paste_into_page();
                         return true;
                     }
                     _ => return false,
                 };
-                self.send_key(key, control);
+                self.edit_page(key);
                 return true;
             }
             _ => {
@@ -203,6 +205,20 @@ impl App {
         wanted
     }
 
+    pub fn paste_into_page(&mut self) {
+        if let Some(text) = self.paste_text() {
+            self.send_text(&text);
+        }
+    }
+
+    /// Lets the page do this with its field, or with the selected text.
+    pub fn edit_page(&mut self, key: PageKey) {
+        if matches!(key, PageKey::Copy | PageKey::Cut) {
+            self.grants.copying = Some(Instant::now());
+        }
+        self.send_key(key, true);
+    }
+
     fn send_key(&mut self, key: PageKey, control: bool) {
         let shift = self.modifiers.shift_key();
         self.use_page(Input::Key {
@@ -216,6 +232,7 @@ impl App {
     /// Nothing that the page asked for before counts any more.
     pub fn forget_wishes(&mut self) {
         (self.grants.touched, self.grants.copying) = (None, None);
+        self.forget_menu();
         if let Some(loaded) = &mut self.tabs.current_mut().loaded {
             loaded.take_wishes();
         }
@@ -239,9 +256,13 @@ impl App {
         }
         if let Some(text) = wishes.copy
             && take_fresh(&mut self.grants.copying)
-            && let Ok(mut clipboard) = arboard::Clipboard::new()
         {
-            let _ = super::input::copy_text(&mut clipboard, &text, self.private);
+            self.copy_text(&text);
+        }
+        if let Some((number, target)) = wishes.target
+            && matches!(self.overlay, Overlay::None)
+        {
+            self.menu_answered(number, target);
         }
         if let Some(pick) = wishes.pick
             && self.grants.picking.is_none()
@@ -271,6 +292,12 @@ impl App {
         }
         let from = loaded.url.clone();
         let Some(entries) = submission.entries else {
+            if let Some(name) = submission.save
+                && !submission.new_tab
+                && url.origin() == from.origin()
+            {
+                return self.save_link(url, Some(name), false, false);
+            }
             return self.open(url, Some(from), submission.new_tab);
         };
         let secret = submission.secret;

@@ -4,6 +4,7 @@
 use crate::fonts::{MAX_DOWNLOADS, faces, take_wanted};
 use crate::forms::{Change, Desk, Forms, View};
 use crate::pictures::Pictures;
+use crate::select::Selection;
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use fang_css::{Styles, Stylesheet, Viewport};
 use fang_dom::{Document, NodeId};
@@ -25,6 +26,9 @@ const BETWEEN_PARTS: Duration = Duration::from_millis(500);
 
 /// Styles only follow the mouse on pages that need less time for that.
 const HOVER_EFFORT: Duration = Duration::from_millis(50);
+
+/// Where a link leads, and the name of its `download`.
+pub type Link = (Url, Option<String>);
 
 /// What came out of using a page.
 pub struct Used<T> {
@@ -566,7 +570,10 @@ impl Content {
     /// Notes what is under the mouse. Styles may ask for that.
     pub fn hover(&mut self, layout: &Page, fonts: &Fonts, look: Look) -> Option<Used<()>> {
         let quick = self.effort < HOVER_EFFORT;
-        self.use_page(layout, fonts, look, |desk| desk.hover(look.pointer, quick))
+        self.use_page(layout, fonts, look, |desk| {
+            desk.follow_mouse();
+            desk.hover(look.pointer, quick);
+        })
     }
 
     pub fn autofocus(&mut self, layout: &Page, fonts: &Fonts, look: Look) -> Option<Used<()>> {
@@ -579,13 +586,14 @@ impl Content {
         layout: &Page,
         fonts: &Fonts,
         look: Look,
-    ) -> Option<(Option<Url>, Status)> {
+    ) -> Option<(Option<Link>, Status)> {
         let used = self.use_page(layout, fonts, look, |desk| {
             let link = look.pointer.and_then(|pointer| desk.link(pointer));
             (link, desk.status(look.pointer))
         })?;
         let (link, status) = used.answer;
-        Some((link.and_then(|link| self.link(link)), status))
+        let link = link.and_then(|link| Some((self.link(link)?, self.saves(link))));
+        Some((link, status))
     }
 
     /// Takes over pictures, fonts and what was entered from an earlier part of the same page.
@@ -602,6 +610,16 @@ impl Content {
     pub fn rest(&mut self) {
         self.styles = None;
         self.pictures.release_all();
+    }
+
+    /// The name of `download` of a link.
+    fn saves(&self, link: NodeId) -> Option<String> {
+        let link = self.doc.element(link)?;
+        link.attr("download").map(str::to_owned)
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.forms.selection
     }
 
     /// Where a link on this page leads.

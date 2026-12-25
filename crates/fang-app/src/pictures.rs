@@ -99,6 +99,11 @@ impl Pictures {
         }
     }
 
+    /// The address of the picture in this element.
+    pub fn url(&self, node: NodeId) -> Option<&Url> {
+        self.urls.get(&node)
+    }
+
     /// Pictures that should be downloaded now. Each one is returned only once.
     pub fn wanted(&mut self, page: &Page, scroll: f32, view: f32) -> Vec<Url> {
         let (top, bottom) = (scroll - view, scroll + 2.0 * view);

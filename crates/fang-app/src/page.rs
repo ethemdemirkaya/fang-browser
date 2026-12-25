@@ -20,6 +20,7 @@ use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submissi
 use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
 };
+use fang_sandbox::target::Target;
 use fang_sandbox::{Frame, Mode, Process};
 use fang_shields::Log;
 use fang_store::icon_site;
@@ -187,6 +188,8 @@ pub struct Wishes {
     pub submit: Option<Submission>,
     pub pick: Option<Pick>,
     pub copy: Option<String>,
+    /// What is under the mouse, with the number of the question.
+    pub target: Option<(u32, Target)>,
     /// A part of the page that should be visible: top and height.
     pub reveal: Option<(f32, f32)>,
 }
@@ -198,6 +201,7 @@ struct State {
     complete: bool,
     height: f32,
     link: Option<Url>,
+    save: Option<String>,
     /// Number of the last answered request to paint.
     answered: u32,
     waiting: u32,
@@ -353,6 +357,7 @@ fn load_with(
             complete: false,
             height: 0.0,
             link: None,
+            save: None,
             answered: 0,
             waiting: 0,
             painted: false,
@@ -763,6 +768,7 @@ impl Files {
                 height,
                 waiting,
                 link,
+                save,
                 status,
             } => {
                 let link = link.and_then(|link| Url::parse(&link).ok());
@@ -773,6 +779,7 @@ impl Files {
                     state.waiting = waiting;
                     // Only web addresses can be opened from a page.
                     state.link = link.filter(is_web);
+                    state.save = save;
                     state.status = status;
                 });
             }
@@ -789,6 +796,10 @@ impl Files {
             FromPage::Reveal { y, height } => {
                 self.link
                     .change(|state| state.wishes.reveal = Some((y, height)));
+            }
+            FromPage::Target { number, target } => {
+                self.link
+                    .change(|state| state.wishes.target = Some((number, target)));
             }
             FromPage::Found { number, found } => {
                 self.link.change(|state| state.found = (number, found));
@@ -894,6 +905,8 @@ pub struct Loaded {
     pub height: f32,
     /// The link under the mouse.
     pub link: Option<Url>,
+    /// This link is meant for saving, with this name if there is one.
+    pub save: Option<String>,
     /// Pictures and fonts that the page process is still waiting for.
     pub waiting: u32,
     pub found: Found,
@@ -995,6 +1008,7 @@ impl Loaded {
             problem: state.problem.clone(),
             height: state.height,
             link: None,
+            save: None,
             waiting: 0,
             found: Found::default(),
             icon: None,
@@ -1022,6 +1036,7 @@ impl Loaded {
             problem: Some(problem),
             height: 0.0,
             link: None,
+            save: None,
             waiting: 0,
             found: Found::default(),
             icon: None,
@@ -1104,6 +1119,7 @@ impl Loaded {
         self.complete = state.complete;
         self.height = state.height;
         self.link.clone_from(&state.link);
+        self.save.clone_from(&state.save);
         self.status = state.status;
         self.posted = state.posted;
         let new = std::mem::take(&mut state.wishes);
@@ -1111,6 +1127,7 @@ impl Loaded {
         own.submit = new.submit.or(own.submit.take());
         own.pick = new.pick.or(own.pick.take());
         own.copy = new.copy.or(own.copy.take());
+        own.target = new.target.or(own.target.take());
         own.reveal = new.reveal.or(own.reveal);
         self.waiting = state.waiting;
         if let Some(icon) = state.icon.take() {

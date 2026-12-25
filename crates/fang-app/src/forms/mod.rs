@@ -6,6 +6,7 @@
 mod draw;
 mod input;
 mod popup;
+mod target;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -13,6 +14,7 @@ mod text;
 pub use input::Desk;
 
 use crate::pictures::Pictures;
+use crate::select::Selection;
 use crate::strings::strings;
 use fang_css::{State, States, Style, Styles};
 use fang_dom::{Document, NodeId};
@@ -73,6 +75,8 @@ pub struct Forms {
     active: Option<NodeId>,
     /// The mouse selects text here.
     selecting: bool,
+    /// Selected text of the page itself.
+    pub selection: Selection,
     popup: Option<Popup>,
     /// What is wrong with a control.
     bubble: Option<(NodeId, String)>,
@@ -101,6 +105,7 @@ impl Default for Forms {
             hover: None,
             active: None,
             selecting: false,
+            selection: Selection::default(),
             popup: None,
             bubble: None,
             scrolls: HashMap::new(),
@@ -263,6 +268,7 @@ impl Forms {
         self.controls = old.controls;
         self.ring = old.ring;
         self.selecting = old.selecting && self.focus.is_some();
+        self.selection = old.selection;
         self.is_active = old.is_active;
         self.looked = old.looked;
     }

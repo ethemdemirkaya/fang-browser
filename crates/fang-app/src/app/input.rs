@@ -4,7 +4,6 @@ use super::{Action, App, Focus, Overlay};
 use crate::loader::Loader;
 use crate::page::{Problem, Reload};
 use crate::place::Place;
-use arboard::SetExtWindows;
 use fang_net::Url;
 use fang_ui::motion::{KEY_SCROLL, wheel_length};
 use fang_ui::{Hit, Look, Move, field_offset, hit_panel};
@@ -20,7 +19,7 @@ const MIN_THUMB: f32 = 30.0;
 /// Distance from the window edge that resizes it.
 const EDGE: f32 = 5.0;
 /// How long a click waits for a busy page to tell which link it hits.
-const LINK_TIME: Duration = Duration::from_millis(50);
+pub const LINK_TIME: Duration = Duration::from_millis(50);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// A tab moves only after the mouse did, so that a shaky click does not move it.
 const DRAG_START: f32 = 5.0;
@@ -282,7 +281,7 @@ impl App {
             .or_else(|| find(self.inner_elements(), self.page_mouse().0))
     }
 
-    fn click_field(&mut self, focus: Focus, double: bool) {
+    pub fn click_field(&mut self, focus: Focus, double: bool) {
         let fresh = self.focus != focus;
         if fresh && focus == Focus::Address {
             self.edit_address();
@@ -314,6 +313,7 @@ impl App {
         // Things may have changed under a mouse that did not move.
         self.over = self.find_over();
         self.hide_card();
+        self.forget_menu();
         match button {
             Button::Left => self.pressed(),
             Button::Middle => self.middle_pressed(),
@@ -523,7 +523,8 @@ impl App {
 
     fn right_pressed(&mut self) {
         let action = self.action();
-        if matches!(self.over, Over::Panel(_)) && !matches!(self.overlay, Overlay::Popup(_)) {
+        let menu = matches!(self.overlay, Overlay::Popup(_) | Overlay::Downloads);
+        if matches!(self.over, Over::Panel(_)) && !menu {
             return;
         }
         self.leave_overlay();
@@ -535,7 +536,11 @@ impl App {
                     self.open_mark_menu(mark.id, mark.url.is_none(), false);
                 }
             }
+            Over::Chrome(Hit::Address) => return self.open_field_menu(Focus::Address),
             Over::Panel(_) | Over::Inner(_) => match action {
+                Some(Action::Focus(focus)) => return self.open_field_menu(focus),
+                Some(Action::Download(id, _)) => self.open_download_menu(id),
+                Some(Action::OpenSite(index)) => self.open_site_menu(index),
                 Some(Action::OpenMark(id)) => {
                     self.open_mark_menu(id, false, self.can_order_marks());
                 }
@@ -544,6 +549,13 @@ impl App {
                 Some(Action::OpenVisit(id)) => self.open_visit_menu(id),
                 _ => {}
             },
+            Over::Page => {
+                if self.focus != Focus::Page {
+                    self.focus = Focus::Page;
+                    self.sync();
+                }
+                self.ask_for_menu();
+            }
             _ => {}
         }
         self.redraw();
@@ -554,6 +566,13 @@ impl App {
         if self.link() == Some(&url)
             && let Some(loaded) = &self.tabs.current().loaded
         {
+            // Other sites cannot say that their addresses are files here.
+            if let Some(name) = loaded.save.clone()
+                && !new_tab
+                && url.origin() == loaded.url.origin()
+            {
+                return self.save_link(url, Some(name), false, false);
+            }
             self.open(url, Some(loaded.url.clone()), new_tab);
         }
     }
@@ -945,7 +964,7 @@ impl App {
 
     /// The text in the focused field may have changed. `typed`: characters were added one by
     /// one, neither pasted nor deleted.
-    fn edited(&mut self, typed: bool) {
+    pub fn edited(&mut self, typed: bool) {
         match self.focus {
             _ if self.is_typing() => self.address_edited(typed),
             Focus::Find => self.find_again(true),
@@ -956,8 +975,7 @@ impl App {
     }
 
     /// Returns whether the text changed.
-    fn clipboard(&mut self, letter: &str) -> bool {
-        let private = self.private;
+    pub fn clipboard(&mut self, letter: &str) -> bool {
         let Some(field) = self.field() else {
             return false;
         };
@@ -965,27 +983,24 @@ impl App {
             field.select_all();
             return false;
         }
-        // Another program can hold the clipboard; then nothing happens.
-        let Ok(mut clipboard) = arboard::Clipboard::new() else {
-            return false;
-        };
+        let selected = field.selected().to_owned();
         match letter {
-            "c" | "x" if !field.selected().is_empty() => {
-                let copied = copy_text(&mut clipboard, field.selected(), private);
-                if letter == "x" && copied.is_ok() {
+            "c" | "x" if !selected.is_empty() => {
+                let cut = self.copy_text(&selected) && letter == "x";
+                if cut && let Some(field) = self.field() {
                     field.insert("");
-                    return true;
                 }
+                cut
             }
             "v" => {
-                if let Ok(text) = clipboard.get_text() {
+                let text = self.paste_text();
+                if let (Some(text), Some(field)) = (&text, self.field()) {
                     field.insert(text.trim());
-                    return true;
                 }
+                text.is_some()
             }
-            _ => {}
+            _ => false,
         }
-        false
     }
 
     /// Opens an address that comes from the profile. It may have been imported from a file, so
@@ -997,20 +1012,6 @@ impl App {
             self.open(url, None, new_tab);
         }
     }
-}
-
-/// Text from a private window stays out of the clipboard history of Windows, which is also kept
-/// in other places if the person is signed in there.
-pub fn copy_text(
-    clipboard: &mut arboard::Clipboard,
-    text: &str,
-    private: bool,
-) -> Result<(), arboard::Error> {
-    if !private {
-        return clipboard.set_text(text);
-    }
-    let set = clipboard.set().exclude_from_monitoring();
-    set.exclude_from_cloud().exclude_from_history().text(text)
 }
 
 #[cfg(test)]
