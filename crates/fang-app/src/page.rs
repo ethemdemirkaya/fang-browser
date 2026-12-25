@@ -599,7 +599,9 @@ impl Feed<'_> {
             Err(error) => {
                 let plain = log.trying().filter(|_| error == Error::Insecure);
                 let Some(url) = plain else {
-                    return self.link.fail(Problem::Load(error.to_string()));
+                    return self
+                        .link
+                        .fail(Problem::Load(crate::network::explain(&error)));
                 };
                 if order.post.is_some() {
                     self.link.change(|state| {

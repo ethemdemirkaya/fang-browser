@@ -119,6 +119,18 @@ pub mod keys {
         SLEEP_MINUTES: i64 = "ram.sleep_minutes", 30;
         /// RAM limit for all tabs in MB; 0 is no limit (RAM-04).
         RAM_LIMIT_MB: i64 = "ram.limit_mb", 0;
+        /// Who finds the addresses of sites: `windows`, `automatic` or `strict` (PRV-08).
+        DNS: String = "dns.mode", "windows".into();
+        /// Name of a known DNS service, or `own`.
+        DNS_SERVICE: String = "dns.service", "cloudflare".into();
+        DNS_ADDRESS: String = "dns.address", String::new();
+        /// `system`, `off` or `own` (PRV-09).
+        PROXY: String = "proxy.mode", "system".into();
+        PROXY_SERVER: String = "proxy.server", String::new();
+        PROXY_USER: String = "proxy.user", String::new();
+        /// The password, encrypted by Windows for this user.
+        PROXY_SECRET: String = "proxy.secret", String::new();
+        PROXY_EXCEPTIONS: String = "proxy.exceptions", String::new();
         /// Zoom in percent for sites without their own.
         ZOOM: i64 = "zoom", 100;
     }

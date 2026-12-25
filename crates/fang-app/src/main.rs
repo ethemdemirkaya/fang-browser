@@ -25,6 +25,7 @@ mod forms;
 mod instance;
 mod loader;
 mod memory;
+mod network;
 mod notice;
 mod page;
 mod pictures;
@@ -45,9 +46,11 @@ mod zone;
 use fang_net::{Url, parse_address};
 use fang_paint::Canvas;
 use fang_sandbox::message::{Look, MAX_SIDE};
+use fang_store::Store;
 use fang_text::Fonts;
 use instance::{Claim, Kind, claim};
 use loader::{Loader, Start};
+use network::{Choices, SystemProxy};
 use page::{Event, Order, Problem, Reload};
 use profile::{Profile, Trouble};
 use std::error::Error;
@@ -190,12 +193,18 @@ fn screenshot(
     file: &str,
     size: &[&str],
 ) -> Result<(), Box<dyn Error>> {
+    let store = dir.as_deref().and_then(|dir| Store::visit(dir).ok());
+    let network = store.map(|store| Choices::read(&store)).transpose()?;
     // Only the filter rules are used, not the cookies.
     Start {
         folder: dir,
         ..Start::default()
     }
     .set();
+    if let Some(network) = network {
+        // Nothing may go past the proxy of the person.
+        Loader::shared().set_network(network.network(&SystemProxy::read()));
+    }
     let size = match size {
         [] => (1000, 700),
         [width, height] => {

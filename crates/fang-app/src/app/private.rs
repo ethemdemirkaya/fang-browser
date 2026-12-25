@@ -6,6 +6,7 @@ use super::view::{Panel, rect};
 use super::{Action, App, Event, Focus};
 use crate::filters::Filters;
 use crate::loader::Loader;
+use crate::network::{Choices, SystemProxy};
 use crate::profile::Settings;
 use crate::strings::strings;
 use crate::tabs::is_web;
@@ -48,6 +49,7 @@ impl App {
     /// in the other window. This is the only time to look, so nothing has to be asked again and
     /// again.
     pub fn focused(&mut self) {
+        self.system_proxy_changed(SystemProxy::read());
         let (before, private) = (self.settings, self.private);
         let old_folder = self.folder_setting().to_owned();
         self.worker.ask_kept(
@@ -60,11 +62,12 @@ impl App {
                     store.setting(&keys::DOWNLOAD_FOLDER)?,
                     store.search_engines()?,
                     Filters::read(store)?,
+                    Choices::read(store)?,
                     store.bookmarks(TOOLBAR)?,
                 )))
             },
             move |app, news| {
-                let Some((settings, folder, engines, filters, bar)) = news else {
+                let Some((settings, folder, engines, filters, network, bar)) = news else {
                     return;
                 };
                 // A change that was made here since the question is newer.
@@ -82,6 +85,7 @@ impl App {
                     app.filters = filters;
                     app.renew_filters();
                 }
+                app.network_changed(network);
                 if !private || bar != app.bar {
                     app.marks_changed();
                 }

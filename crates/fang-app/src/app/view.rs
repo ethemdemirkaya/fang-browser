@@ -280,6 +280,7 @@ impl App {
             Overlay::Site(bubble) => self.site_panel(bubble, &mut panel),
             Overlay::Downloads => self.downloads_bubble(&mut panel),
             Overlay::Engine(dialog) => self.engine_panel(dialog, &mut panel),
+            Overlay::Network(dialog) => self.network_panel(dialog, &mut panel),
             Overlay::Shields(shields) => self.shields_panel(shields, &mut panel),
             Overlay::Filter(dialog) => self.filter_panel(dialog, &mut panel),
             Overlay::Awake(dialog) => self.awake_panel(dialog, &mut panel),

@@ -2,6 +2,7 @@
 //! It only has what works.
 
 use super::card::asleep;
+use super::network::Change;
 use super::shields::{Do, describe, list_state};
 use super::sleep::Usage;
 use super::start::megabytes;
@@ -16,7 +17,7 @@ use fang_css::Color;
 use fang_paint::Flat;
 use fang_shields::{Blocking, Cookies, Https, LISTS};
 use fang_store::fold;
-use fang_ui::{Button, CARD, Look, MOON, TextField, Type, icons, text_width};
+use fang_ui::{Button, CARD, Look, MOON, NETWORK, TextField, Type, icons, text_width};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -49,13 +50,14 @@ pub enum Chapter {
     Shields,
     Filters,
     Memory,
+    Network,
     Privacy,
     Downloads,
     About,
 }
 
 impl Chapter {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Tabs,
         Self::Look,
         Self::Start,
@@ -63,6 +65,7 @@ impl Chapter {
         Self::Shields,
         Self::Filters,
         Self::Memory,
+        Self::Network,
         Self::Privacy,
         Self::Downloads,
         Self::About,
@@ -78,6 +81,7 @@ impl Chapter {
             Self::Shields => text.shields,
             Self::Filters => text.filter_lists,
             Self::Memory => text.memory,
+            Self::Network => text.network,
             Self::Privacy => text.privacy,
             Self::Downloads => text.downloads,
             Self::About => text.about,
@@ -93,6 +97,7 @@ impl Chapter {
             Self::Shields => icons::SHIELD,
             Self::Filters => icons::STOP,
             Self::Memory => MOON,
+            Self::Network => NETWORK,
             Self::Privacy => icons::LOCK,
             Self::Downloads => icons::DOWNLOAD,
             Self::About => icons::GLOBE,
@@ -141,20 +146,20 @@ impl SettingsPage {
 }
 
 /// One thing that can be set.
-struct Row {
-    chapter: Chapter,
-    label: Cow<'static, str>,
+pub(super) struct Row {
+    pub chapter: Chapter,
+    pub label: Cow<'static, str>,
     /// A sentence below the label.
-    detail: Cow<'static, str>,
-    control: Control,
+    pub detail: Cow<'static, str>,
+    pub control: Control,
 }
 
-enum Control {
+pub(super) enum Control {
     Switch(bool, Action),
     /// Something that can be taken away.
     Remove(Action),
     /// Buttons of which one is chosen.
-    Choice(Vec<(&'static str, Settings)>),
+    Choice(Vec<(&'static str, bool, Action)>),
     Zoom,
     Button(&'static str, Action),
     Backdrops,
@@ -169,6 +174,8 @@ enum Control {
         index: usize,
         chosen: bool,
     },
+    /// A DNS service, and whether it is the chosen one.
+    Service(bool, Action),
     /// A site whose tabs stay awake, by its place in the list.
     AwakeSite(usize),
     /// RAM of a tab, by its place in the strip, or of something else.
@@ -189,6 +196,13 @@ impl Row {
         match self.control {
             Control::Usage { .. } => strings().memory_used,
             Control::PrivateEngine { .. } => strings().private_engine,
+            Control::Service(..) => strings().dns_service,
+            Control::Button(_, Action::Network(_)) => strings().proxy,
+            Control::Choice(ref choices)
+                if matches!(choices[0].2, Action::Network(Change::Proxy(_))) =>
+            {
+                strings().proxy
+            }
             _ => self.chapter.name(),
         }
     }
@@ -264,7 +278,10 @@ impl App {
         }
         macro_rules! choice {
             ($field:ident, $label:expr, $detail:expr, $($name:expr => $value:expr),+) => {
-                let choices = vec![$(($name, Settings { $field: $value, ..now })),+];
+                let choices = vec![$({
+                    let change = Settings { $field: $value, ..now };
+                    ($name, change == now, Action::Set(change))
+                }),+];
                 add(chapter, $label, $detail, Control::Choice(choices));
             };
         }
@@ -408,6 +425,9 @@ impl App {
         });
         rows.splice(place..place, engines);
         self.shields_rows(&mut rows);
+        let place = rows.iter().position(|row| row.chapter == Chapter::Privacy);
+        let place = place.unwrap_or(rows.len());
+        rows.splice(place..place, self.network_rows());
         // The sites come below the button that adds one, and then the live numbers.
         let sites = self.awake.iter().enumerate().map(|(index, site)| Row {
             chapter: Chapter::Memory,
@@ -504,12 +524,12 @@ impl App {
             let text = fold(&format!(
                 "{} {} {} {}",
                 match row.control {
+                    _ if row.heading() != row.chapter.name() => row.chapter.name(),
                     Control::Engine { .. } => strings().search_engine,
-                    Control::PrivateEngine { .. } => strings().private_engine,
                     Control::Remove(Action::Shields(Do::RemoveSite(_))) => strings().site_rules,
                     _ => "",
                 },
-                row.chapter.name(),
+                row.heading(),
                 row.label,
                 row.detail
             ));
@@ -555,7 +575,7 @@ impl App {
         };
         let buttons = choices
             .iter()
-            .map(|(name, _)| self.button_width(name) + 6.0);
+            .map(|(name, ..)| self.button_width(name) + 6.0);
         let buttons = buttons.sum::<f32>() - 6.0;
         let label = text_width(&self.fonts, Type::Normal, &row.label);
         let detail = text_width(&self.fonts, Type::Small, &row.detail);
@@ -573,6 +593,7 @@ impl App {
             Control::Name => LOGO + 36.0,
             Control::Engine { .. }
             | Control::PrivateEngine { .. }
+            | Control::Service(..)
             | Control::AwakeSite(_)
             | Control::Usage { .. } => ENGINE,
             _ if !self.choice_width(row, width).1 => ROW + 38.0,
@@ -604,6 +625,9 @@ impl App {
         }
         if let Control::PrivateEngine { index, chosen } = row.control {
             let action = Action::ChoosePrivateEngine(index);
+            return self.engine_row(row, (chosen, action), area, panel);
+        }
+        if let Control::Service(chosen, action) = row.control {
             return self.engine_row(row, (chosen, action), area, panel);
         }
         if let Control::AwakeSite(index) = row.control {
@@ -669,14 +693,14 @@ impl App {
                 } else {
                     (left, area.y + ROW - 6.0)
                 };
-                for (name, change) in choices {
+                for (name, chosen, action) in choices {
                     let width = self.button_width(name);
-                    let kind = if *change == self.settings {
+                    let kind = if *chosen {
                         Button::Chosen
                     } else {
                         Button::Plain
                     };
-                    panel.button(rect(x, y, width, 30.0), *name, kind, Action::Set(*change));
+                    panel.button(rect(x, y, width, 30.0), *name, kind, *action);
                     x += width + 6.0;
                 }
             }
@@ -688,6 +712,7 @@ impl App {
             }
             Control::Engine { .. }
             | Control::PrivateEngine { .. }
+            | Control::Service(..)
             | Control::AwakeSite(_)
             | Control::Usage { .. } => {}
             Control::Remove(action) => {

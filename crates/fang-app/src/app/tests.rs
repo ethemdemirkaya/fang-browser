@@ -5,6 +5,7 @@ mod address_bar;
 mod context;
 mod downloads;
 mod forms;
+mod network;
 mod private;
 mod scripts;
 mod shields;

@@ -1,8 +1,10 @@
 //! Connects the network client with the shields.
 
+use crate::network::SystemProxy;
 use fang_net::{
     CacheMode, Cancel, Certificate, Client, Config, Cookie, CookiePolicy, Error, Guard, Kind,
-    Partial, Receiver, Request, Response, SameSite, SecureHost, Site, Url, Verdict,
+    Network, Partial, ProxyProblem, Receiver, Request, Response, SameSite, SecureHost, Site, Url,
+    Verdict,
 };
 use fang_shields::{Cookies, Decision, Log, Shields, SiteRules};
 use fang_store::Time;
@@ -168,7 +170,11 @@ impl Loader {
 
     /// Everything is as it was at the end of the last time.
     fn start(start: Start) -> Self {
-        let mut config = Config::default();
+        let mut config = Config {
+            // Until the settings of the person are known.
+            network: crate::network::Choices::default().network(&SystemProxy::read()),
+            ..Config::default()
+        };
         // A private window keeps the small cache in memory that is the default.
         if let Some(folder) = start.folder.as_ref().filter(|_| !start.private) {
             config.cache = CACHE;
@@ -245,6 +251,11 @@ impl Loader {
     /// Sends a request that belongs to no page.
     pub fn send(&self, request: &Request) -> Result<Response, Error> {
         self.client.send(request)
+    }
+
+    /// Changes who is asked for addresses, and the proxy.
+    pub fn set_network(&self, network: Network) {
+        self.client.set_network(network);
     }
 
     pub fn close_idle(&self) {
@@ -540,6 +551,8 @@ impl Loader {
 fn allows_http(error: &Error, sends: bool) -> bool {
     match error {
         Error::Connect(_) | Error::Certificate(_) | Error::Tls(_) => true,
+        // The proxy works, but could not reach the server over https.
+        Error::Proxy(ProxyProblem::Refused(_)) => true,
         Error::Timeout | Error::Io(_) | Error::TooManyRedirects => !sends,
         _ => false,
     }

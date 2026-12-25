@@ -4,6 +4,7 @@
 use crate::app::{App, Event, SendEvent};
 use crate::filters::Filters;
 use crate::instance::{Kind, lock};
+use crate::network::Choices;
 use fang_shields::{Blocking, Cookies, Https};
 use fang_store::{
     Clear, Cookie, Engines, Error, Key, LastSession, Result, SecureHost, Store, Value, keys, now,
@@ -287,6 +288,7 @@ pub struct Profile {
     /// The settings of all sites.
     pub sites: Vec<(String, String, String)>,
     pub filters: Filters,
+    pub network: Choices,
     /// Hosts whose tabs never sleep.
     pub awake: Vec<String>,
     pub last: LastSession,
@@ -381,6 +383,7 @@ impl Profile {
             cookies: store.cookies()?,
             secure_hosts: store.secure_hosts()?,
             filters: Filters::read(&store)?,
+            network: Choices::read(&store)?,
             blocked: store.setting(&keys::BLOCKED)?,
             downloads: store.downloads()?,
             folder: store.setting(&keys::DOWNLOAD_FOLDER)?,

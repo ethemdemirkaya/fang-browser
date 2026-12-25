@@ -2,8 +2,9 @@
 
 /// DLLs of the window system. They are loaded when they are first used, because a page process
 /// has no access to that system, and with them it would not even start.
-const LATER: [&str; 9] = [
-    "dwmapi", "gdi32", "imm32", "msctf", "ole32", "shell32", "user32", "uxtheme", "ws2_32",
+const LATER: [&str; 10] = [
+    "crypt32", "dwmapi", "gdi32", "imm32", "msctf", "ole32", "shell32", "user32", "uxtheme",
+    "ws2_32",
 ];
 
 fn main() {

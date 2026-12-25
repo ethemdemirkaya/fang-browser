@@ -14,6 +14,7 @@ mod icons;
 mod input;
 mod marks;
 mod motion;
+mod network;
 mod omnibox;
 mod options;
 mod phrases;
@@ -30,6 +31,7 @@ mod view;
 use crate::downloads::News;
 use crate::filters::Filters;
 use crate::loader::Loader;
+use crate::network::{Choices, SystemProxy};
 use crate::notice;
 use crate::page::{self, Order, Reload};
 use crate::place::Place;
@@ -56,6 +58,7 @@ use input::{Drag, Over};
 use marks::{Editor, MarksPage};
 use motion::Motion;
 pub use motion::{Part, wait_for_screen};
+use network::NetworkDialog;
 use omnibox::{Omnibox, Target};
 use options::{Chapter, SettingsPage};
 use popup::Popup;
@@ -167,6 +170,7 @@ pub enum Action {
     ChooseEngine(usize),
     ChoosePrivateEngine(usize),
     AddEngine,
+    Network(network::Change),
     RemoveEngine(usize),
     /// Lets the tabs of a site stay awake, or not any more.
     KeepAwake(usize),
@@ -196,6 +200,9 @@ pub enum Focus {
     Link,
     /// In the dialog for a search engine.
     Keyword,
+    // In the dialog for the proxy, together with `Link` and `Name`.
+    Password,
+    Exceptions,
 }
 
 /// What is shown above everything else. There is only one at a time.
@@ -208,6 +215,8 @@ enum Overlay {
     /// Asks before deleting a folder of bookmarks with this many things in it.
     DeleteFolder(i64, usize),
     Engine(EngineDialog),
+    /// Asks for a DNS service or a proxy.
+    Network(NetworkDialog),
     /// Asks for a site whose tabs stay awake.
     Awake(AwakeDialog),
     /// What is known about the open site.
@@ -291,6 +300,9 @@ pub struct App {
     engines: Engines,
     downloads: Downloads,
     filters: Filters,
+    /// DNS and proxy.
+    network: Choices,
+    system_proxy: SystemProxy,
     /// When to look whether the filter lists are old.
     lists_at: Option<Instant>,
     leaving: Leaving,
@@ -374,6 +386,7 @@ impl App {
             zooms,
             sites,
             filters,
+            network,
             awake,
             last,
             crashes_again,
@@ -431,6 +444,8 @@ impl App {
             engines,
             downloads: Downloads::default(),
             filters,
+            network,
+            system_proxy: SystemProxy::read(),
             lists_at: None,
             leaving: Leaving::default(),
             advanced: false,
@@ -475,6 +490,8 @@ impl App {
         if let Some(trouble) = trouble {
             app.trouble(&trouble);
         }
+        // Before the first request.
+        app.use_network();
         let shields = Loader::shared().shields();
         shields.set_settings(settings.shields());
         Loader::shared().restore_sites(&sites);
@@ -1392,6 +1409,7 @@ impl App {
             Action::ChooseEngine(index) => self.choose_engine(index),
             Action::ChoosePrivateEngine(index) => self.choose_private_engine(index),
             Action::AddEngine => self.add_engine(),
+            Action::Network(change) => self.change_network(change),
             Action::RemoveEngine(index) => self.remove_engine(index),
             Action::KeepAwake(index) => self.toggle_awake(index),
             Action::AddAwakeSite => self.add_awake_site(),
@@ -1422,7 +1440,10 @@ impl App {
 
     fn close_overlay(&mut self) {
         self.overlay = Overlay::None;
-        if matches!(self.focus, Focus::Name | Focus::Link | Focus::Keyword) {
+        if matches!(
+            self.focus,
+            Focus::Name | Focus::Link | Focus::Keyword | Focus::Password | Focus::Exceptions
+        ) {
             self.focus = Focus::Page;
         }
         self.redraw();
@@ -1434,6 +1455,7 @@ impl App {
             Overlay::Clear(dialog) => self.clear_data(dialog),
             Overlay::DeleteFolder(id, _) => self.delete_mark_now(id),
             Overlay::Engine(dialog) => self.save_engine(dialog),
+            Overlay::Network(dialog) => self.save_network(dialog),
             Overlay::Resend => self.send_again(),
             Overlay::Insecure(form) => self.send_form(*form),
             Overlay::Filter(dialog) => self.save_filter(dialog),
