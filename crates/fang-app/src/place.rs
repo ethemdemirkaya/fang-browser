@@ -11,14 +11,16 @@ pub enum Place {
     History,
     Bookmarks,
     Downloads,
+    Passwords,
     Settings,
 }
 
 impl Place {
-    const ALL: [(Self, &str); 4] = [
+    const ALL: [(Self, &str); 5] = [
         (Self::History, "fang://history"),
         (Self::Bookmarks, "fang://bookmarks"),
         (Self::Downloads, "fang://downloads"),
+        (Self::Passwords, "fang://passwords"),
         (Self::Settings, "fang://settings"),
     ];
 

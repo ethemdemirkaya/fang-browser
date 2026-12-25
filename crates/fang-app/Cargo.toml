@@ -24,6 +24,7 @@ fang-shields.workspace = true
 fang-store.workspace = true
 fang-text.workspace = true
 fang-ui.workspace = true
+fang-vault.workspace = true
 png = "0.18"
 # The file dialog of Windows, for importing and exporting bookmarks.
 rfd = { version = "0.18", default-features = false }
@@ -35,7 +36,10 @@ sys-locale = "0.3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    # CREDUI_INFOW, for the question who is there, has a picture.
+    "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_ErrorReporting",
@@ -43,11 +47,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_Com",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+zeroize = "1"
 
 [[bin]]
 name = "fang"

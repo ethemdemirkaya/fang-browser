@@ -338,6 +338,9 @@ impl App {
         let in_panel = matches!(self.over, Over::Panel(_));
         if in_panel || matches!(self.over, Over::Inner(_)) {
             let action = self.action();
+            if in_panel && self.is_menu_new() {
+                return;
+            }
             if !in_panel {
                 self.leave_overlay();
             }
@@ -361,6 +364,7 @@ impl App {
         let bubble = matches!(self.overlay, Overlay::Site(_));
         let shields = matches!(self.overlay, Overlay::Shields(_));
         let downloads = matches!(self.overlay, Overlay::Downloads);
+        let login = matches!(self.overlay, Overlay::Login);
         self.leave_overlay();
         if self.over != Over::Chrome(Hit::Address) && self.focus != Focus::Page {
             self.focus = Focus::Page;
@@ -371,6 +375,7 @@ impl App {
             Over::Chrome(Hit::Site) if bubble => {}
             Over::Chrome(Hit::Shields) if shields => {}
             Over::Chrome(Hit::Downloads) if downloads => {}
+            Over::Chrome(Hit::Key) if login => {}
             Over::Chrome(hit) => self.chrome_pressed(hit, double),
             Over::Scrollbar => {
                 let y = self.page_mouse().1;
@@ -409,6 +414,7 @@ impl App {
                     None => Drag::Page,
                 };
                 self.press_page(self.clicks);
+                self.login_clicked();
             }
             _ => {}
         }
@@ -467,6 +473,7 @@ impl App {
             }
             Hit::Site => self.open_site_bubble(),
             Hit::Shields => self.open_shields(),
+            Hit::Key => self.open_offer(),
             Hit::Address => self.click_field(Focus::Address, double),
             Hit::Bookmark => self.act(Action::Bookmark),
             Hit::Downloads => self.open_downloads(),
@@ -651,6 +658,10 @@ impl App {
 
     /// Turns the wheel by `steps`; more than zero is up.
     pub fn wheel(&mut self, steps: f32) {
+        if matches!(self.overlay, Overlay::Accounts(_)) {
+            // The field moves away under it.
+            self.close_overlay();
+        }
         if self.scroll_popup(-steps).is_some()
             || self.scroll_folders(-steps)
             || self.scroll_shields(-steps)
@@ -686,6 +697,7 @@ impl App {
 
     /// Text from an input method, such as the emoji window.
     pub fn commit_text(&mut self, text: &str) {
+        self.leave_soft_overlay();
         if let Some(field) = self.field() {
             field.insert(text);
             self.edited(true);
@@ -741,6 +753,11 @@ impl App {
             Overlay::Popup(_) | Overlay::Shields(_) | Overlay::Downloads => false,
             _ => true,
         };
+        if self.keys_reach_page() && !self.is_menu_key(key) {
+            // It came by itself, so the person goes on with the page.
+            self.leave_soft_overlay();
+            return false;
+        }
         let back = self.modifiers.shift_key();
         match key.as_ref() {
             Key::Named(NamedKey::Escape) => self.close_overlay(),
@@ -758,8 +775,13 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => match (&self.overlay, self.action()) {
                 (Overlay::Editor(_), _) => self.save_mark(),
+                (Overlay::Login, _) => self.do_login(super::logins::Do::Save),
                 (
-                    Overlay::Popup(_) | Overlay::Site(_) | Overlay::Shields(_) | Overlay::Downloads,
+                    Overlay::Popup(_)
+                    | Overlay::Site(_)
+                    | Overlay::Shields(_)
+                    | Overlay::Accounts(_)
+                    | Overlay::Downloads,
                     action,
                 ) => {
                     if let Some(action) = action {
@@ -832,7 +854,12 @@ impl App {
         let (shift, alt) = (self.modifiers.shift_key(), self.modifiers.alt_key());
         if matches!(
             self.overlay,
-            Overlay::Editor(_) | Overlay::Engine(_) | Overlay::Awake(_) | Overlay::Filter(_)
+            Overlay::Editor(_)
+                | Overlay::Engine(_)
+                | Overlay::Awake(_)
+                | Overlay::Filter(_)
+                | Overlay::Password(_)
+                | Overlay::AskLogins(_)
         ) {
             return false;
         }
@@ -990,8 +1017,11 @@ impl App {
             field.select_all();
             return false;
         }
+        // A password only leaves its field with the button for that.
+        let secret = field.is_secret();
         let selected = field.selected().to_owned();
         match letter {
+            "c" | "x" if secret => false,
             "c" | "x" if !selected.is_empty() => {
                 let cut = self.copy_text(&selected) && letter == "x";
                 if cut && let Some(field) = self.field() {

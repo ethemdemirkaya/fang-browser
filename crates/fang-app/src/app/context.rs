@@ -213,7 +213,7 @@ impl App {
             editable: true,
             filled: !field.text().is_empty(),
             selected: !field.selected().is_empty(),
-            secret: false,
+            secret: field.is_secret(),
         });
         // These fields do not remember what they were.
         groups.remove(0);

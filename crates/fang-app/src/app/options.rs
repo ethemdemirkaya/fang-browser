@@ -9,6 +9,7 @@ use super::view::{GROUND, Panel, rect};
 use super::{Action, App, Focus, Inner};
 use crate::backdrop;
 use crate::loader::Loader;
+use crate::place::Place;
 use crate::profile::{Backdrop, BarMode, Settings};
 use crate::strings::strings;
 use crate::tabs::{Tab, zoom_step};
@@ -354,6 +355,9 @@ impl App {
             text.days_7 => 7, text.days_30 => 30, text.days_90 => 90,
             text.days_365 => 365, text.forever => 0);
         switch!(clear_on_exit, text.clear_on_exit, "");
+        let open = Control::Button(text.open, Action::Show(Place::Passwords));
+        add(chapter, text.passwords, text.passwords_detail, open);
+        switch!(offer_passwords, text.offer_passwords, "");
         if !self.private {
             let delete = Control::Button(text.delete, Action::ClearData);
             add(chapter, text.clear_data, "", delete);

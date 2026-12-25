@@ -527,6 +527,7 @@ dependencies = [
  "fang-store",
  "fang-text",
  "fang-ui",
+ "fang-vault",
  "png",
  "rfd",
  "serde_json",
@@ -535,6 +536,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
@@ -693,6 +695,7 @@ dependencies = [
  "fang-layout",
  "fang-paint",
  "fang-text",
+ "zeroize",
 ]
 
 [[package]]

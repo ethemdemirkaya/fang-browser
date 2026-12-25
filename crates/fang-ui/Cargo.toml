@@ -12,3 +12,5 @@ fang-image.workspace = true
 fang-layout.workspace = true
 fang-paint.workspace = true
 fang-text.workspace = true
+# Overwrites passwords in text fields.
+zeroize = "1"

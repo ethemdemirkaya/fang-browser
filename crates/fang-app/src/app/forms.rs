@@ -11,7 +11,9 @@ use crate::strings::strings;
 use crate::tabs::is_web;
 use fang_forms::query;
 use fang_net::Url;
-use fang_sandbox::forms::{Input, Key as PageKey, MAX_TEXT, Pick, Private, Submission, Wants};
+use fang_sandbox::forms::{
+    Input, Key as PageKey, Login, MAX_TEXT, Pick, Private, Submission, Wants,
+};
 use fang_ui::Type;
 use fang_ui::motion::KEY_SCROLL;
 use std::path::PathBuf;
@@ -32,6 +34,8 @@ pub struct Outgoing {
     secret: bool,
     from: Url,
     new_tab: bool,
+    /// The password in it, which can be saved once the form was sent.
+    login: Option<Login>,
 }
 
 /// What the current page may still ask for.
@@ -147,6 +151,9 @@ impl App {
     pub fn page_key(&mut self, key: &Key, text: Option<&str>, control: bool) -> bool {
         // The last key may have moved the focus.
         self.show_page(KEY_TIME);
+        if matches!(key, Key::Named(NamedKey::ArrowDown)) && self.login_key() {
+            return true;
+        }
         let Some(loaded) = self.tabs.current().loaded.as_ref() else {
             return false;
         };
@@ -437,6 +444,7 @@ impl App {
             secret,
             from,
             new_tab: submission.new_tab,
+            login: submission.login,
         };
         if insecure {
             self.ask_about_form(Overlay::Insecure(Box::new(outgoing)));
@@ -446,6 +454,9 @@ impl App {
     }
 
     pub fn send_form(&mut self, form: Outgoing) {
+        if let Some(login) = form.login {
+            self.login_sent(&form.from, login);
+        }
         if form.new_tab {
             self.tabs.open(None, false);
         }
@@ -549,7 +560,7 @@ impl App {
         self.form_panel(text.insecure_form, detail, text.send_anyway, panel);
     }
 
-    fn form_panel(
+    pub fn form_panel(
         &self,
         title: &'static str,
         detail: &str,

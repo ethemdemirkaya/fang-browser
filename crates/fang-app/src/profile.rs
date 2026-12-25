@@ -103,6 +103,8 @@ pub struct Settings {
     pub ram_limit: i64,
     /// Asks where every download goes.
     pub ask_place: bool,
+    /// Asks whether new passwords should be saved.
+    pub offer_passwords: bool,
 }
 
 impl Settings {
@@ -145,6 +147,7 @@ impl Settings {
             sleep_minutes: store.setting(&keys::SLEEP_MINUTES)?.clamp(0, 24 * 60),
             ram_limit: store.setting(&keys::RAM_LIMIT_MB)?.clamp(0, 1 << 20),
             ask_place: store.setting(&keys::DOWNLOAD_ASK)?,
+            offer_passwords: store.setting(&keys::OFFER_PASSWORDS)?,
         })
     }
 
@@ -195,6 +198,12 @@ impl Settings {
         )?;
         put(store, &keys::BOOKMARK_BAR, bar(old.bar), bar(self.bar))?;
         put(store, &keys::WARN_CLOSE, old.warn_close, self.warn_close)?;
+        put(
+            store,
+            &keys::OFFER_PASSWORDS,
+            old.offer_passwords,
+            self.offer_passwords,
+        )?;
         put(
             store,
             &keys::LAST_TAB_CLOSES,

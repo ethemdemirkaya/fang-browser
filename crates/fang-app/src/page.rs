@@ -16,7 +16,7 @@ use crate::tabs::is_web;
 use fang_forms::File;
 use fang_image::Format;
 use fang_net::{CacheMode, Cancel, Error, Kind, Partial, Receiver, Request, Response, Url};
-use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
+use fang_sandbox::forms::{Fill, Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
 use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
 };
@@ -1197,6 +1197,21 @@ impl Loaded {
                 self.used = Some(None);
             }
             let _ = side.send.send(ToPage::Input(input));
+        }
+    }
+
+    /// Whether the page has not answered yet to what the person did last.
+    pub fn is_input_open(&self) -> bool {
+        self.used.is_some()
+    }
+
+    /// Fills in an account, if `is_right` for the address that the page process shows. That is
+    /// what this process gave to it, and not what the page says about itself.
+    pub fn fill_login(&mut self, is_right: impl FnOnce(&Url) -> bool, fill: Fill) {
+        let Some(side) = &self.side else { return };
+        let right = is_right(&side.owner.0.state().url);
+        if right && self.problem.is_none() {
+            self.input(Input::Login(fill));
         }
     }
 

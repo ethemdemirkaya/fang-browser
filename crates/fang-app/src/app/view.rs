@@ -202,6 +202,7 @@ impl App {
             menu_open: matches!(&self.overlay, Overlay::Popup(popup) if popup.main),
             shields: self.shields_view(),
             shields_open: matches!(&self.overlay, Overlay::Shields(_)),
+            key: self.key_view(),
             downloads: self.downloads_view(),
             bar: self.bar_shown().then_some(Bar {
                 items: &items,
@@ -283,6 +284,10 @@ impl App {
             Overlay::Shields(shields) => self.shields_panel(shields, &mut panel),
             Overlay::Filter(dialog) => self.filter_panel(dialog, &mut panel),
             Overlay::Awake(dialog) => self.awake_panel(dialog, &mut panel),
+            Overlay::Accounts(menu) => self.accounts_panel(menu, &mut panel),
+            Overlay::Login => self.offer_panel(&mut panel),
+            Overlay::Password(dialog) => self.login_panel(dialog, &mut panel),
+            Overlay::AskLogins(question) => self.question_panel(*question, &mut panel),
         }
         panel.elements
     }
@@ -333,6 +338,7 @@ impl App {
             Some(Inner::History(page)) => self.history_panel(page, &mut panel),
             Some(Inner::Bookmarks(page)) => self.marks_panel(page, &mut panel),
             Some(Inner::Downloads(page)) => self.downloads_panel(page, &mut panel),
+            Some(Inner::Passwords(page)) => self.passwords_panel(page, &mut panel),
             Some(Inner::Settings(page)) => self.settings_panel(page, &mut panel),
             Some(Inner::Start(page)) => self.start_panel(page, &mut panel),
             None => {}
@@ -345,6 +351,7 @@ impl App {
             Some(Inner::History(page)) => page.height(),
             Some(Inner::Bookmarks(page)) => page.height(),
             Some(Inner::Downloads(page)) => self.downloads_height(page),
+            Some(Inner::Passwords(page)) => page.height(),
             Some(Inner::Settings(page)) => self.settings_height(page),
             Some(Inner::Start(_)) if self.private => self.private_height(),
             // Always fits, and leaves out what does not.

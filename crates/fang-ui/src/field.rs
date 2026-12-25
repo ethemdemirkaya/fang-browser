@@ -1,10 +1,37 @@
+use std::fmt;
+use zeroize::Zeroize;
+
+/// What a hidden letter looks like.
+const DOT: &str = "•";
+/// Text that grows beyond the memory that was reserved would leave a copy behind.
+const ROOM: usize = 1 << 10;
+
 /// A single line of editable text. Positions are byte offsets on character borders.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct TextField {
     text: String,
     cursor: usize,
     /// The other end of the selection; equal to `cursor` when nothing is selected.
     anchor: usize,
+    /// This is a password.
+    secret: bool,
+    /// It is drawn as dots.
+    hidden: bool,
+}
+
+impl fmt::Debug for TextField {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let text = if self.secret { DOT } else { &self.text };
+        f.debug_tuple("TextField").field(&text).finish()
+    }
+}
+
+impl Drop for TextField {
+    fn drop(&mut self) {
+        if self.secret {
+            self.text.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +45,49 @@ pub enum Move {
 }
 
 impl TextField {
+    /// A field for a password. It shows dots until [`Self::hide`] says something else, and is
+    /// overwritten when it is dropped.
+    pub fn secret(text: &str) -> Self {
+        let mut field = Self {
+            text: String::with_capacity(ROOM.max(text.len())),
+            secret: true,
+            hidden: true,
+            ..Self::default()
+        };
+        field.insert(text);
+        field
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn hide(&mut self, hidden: bool) {
+        self.hidden = hidden;
+    }
+
+    /// The same field with a dot for every letter, if that is all that may be seen.
+    pub(crate) fn dots(&self) -> Option<Self> {
+        let at = |end: usize| self.text[..end].chars().count() * DOT.len();
+        self.hidden.then(|| Self {
+            text: DOT.repeat(self.text.chars().count()),
+            cursor: at(self.cursor),
+            anchor: at(self.anchor),
+            ..Self::default()
+        })
+    }
+
+    /// The position in the text for one in [`Self::dots`].
+    pub(crate) fn behind_dots(&self, at: usize) -> usize {
+        let mut letters = self.text.char_indices();
+        let letter = letters.nth(at / DOT.len());
+        letter.map_or(self.text.len(), |(at, _)| at)
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -48,10 +118,14 @@ impl TextField {
     /// Replaces the selection. Line breaks and other control characters are left out.
     pub fn insert(&mut self, text: &str) {
         let range = self.selection();
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let mut clean = String::with_capacity(text.len());
+        clean.extend(text.chars().filter(|c| !c.is_control()));
         self.cursor = range.start + clean.len();
         self.anchor = self.cursor;
         self.text.replace_range(range, &clean);
+        if self.secret {
+            clean.zeroize();
+        }
     }
 
     /// Deletes the selection, or else everything up to `to`.
@@ -93,6 +167,9 @@ impl TextField {
             Move::End => self.text.len(),
             Move::Left => before.char_indices().next_back().map_or(0, |(at, _)| at),
             Move::Right => self.cursor + after.chars().next().map_or(0, char::len_utf8),
+            // Words of a password are nobody's business.
+            Move::WordLeft if self.secret => 0,
+            Move::WordRight if self.secret => self.text.len(),
             Move::WordLeft => before
                 .trim_end_matches(|c| !word(c))
                 .trim_end_matches(word)
@@ -144,6 +221,21 @@ mod tests {
             empty.delete(to);
             empty.go(to, true);
         }
+    }
+
+    #[test]
+    fn a_password_is_only_dots() {
+        let mut field = TextField::secret("gizli şifre");
+        assert!(!format!("{field:?}").contains("gizli"));
+        assert_eq!(field.dots().unwrap().text(), DOT.repeat(11));
+        field.place(9, false);
+        let dots = field.dots().unwrap();
+        assert_eq!(field.behind_dots(dots.cursor()), 9);
+        assert_eq!(field.behind_dots(dots.text().len()), field.text().len());
+        field.go(Move::WordLeft, true);
+        assert_eq!(field.selection(), 0..9);
+        field.hide(false);
+        assert_eq!(field.dots(), None);
     }
 
     #[test]

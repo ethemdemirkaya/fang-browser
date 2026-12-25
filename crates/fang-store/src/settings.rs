@@ -83,6 +83,8 @@ pub mod keys {
         /// Empty for the Downloads folder of Windows.
         DOWNLOAD_FOLDER: String = "download.folder", String::new();
         DOWNLOAD_ASK: bool = "download.ask", false;
+        /// Ask whether a password that was just sent should be saved.
+        OFFER_PASSWORDS: bool = "passwords.offer", true;
         /// Background of the new tab page: `rotate`, `plain` or the number of a picture.
         START_PICTURE: String = "start.picture", "rotate".into();
         START_CLOCK: bool = "start.clock", true;

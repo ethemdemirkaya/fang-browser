@@ -8,6 +8,7 @@ mod downloads;
 mod draw;
 mod field;
 pub mod icons;
+mod key;
 mod moon;
 pub mod motion;
 mod palette;
@@ -20,6 +21,7 @@ use fang_image::Image;
 use fang_layout::Rect;
 use fang_text::Fonts;
 pub use field::{Move, TextField};
+pub use key::KEY;
 pub use moon::MOON;
 pub use panel::{
     Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, marked_width,
@@ -64,6 +66,8 @@ pub enum Hit {
     Address,
     /// At the right end of the address bar.
     Shields,
+    /// A password waits to be saved.
+    Key,
     Bookmark,
     Downloads,
     Menu,
@@ -165,6 +169,8 @@ pub struct State<'a> {
     pub shields: Option<ShieldsView>,
     /// The panel under the button is open.
     pub shields_open: bool,
+    /// Whether the bubble under the button for passwords is open. `None` hides the button.
+    pub key: Option<bool>,
     /// `None` hides the button.
     pub downloads: Option<DownloadsView>,
     pub bar: Option<Bar<'a>>,
@@ -348,6 +354,7 @@ impl State<'_> {
             Hit::Address => Some(self.address()),
             Hit::Site => self.site_button(fonts),
             Hit::Shields => self.shields_button(),
+            Hit::Key => self.key_button(),
             Hit::Downloads => self.downloads_button(),
             _ => {
                 let mut places = self.bar_places(fonts).into_iter();
@@ -405,6 +412,9 @@ impl State<'_> {
         {
             return Some(Hit::Shields);
         }
+        if self.key_button().is_some_and(|rect| rect.contains(x, y)) {
+            return Some(Hit::Key);
+        }
         let downloads = self.downloads_button();
         if downloads.is_some_and(|rect| rect.contains(x, y)) {
             return Some(Hit::Downloads);
@@ -455,6 +465,7 @@ mod tests {
             menu_open: false,
             shields: None,
             shields_open: false,
+            key: None,
             downloads: None,
             bar: None,
             dragged: None,
@@ -531,6 +542,26 @@ mod tests {
             let button = state.area(Hit::Shields, &fonts).unwrap();
             let text = draw::address_text(&state, &fonts);
             assert!(text.width < room.width && text.x + text.width <= button.x);
+        }
+    }
+
+    #[test]
+    fn the_key_is_left_of_the_shields() {
+        let fonts = Fonts::new();
+        let address = TextField::default();
+        for width in [330.0, 400.0, 1100.0, 3000.0] {
+            let mut state = state(&[TAB], width, &address);
+            state.key = Some(false);
+            for shields in [None, Some(ShieldsView { on: true, count: 5 })] {
+                state.shields = shields;
+                let key = state.area(Hit::Key, &fonts).unwrap();
+                let middle = key.x + key.width / 2.0;
+                assert_eq!(state.hit(&fonts, middle, 60.0), Some(Hit::Key));
+                let text = draw::address_text(&state, &fonts);
+                assert!(text.x + text.width <= key.x, "{width}");
+                let end = state.shields_button().map_or(f32::MAX, |shields| shields.x);
+                assert!(key.x + key.width <= end, "{width}");
+            }
         }
     }
 

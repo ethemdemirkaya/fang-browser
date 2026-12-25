@@ -127,6 +127,7 @@ impl App {
             )),
             Some(Item::new(bar, "Ctrl+Shift+B", Action::ToggleBar)),
             Some(Item::new(text.downloads, "Ctrl+J", show(Place::Downloads))),
+            Some(Item::new(text.passwords, "", show(Place::Passwords))),
             None,
         ]);
         if has_page {

@@ -200,6 +200,21 @@ impl Vault {
         self.add_login(site, user, &secret, now)
     }
 
+    /// Adds an account that the person typed in. Fails with [`Error::NotAllowed`] if the site
+    /// has one with this name.
+    pub fn new_login(
+        &mut self,
+        site: &Site,
+        user: &str,
+        password: &Secret,
+        now: Time,
+    ) -> Result<Id> {
+        match self.account(site, user) {
+            Some(_) => Err(Error::NotAllowed),
+            None => self.save_login(site, user, password, now),
+        }
+    }
+
     pub(crate) fn add_login(
         &mut self,
         site: &Site,

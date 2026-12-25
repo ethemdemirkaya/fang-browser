@@ -206,6 +206,8 @@ impl App {
             Overlay::Engine(dialog) => return Some(dialog.field(self.focus)),
             Overlay::Filter(dialog) => return Some(&mut dialog.field),
             Overlay::Awake(dialog) => return Some(&mut dialog.site),
+            Overlay::Password(dialog) => return Some(dialog.field(self.focus)),
+            Overlay::Login => return Some(&mut self.logins.offer.as_mut()?.user),
             _ => return None,
         };
         match self.focus {
@@ -218,6 +220,7 @@ impl App {
     pub fn next_field(&mut self) -> bool {
         self.focus = match (&self.overlay, self.focus) {
             (Overlay::Editor(editor), Focus::Name) if editor.link.is_some() => Focus::Link,
+            (Overlay::Password(dialog), focus) => dialog.next(focus),
             (Overlay::Engine(_), Focus::Name) => Focus::Keyword,
             (Overlay::Engine(_), Focus::Keyword) => Focus::Link,
             (
@@ -611,9 +614,13 @@ impl App {
     // Files.
 
     pub fn import(&mut self) {
-        self.pick_file(false, |app, path| {
-            app.import_from(path);
-        });
+        self.pick_file(
+            (strings().html_file, &["html", "htm"]),
+            None,
+            |app, path| {
+                app.import_from(path);
+            },
+        );
     }
 
     /// Adds the bookmarks of an exported file.
@@ -637,7 +644,13 @@ impl App {
     }
 
     pub fn export(&mut self) {
-        self.pick_file(true, |app, path| app.export_to(path));
+        self.pick_file(
+            (strings().html_file, &["html", "htm"]),
+            Some("bookmarks.html"),
+            |app, path| {
+                app.export_to(path);
+            },
+        );
     }
 
     pub fn export_to(&mut self, path: std::path::PathBuf) {
@@ -656,10 +669,12 @@ impl App {
         );
     }
 
-    /// Asks Windows for a file. The dialog runs on its own thread.
-    fn pick_file(
+    /// Asks Windows for a file of a kind, or for the place of a new file with the name `save`.
+    /// The dialog runs on its own thread.
+    pub fn pick_file(
         &self,
-        save: bool,
+        (kind, endings): (&'static str, &'static [&'static str]),
+        save: Option<&'static str>,
         then: impl FnOnce(&mut App, std::path::PathBuf) + Send + 'static,
     ) {
         let Some(window) = &self.window else {
@@ -667,13 +682,12 @@ impl App {
         };
         let dialog = rfd::FileDialog::new()
             .set_parent(window)
-            .add_filter(strings().html_file, &["html", "htm"]);
+            .add_filter(kind, endings);
         let send = self.send.clone();
         std::thread::spawn(move || {
-            let path = if save {
-                dialog.set_file_name("bookmarks.html").save_file()
-            } else {
-                dialog.pick_file()
+            let path = match save {
+                Some(name) => dialog.set_file_name(name).save_file(),
+                None => dialog.pick_file(),
             };
             if let Some(path) = path {
                 send(super::Event::Answer(Box::new(|app| then(app, path))));
@@ -687,6 +701,7 @@ impl App {
             Some(Inner::History(page)) => Some(&mut page.search),
             Some(Inner::Bookmarks(page)) => Some(&mut page.search),
             Some(Inner::Downloads(page)) => Some(&mut page.search),
+            Some(Inner::Passwords(page)) => Some(&mut page.search),
             Some(Inner::Settings(page)) => Some(&mut page.search),
             Some(Inner::Start(page)) => Some(&mut page.search),
             None => None,

@@ -39,6 +39,7 @@ mod strings;
 mod tabs;
 #[cfg(test)]
 mod test;
+mod verify;
 mod window;
 mod zone;
 
@@ -141,6 +142,8 @@ fn open_private(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error
 }
 
 fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    // Passwords go through the memory of this process.
+    private::avoid_crash_reports();
     let address = match args {
         [] => "",
         [address] if !address.starts_with('-') => address,

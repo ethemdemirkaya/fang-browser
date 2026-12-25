@@ -12,10 +12,12 @@ mod forms;
 mod history;
 mod icons;
 mod input;
+mod logins;
 mod marks;
 mod motion;
 mod omnibox;
 mod options;
+mod passwords;
 mod phrases;
 mod popup;
 mod private;
@@ -53,11 +55,13 @@ use icons::Icons;
 pub use icons::TabIcon;
 pub use input::Button;
 use input::{Drag, Over};
+use logins::{Accounts, Logins};
 use marks::{Editor, MarksPage};
 use motion::Motion;
 pub use motion::{Part, wait_for_screen};
 use omnibox::{Omnibox, Target};
 use options::{Chapter, SettingsPage};
+use passwords::{LoginDialog, PasswordsPage, Question};
 use popup::Popup;
 use shields::{Do, FilterDialog, Leaving, ShieldsPanel};
 use site::SiteBubble;
@@ -158,6 +162,8 @@ pub enum Action {
     ForgetCookies,
     AlwaysAsk,
     Shields(Do),
+    /// Something with a saved password, or with one that could be saved.
+    Login(logins::Do),
     /// Opens a row under the address bar.
     OpenSuggestion(usize),
     OpenSuggestionInTab(usize),
@@ -191,10 +197,10 @@ pub enum Focus {
     Find,
     /// Search field of one of the browser's own pages.
     Search,
-    /// Name and address of a bookmark or search engine.
+    /// Name and address of a bookmark, search engine or account.
     Name,
     Link,
-    /// In the dialog for a search engine.
+    /// The third field of a dialog: the keyword of a search engine, or a password.
     Keyword,
 }
 
@@ -222,6 +228,14 @@ enum Overlay {
     Shields(ShieldsPanel),
     /// Asks for a filter list or rule.
     Filter(FilterDialog),
+    /// Accounts for the login form with the focus.
+    Accounts(Box<Accounts>),
+    /// Offers to save the password that was just sent.
+    Login,
+    /// Adds or changes an account.
+    Password(Box<LoginDialog>),
+    /// Asks before something with passwords that cannot be undone.
+    AskLogins(Question),
 }
 
 /// The content of one of the browser's own pages. It only exists while it is visible.
@@ -229,6 +243,7 @@ enum Inner {
     History(HistoryPage),
     Bookmarks(MarksPage),
     Downloads(DownloadsPage),
+    Passwords(PasswordsPage),
     Settings(SettingsPage),
     /// The page of an empty tab, which has no address.
     Start(StartPage),
@@ -240,6 +255,7 @@ impl Inner {
             Self::History(_) => Place::History,
             Self::Bookmarks(_) => Place::Bookmarks,
             Self::Downloads(_) => Place::Downloads,
+            Self::Passwords(_) => Place::Passwords,
             Self::Settings(_) => Place::Settings,
             Self::Start(_) => return None,
         })
@@ -310,6 +326,7 @@ pub struct App {
     omnibox: Omnibox,
     focus: Focus,
     grants: Grants,
+    logins: Logins,
     context: Context,
     find: Option<FindBar>,
     overlay: Overlay,
@@ -444,6 +461,7 @@ impl App {
             omnibox: Omnibox::default(),
             focus: Focus::Page,
             grants: Grants::default(),
+            logins: Logins::default(),
             context: Context::default(),
             find: None,
             overlay: Overlay::None,
@@ -621,6 +639,7 @@ impl App {
         let times = times.chain(self.motion.card_due());
         let times = times.chain(self.omnibox.ask_at());
         let times = times.chain(self.shields_due());
+        let times = times.chain(self.offer_ends());
         let times = times.chain(self.next_sleep()).chain(self.next_usage());
         times.chain(self.next_minute()).min()
     }
@@ -650,6 +669,7 @@ impl App {
             self.ask_engine();
         }
         self.tick_shields();
+        self.close_old_logins();
         let now = Instant::now();
         self.sleep_tabs(now);
         self.renew_usage(now);
@@ -819,7 +839,7 @@ impl App {
             ..self.look(tab.url())
         };
         let Some(size) = self.page_size() else { return };
-        let active = self.focus == Focus::Page && matches!(self.overlay, Overlay::None);
+        let active = self.focus == Focus::Page && self.keys_reach_page();
         if let Some(loaded) = &mut self.tabs.current_mut().loaded {
             loaded.set_active(active);
             loaded.show(look, size, wait);
@@ -994,6 +1014,7 @@ impl App {
             self.show_match(place);
         }
         self.follow_wishes();
+        self.follow_login();
     }
 
     /// Where typed text leads: an address, or a search with the chosen engine.
@@ -1059,6 +1080,7 @@ impl App {
                 Some(Place::History) => Inner::History(HistoryPage::default()),
                 Some(Place::Bookmarks) => Inner::Bookmarks(MarksPage::default()),
                 Some(Place::Downloads) => Inner::Downloads(DownloadsPage::default()),
+                Some(Place::Passwords) => Inner::Passwords(PasswordsPage::default()),
                 Some(Place::Settings) => Inner::Settings(SettingsPage::default()),
                 None => Inner::Start(StartPage::default()),
             });
@@ -1085,6 +1107,7 @@ impl App {
             self.reset_omnibox();
         }
         self.close_old_bubble();
+        self.close_old_logins();
         self.follow_shields();
         self.name_window();
         let tab = self.tabs.current();
@@ -1113,6 +1136,7 @@ impl App {
             Some(Place::History) => text.history,
             Some(Place::Bookmarks) => text.bookmarks,
             Some(Place::Downloads) => text.downloads,
+            Some(Place::Passwords) => text.passwords,
             Some(Place::Settings) => text.settings,
             None => tab.title().unwrap_or(text.new_tab),
         }
@@ -1378,6 +1402,7 @@ impl App {
             Action::ChooseDownloadFolder => self.choose_folder_for_downloads(),
             Action::ForgetCookies => self.forget_cookies(),
             Action::Shields(what) => self.do_shields(what),
+            Action::Login(what) => self.do_login(what),
             Action::AlwaysAsk => {
                 if let Overlay::Close(dialog) = &mut self.overlay {
                     dialog.always_ask = !dialog.always_ask;
@@ -1438,6 +1463,8 @@ impl App {
             Overlay::Insecure(form) => self.send_form(*form),
             Overlay::Filter(dialog) => self.save_filter(dialog),
             Overlay::Awake(dialog) => self.save_awake_site(dialog),
+            Overlay::Password(dialog) => self.save_login_dialog(dialog),
+            Overlay::AskLogins(question) => self.answer_about_logins(question),
             Overlay::Close(dialog) => {
                 if !dialog.always_ask {
                     self.set(Settings {
@@ -1474,6 +1501,7 @@ impl App {
             Some(Inner::History(_)) => self.read_history(),
             Some(Inner::Bookmarks(_)) => self.read_marks(),
             Some(Inner::Downloads(_)) => self.read_downloads(),
+            Some(Inner::Passwords(_)) => self.read_passwords(),
             Some(Inner::Start(_)) => self.read_start(),
             Some(Inner::Settings(_)) | None => {}
         }

@@ -35,6 +35,11 @@ impl App {
         put(text, self.private).is_ok()
     }
 
+    /// Copies a password. It stays out of the history of Windows in every window.
+    pub fn copy_secret(&self, text: &str) -> bool {
+        put(text, true).is_ok()
+    }
+
     #[cfg(not(test))]
     pub fn paste_text(&self) -> Option<String> {
         arboard::Clipboard::new().ok()?.get_text().ok()
