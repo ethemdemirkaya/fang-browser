@@ -17,6 +17,7 @@ mod item;
 mod measure;
 mod order;
 mod position;
+mod sheets;
 mod table;
 #[cfg(all(test, windows))]
 mod tests;
@@ -27,6 +28,7 @@ use fang_dom::{Document, NodeId};
 use fang_text::Fonts;
 pub use flow::font;
 pub use item::{Effect, End, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
+pub use sheets::{Sheets, sheets};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {

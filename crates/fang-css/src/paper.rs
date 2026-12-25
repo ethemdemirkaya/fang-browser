@@ -193,7 +193,10 @@ mod tests {
                    background:red} i{color:#00f}";
         let mut styles = compute(&doc, &[sheet(css)], VIEW);
         let of = |name: &str| doc.find(name).unwrap();
-        styles.print(false, &[of("i")]);
+        styles.print(false);
+        let before = styles.hide(of("i"));
+        assert_eq!(styles.get(of("i")).display, crate::Display::None);
+        styles.show(of("i"), before);
         let p = styles.get(of("p"));
         assert_eq!(p.rare().breaks.before, Break::Always);
         assert_eq!(p.rare().breaks.inside, Break::Avoid);
@@ -205,6 +208,6 @@ mod tests {
             (b.color, b.background),
             (Color::WHITE, Color::rgb(0xff_0000))
         );
-        assert_eq!(styles.get(of("i")).display, crate::Display::None);
+        assert_eq!(styles.get(of("i")).color, Color::rgb(0xff));
     }
 }

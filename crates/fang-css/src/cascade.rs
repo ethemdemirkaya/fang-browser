@@ -88,21 +88,34 @@ impl Styles {
         })
     }
 
-    /// Changes the styles for paper, see [`Style::print`]. Elements in `hidden` are left out.
-    pub fn print(&mut self, backgrounds: bool, hidden: &[NodeId]) {
+    /// Changes the styles for paper, see [`Style::print`].
+    pub fn print(&mut self, backgrounds: bool) {
         let styles = self.list.iter_mut().chain(&mut self.canvas);
         for style in styles.chain(self.cells.values_mut()) {
             style.print(backgrounds);
         }
+    }
+
+    /// Takes an element from the page. The answer brings it back.
+    pub fn hide(&mut self, id: NodeId) -> u32 {
         let mut nothing = Style::initial();
         nothing.display = Display::None;
-        for id in hidden {
-            if let Some(index) = self.index.get_mut(id.index()) {
-                *index = self.list.len() as u32;
-            }
+        let place = self.list.iter().rposition(|style| *style == nothing);
+        let place = place.unwrap_or_else(|| {
+            self.list.push(nothing);
+            self.vars.push(None);
+            self.list.len() - 1
+        });
+        self.index
+            .get_mut(id.index())
+            .map_or(0, |index| std::mem::replace(index, place as u32))
+    }
+
+    /// Undoes [`Styles::hide`].
+    pub fn show(&mut self, id: NodeId, before: u32) {
+        if let Some(index) = self.index.get_mut(id.index()) {
+            *index = before;
         }
-        self.list.push(nothing);
-        self.vars.push(None);
     }
 
     pub fn distinct(&self) -> usize {
