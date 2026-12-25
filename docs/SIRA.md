@@ -11,7 +11,7 @@ Bitti.
 
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
-| 1 | Tablo, flex, grid, konumlandırma, stil kuralları | ENG-03…04 | Şart | - | Bitti (eksik: kutu içi kaydırma, sabit öğeler, arka plan resmi) |
+| 1 | Tablo, flex, grid, konumlandırma, stil kuralları | ENG-03…04 | Şart | - | Bitti (eksik: `subgrid`, dikey yazı, kaydırılan kutularda klavye; yapışkan tablo başlığı) |
 | 2 | Standarda uygun HTML ayrıştırıcı | ENG-02 | Şart | - | Bitti |
 | 3 | Ağ: açık bağlantı, çerez, önbellek, HTTP/2; engelleme motoru | ENG-01, SHD-01, SHD-16…17, SHD-22 | Şart | - | Bitti (eksik: HTTP/3, CORS, CSP) |
 | 4 | Resim çözme ve yerel veritabanı | ENG-07 | Şart | - | Bitti (AVIF ve hareketli PNG eksik; SVG yazısız) |
@@ -29,7 +29,7 @@ JavaScript istemeyen sitelerde rahat gezinme.
 | 10 | Kalkan düğmesi ve paneli, liste güncelleme, HTTPS, çerez denetimi | SHD-02…03, SHD-10…12, SHD-25…26 | Şart | 3, 5 | Büyük bölümü bitti (eksik: SHD-11 yalnızca ayar olarak saklanıyor, JavaScript bağlanınca çalışacak ve tek tek scripte izin o zaman gelecek; parmak izi ayarı da öyle; sıkı kipte verilen izinler kalıcı değil; geliştirici modu yok) |
 | 11 | Yeni sekme sayfası: çizimler, saat, istatistik, sık siteler | NTP-01…03 | Önemli | 4, 10 | Büyük bölümü bitti (eksik: kendi resmini seçme, renk seçimi, elle site ekleme) |
 | 12 | Sayfaları yetkisiz ayrı süreçte çalıştırma | ENG-20 | Şart | 5 | Bitti (eksik: ağ hâlâ ana süreçte; [GUVENLIK.md](GUVENLIK.md)) |
-| 13 | Uyumluluk testleri ve RAM ölçümü, her sürümde | ENG-21 | Şart | 5 | Bekliyor |
+| 13 | Uyumluluk testleri ve RAM ölçümü, her sürümde | ENG-21 | Şart | 5 | Bitti: [UYUMLULUK.md](UYUMLULUK.md). Eksik: JavaScript isteyen testler (15 ile), gerçek sitelerin ve 20 sekmenin düzenli ölçümü, CI bölümü sunucuda henüz denenmedi |
 
 ## Dalga 3: JavaScript
 En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
