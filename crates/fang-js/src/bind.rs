@@ -35,6 +35,8 @@ pub enum Member {
     Iterator(NativeDef),
     /// `entries`, `forEach`, `keys`, `values` and `for of`, as arrays have them.
     LikeArray,
+    /// Members that several classes share.
+    All(&'static [Member]),
 }
 
 /// A native function for the tables. `extra` can be read with [`Vm::extra`], so that many
@@ -193,6 +195,12 @@ fn add_member(vm: &mut Vm, id: ObjId, member: &'static Member) {
         Member::Iterator(d) => {
             let key = Key::Sym(vm.syms.iterator);
             (key, Value::obj(vm.native(d)), attr::HIDDEN)
+        }
+        Member::All(members) => {
+            for member in *members {
+                add_member(vm, id, member);
+            }
+            return;
         }
         Member::LikeArray => {
             for name in ["entries", "forEach", "keys", "values"] {

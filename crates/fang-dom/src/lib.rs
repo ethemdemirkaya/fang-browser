@@ -36,6 +36,17 @@ impl NodeId {
         (self.0.get() & INDEX_MASK) as usize - 1
     }
 
+    /// The id as a number, for those who keep it outside of Rust.
+    pub fn number(self) -> u32 {
+        self.0.get()
+    }
+
+    /// The id with this number. It may be old, see [`Document::contains`].
+    pub fn from_number(number: u32) -> Option<Self> {
+        let id = Self(NonZeroU32::new(number)?);
+        (number & INDEX_MASK != 0).then_some(id)
+    }
+
     fn generation(self) -> u8 {
         (self.0.get() >> INDEX_BITS) as u8
     }
@@ -159,6 +170,8 @@ enum Rare {
     Instruction(Box<str>),
     /// Root of the contents of a `<template>`.
     Template(NodeId),
+    /// The root of a document that a script made. It is never shown.
+    Page,
 }
 
 /// Why a node cannot be inserted.
@@ -294,6 +307,65 @@ impl Document {
         self.create(NodeData::Document)
     }
 
+    /// Creates the root of a second document.
+    pub fn create_page(&mut self) -> NodeId {
+        let id = self.create_fragment();
+        self.rare.insert(id, Rare::Page);
+        id
+    }
+
+    /// Copies a whole other document below `to`. False if there is no room for it.
+    pub fn import(&mut self, other: &Self, to: NodeId) -> bool {
+        if self.room() < 2 * other.len() {
+            return false;
+        }
+        let mut stack = vec![(other.root(), to)];
+        while let Some((from, to)) = stack.pop() {
+            for child in other.children(from) {
+                let copy = match other.data(child).clone() {
+                    NodeData::Element(element) => self.create_element(element),
+                    data => self.create(data),
+                };
+                if let Some(rare @ (Rare::Doctype(_) | Rare::Instruction(_))) =
+                    other.rare.get(&child)
+                {
+                    self.rare.insert(copy, rare.clone());
+                }
+                self.link(to, copy, None);
+                stack.push((child, copy));
+                stack.extend(
+                    other
+                        .template_contents(child)
+                        .zip(self.template_contents(copy)),
+                );
+            }
+        }
+        true
+    }
+
+    /// The nodes that are in use but have no parent, except for the document itself.
+    pub fn loose(&self) -> Vec<NodeId> {
+        let mut free = vec![false; self.nodes.len()];
+        let mut next = self.free;
+        while let Some(id) = next {
+            free[id.index()] = true;
+            next = self.nodes[id.index()].next;
+        }
+        let nodes = self.nodes.iter().enumerate().skip(1);
+        nodes
+            .filter(|(at, node)| node.parent.is_none() && !free[*at] && node.generation != RETIRED)
+            .map(|(at, node)| NodeId::new(at, node.generation))
+            .collect()
+    }
+
+    /// Every `<template>` with the root of its contents.
+    pub fn templates(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.rare.iter().filter_map(|(host, rare)| match rare {
+            Rare::Template(contents) => Some((*host, *contents)),
+            _ => None,
+        })
+    }
+
     pub fn create_doctype(&mut self, doctype: Doctype) -> NodeId {
         let id = self.create(NodeData::Comment(String::new()));
         self.rare.insert(id, Rare::Doctype(doctype.into()));
@@ -329,6 +401,7 @@ impl Document {
 
     pub fn kind(&self, id: NodeId) -> NodeKind<'_> {
         match (self.data(id), self.rare.get(&id)) {
+            (NodeData::Document, Some(Rare::Page)) => NodeKind::Document,
             (NodeData::Document, _) if id == self.root() => NodeKind::Document,
             (NodeData::Document, _) => NodeKind::Fragment,
             (NodeData::Element(element), _) => NodeKind::Element(element),
@@ -798,5 +871,36 @@ mod tests {
         };
         assert_eq!(doc.kind(copy), expected);
         assert_eq!(doc.kind(doc.root()), NodeKind::Document);
+    }
+
+    #[test]
+    fn finds_loose_nodes() {
+        let (mut doc, p, nodes) = paragraph(&["a", "b", "c"]);
+        doc.detach(nodes[0]);
+        doc.remove(nodes[1]);
+        assert_eq!(doc.loose(), [nodes[0]]);
+        doc.detach(p);
+        assert_eq!(doc.loose().len(), 2);
+        let template = element(&mut doc, "template");
+        let contents = doc.template_contents(template).unwrap();
+        assert!(doc.loose().contains(&contents));
+        assert_eq!(doc.templates().collect::<Vec<_>>(), [(template, contents)]);
+        assert_eq!(NodeId::from_number(p.number()), Some(p));
+        assert_eq!(NodeId::from_number(1 << INDEX_BITS), None);
+    }
+
+    #[test]
+    fn copies_other_documents() {
+        let (mut doc, _, _) = paragraph(&["x"]);
+        let mut other = Document::new();
+        let template = element(&mut other, "template");
+        other.append(other.root(), template);
+        let inside = text(&mut other, "in");
+        other.append(other.template_contents(template).unwrap(), inside);
+        let page = doc.create_page();
+        assert_eq!(doc.kind(page), NodeKind::Document);
+        assert!(doc.import(&other, page));
+        let copy = doc.first_child(page).unwrap();
+        assert_eq!(doc.text(doc.template_contents(copy).unwrap()), "in");
     }
 }
