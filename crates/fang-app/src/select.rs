@@ -333,10 +333,11 @@ pub fn draw(
     canvas: &mut Canvas,
 ) {
     let view = canvas.height as f32 / zoom;
+    let first = fang_paint::first_row(scroll, zoom);
     for area in areas(page, fonts, range, scroll..scroll + view) {
         let area = Rect {
             x: area.x * zoom,
-            y: (area.y - scroll) * zoom,
+            y: area.y * zoom - first,
             width: area.width * zoom,
             height: area.height * zoom,
         };
@@ -485,10 +486,10 @@ mod tests {
             pixels
         };
         for zoom in [1.0, 1.25, 1.5] {
-            let whole = paint(10.0, 240, zoom);
+            let whole = paint(10.0 / zoom, 240, zoom);
             assert!(whole.iter().any(|pixel| *pixel != 0xffffff));
             for from in 0..220 {
-                let strip = paint(10.0 + from as f32 / zoom, 20, zoom);
+                let strip = paint((10 + from) as f32 / zoom, 20, zoom);
                 assert!(strip == whole[400 * from..][..400 * 20], "{from} at {zoom}");
             }
         }

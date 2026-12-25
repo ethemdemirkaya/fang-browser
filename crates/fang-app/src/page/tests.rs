@@ -1,5 +1,6 @@
 use super::*;
 use crate::test::{answer, serve_pieces};
+use fang_sandbox::forms::Key;
 use std::net::TcpListener;
 use std::sync::mpsc::Receiver;
 
@@ -177,6 +178,59 @@ fn check_moved_pixels(css: &str) {
             let wrong = moved.iter().zip(&whole).position(|(a, b)| a != b);
             let row = wrong.map(|at| at / SIZE.0 as usize);
             assert_eq!(row, None, "scroll {scroll}, scale {scale}");
+        }
+    }
+}
+
+/// A selection that changes, also while the page moves under the mouse, must not leave old
+/// pixels behind.
+#[test]
+fn a_selection_moves_with_the_page() {
+    let line = "<p style='margin:.3px;font:15px/22.5px serif'>one <b>two</b> three four</p>";
+    let mut test = html(&format!("<body style=margin:0>{}", line.repeat(60)));
+    let page = test.complete();
+    let (x, y) = (120.0, 150.0);
+    let select_all = Input::Key {
+        key: Key::SelectAll,
+        shift: false,
+        control: true,
+    };
+    let press = |x, y| Input::Press {
+        x,
+        y,
+        clicks: 1,
+        shift: false,
+    };
+    let control = false;
+    let steps = [
+        (vec![press(5.0, 5.0), Input::Drag { x, y }], 0.0),
+        (vec![], 30.4),
+        (vec![], 75.0),
+        (vec![Input::Drag { x, y: 20.0 }], 75.0),
+        (vec![], 41.3),
+        (vec![Input::Release { x, y, control }], 60.0),
+        (vec![], 90.7),
+        (vec![select_all], 90.7),
+        (vec![], 50.0),
+        (vec![press(5.0, 5.0)], 50.0),
+        (vec![], 33.0),
+    ];
+    for scale in [1.0, 1.25, 1.5] {
+        let look = |scroll| Look {
+            scroll,
+            scale,
+            ..LOOK
+        };
+        let plain = pixels(page, look(0.0));
+        for (step, (inputs, scroll)) in steps.iter().enumerate() {
+            for input in inputs {
+                page.input(input.clone());
+            }
+            let moved = pixels(page, look(*scroll));
+            assert!(step > 0 || moved != plain, "nothing is selected");
+            page.rest();
+            let whole = pixels(page, look(*scroll));
+            assert!(moved == whole, "step {step}, scale {scale}");
         }
     }
 }
