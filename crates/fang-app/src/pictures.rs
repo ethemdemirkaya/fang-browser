@@ -26,6 +26,8 @@ pub struct Pictures {
     /// Hashes of the names of all that were drawn since the last call of
     /// [`Pictures::release_hidden`].
     drawn: RefCell<HashSet<u64>>,
+    /// The first row of the window when they were drawn last.
+    shown: RefCell<HashMap<u64, f32>>,
     /// What addresses in the document are relative to.
     base: Option<Url>,
     /// Pictures inside addresses of style sheets that were already read.
@@ -41,6 +43,7 @@ impl Pictures {
             asked: HashSet::new(),
             cache: RefCell::new(ImageCache::new(BUDGET, Limits::default())),
             drawn: RefCell::default(),
+            shown: RefCell::default(),
             base: None,
             read: RefCell::default(),
             count: 0,
@@ -183,29 +186,28 @@ impl Pictures {
         }
     }
 
-    /// The pixels on the screen were moved, so what is visible still counts as drawn.
-    pub fn still_visible(&self, page: &Page, scroll: f32, view: f32) {
-        let mut drawn = self.drawn.borrow_mut();
-        for item in &page.items {
-            if let Item::Image { clip, node, .. } = item
-                && clip.y < scroll + view
-                && clip.y + clip.height > scroll
-                && let Some(url) = self.urls.get(node)
-                && !drawn.contains(url)
-            {
-                drawn.insert(url.clone());
-            }
-        }
+    /// Forgets the pixels of everything.
+    pub fn release_all(&self) {
+        self.drawn.take();
+        self.release_hidden(0.0, 0.0, false);
     }
 
-    /// Forgets the pixels of everything that was not drawn since the last call.
-    pub fn release_hidden(&self) {
-        let drawn = self.drawn.take();
+    /// Forgets the pixels of everything that is not visible any more. The window shows
+    /// `height` rows from `first`, and everything drawn since the last call was drawn there.
+    /// `moved` says that these were only the rows that came into view.
+    pub fn release_hidden(&self, first: f32, height: f32, moved: bool) {
+        let mut shown = self.shown.borrow_mut();
+        if !moved {
+            shown.clear();
+        }
+        shown.extend(self.drawn.take().into_iter().map(|name| (name, first)));
+        // All rows that were visible then have left the window.
+        shown.retain(|_, then| (*then - first).abs() < height);
         let mut cache = self.cache.borrow_mut();
         let read = self.read.borrow();
         let names = self.asked.iter().map(Url::as_str);
         for name in names.chain(read.iter().map(|name| &**name)) {
-            if !drawn.contains(&hash(name)) {
+            if !shown.contains_key(&hash(name)) {
                 cache.release(name);
             }
         }
@@ -321,9 +323,15 @@ mod tests {
         assert_eq!(image.pixels, [255, 0, 0, 255]);
 
         let with_pixels = pictures.cache.borrow().used();
-        pictures.release_hidden();
-        assert_eq!(pictures.cache.borrow().used(), with_pixels);
-        pictures.release_hidden();
+        let used = || pictures.cache.borrow().used();
+        pictures.release_hidden(500.0, 100.0, false);
+        assert_eq!(used(), with_pixels);
+        // It stays while a row of the old picture can be visible.
+        for first in [560.0, 401.0] {
+            pictures.release_hidden(first, 100.0, true);
+            assert_eq!(used(), with_pixels);
+        }
+        pictures.release_hidden(400.0, 100.0, true);
         assert_eq!(pictures.cache.borrow().used(), with_pixels - 4);
     }
     #[test]

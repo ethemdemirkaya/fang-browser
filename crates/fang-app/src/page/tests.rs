@@ -139,12 +139,25 @@ fn shows_a_page() {
 /// painting everything.
 #[test]
 fn moves_the_same_pixels_that_it_would_paint() {
+    // Gradients, corners and shadows cross the edge between the old and the new rows.
+    check_moved_pixels(
+        "p:nth-child(4n){background:linear-gradient(30deg,red,blue);border-radius:9px;\
+         box-shadow:2px 3px 5px rgba(0,0,0,.5)}p:nth-child(5n){opacity:.5}",
+    );
+    // This does not move with the page.
+    check_moved_pixels(
+        "body{background:url(data:image/gif;base64,R0lGODdhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs=)\
+         no-repeat fixed 9px 20px/30px 40px}",
+    );
+}
+
+fn check_moved_pixels(css: &str) {
     let line = "<p>Yaz\u{131} \u{11f}\u{fc}zel<input value=x><textarea>a b\nc</textarea><button>ok</button>\
         <img src='data:image/gif;base64,R0lGODdhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs='><hr>";
     let body = format!(
         "<meta charset=utf-8><style>body{{margin:0;background:#eef}}p{{margin:.3px;font:15px/22.5px serif;\
          border-bottom:.4px solid red}}p:nth-child(3n){{background:rgba(0,99,0,.4);font-size:27px}}\
-         img{{width:33px;height:41.5px}}</style>{}",
+         img{{width:33px;height:41.5px}}{css}</style>{}",
         line.repeat(40)
     );
     let mut test = html(&body);

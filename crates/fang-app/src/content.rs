@@ -601,8 +601,7 @@ impl Content {
     /// Frees what a page in the background does not need.
     pub fn rest(&mut self) {
         self.styles = None;
-        self.pictures.release_hidden();
-        self.pictures.release_hidden();
+        self.pictures.release_all();
     }
 
     /// Where a link on this page leads.

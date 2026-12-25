@@ -487,7 +487,7 @@ impl<W: Write> Renderer<W> {
                     scroll: first,
                     ..*old
                 };
-                same == place && !content.has_popup()
+                same == place && !content.has_popup() && !layout.has_fixed_pictures()
             });
             // Only the rows that come into view are painted.
             let rows = match old {
@@ -495,7 +495,6 @@ impl<W: Write> Renderer<W> {
                 None => 0..height,
             };
             let (fonts, scale) = (&self.fonts.with(&content.web_fonts), look.scale);
-            let shown = scroll;
             let scroll = (first + rows.start as f32) / scale;
             let mut canvas = fang_paint::Canvas {
                 pixels: &mut pixels[rows.start * width..rows.end * width],
@@ -510,10 +509,8 @@ impl<W: Write> Renderer<W> {
                 find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
             }
             content.paint_above(layout, fonts, scroll, scale, &mut canvas);
-            if old.is_some() {
-                content.pictures.still_visible(layout, shown, look.height);
-            }
-            content.pictures.release_hidden();
+            let pictures = &content.pictures;
+            pictures.release_hidden(first, height as f32, old.is_some());
             self.painted = Some(place);
         }
         let known = content.status(layout, &self.fonts, look);
