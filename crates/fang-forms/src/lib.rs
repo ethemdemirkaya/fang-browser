@@ -15,6 +15,6 @@ pub use controls::{Controls, File};
 pub use edit::{Editor, Step};
 pub use encode::{Body, Encoding, Entry, Piece, Value, body, boundary, query};
 pub use kind::{
-    Kind, Text, form_of, is_disabled, label_of, labelled, members, option_text, options,
+    Kind, Text, form_of, group, is_disabled, label_of, labelled, members, option_text, options,
 };
 pub use send::{Method, Plan};

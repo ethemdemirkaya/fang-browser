@@ -23,6 +23,8 @@ struct State {
     checked: Option<bool>,
     chosen: Option<Vec<NodeId>>,
     files: Vec<File>,
+    /// What a script says is wrong with it.
+    message: String,
 }
 
 /// The state of all controls of a document. Controls that were never touched take no memory.
@@ -83,6 +85,36 @@ impl Controls {
             let max = attr(doc, id, "maxlength").and_then(|max| max.trim().parse().ok());
             Editor::new(&Self::written(doc, id), kind == Kind::Area, max)
         }))
+    }
+
+    /// Puts other text into a field, as a script does it. The cursor goes to the end.
+    pub fn set_text(&mut self, doc: &Document, id: NodeId, text: &str) {
+        let Some(kind) = kind(doc, id).filter(|kind| kind.is_text()) else {
+            return;
+        };
+        let max = attr(doc, id, "maxlength").and_then(|max| max.trim().parse().ok());
+        let text = clean(text, kind == Kind::Area);
+        let editor = Editor::new(&text, kind == Kind::Area, max);
+        self.0.entry(id).or_default().text = Some(editor);
+    }
+
+    /// What a script says is wrong with a control. Nothing if it is empty.
+    pub fn message(&self, id: NodeId) -> &str {
+        self.0.get(&id).map_or("", |state| &state.message)
+    }
+
+    pub fn set_message(&mut self, id: NodeId, message: String) {
+        self.0.entry(id).or_default().message = message;
+    }
+
+    /// Forgets controls that do not exist any more.
+    pub fn prune(&mut self, doc: &Document) {
+        self.0.retain(|id, state| {
+            if let Some(chosen) = &mut state.chosen {
+                chosen.retain(|id| doc.contains(*id));
+            }
+            doc.contains(*id)
+        });
     }
 
     pub fn is_checked(&self, doc: &Document, id: NodeId) -> bool {
@@ -250,6 +282,28 @@ mod tests {
         assert!(state.is_skipped(&doc, ids[1]) && !state.is_skipped(&doc, ids[3]));
         state.reset(&doc, doc.find("form").unwrap());
         assert_eq!(checked(&state), "0100111");
+    }
+
+    #[test]
+    fn takes_text_and_messages_from_scripts() {
+        let mut doc = fang_html::parse("<input value=a required>");
+        let id = all(&doc)[0];
+        let mut state = Controls::default();
+        state.set_text(&doc, id, "x\ny");
+        assert_eq!(state.text(&doc, id), "xy");
+        state.set_text(&doc, id, "");
+        assert_eq!(state.fault(&doc, id), Some(crate::Fault::Missing));
+        state.set_text(&doc, id, "1");
+        state.set_message(id, "no".into());
+        assert_eq!(
+            state.fault(&doc, id),
+            Some(crate::Fault::Custom("no".into()))
+        );
+        state.set_message(id, String::new());
+        assert_eq!(state.fault(&doc, id), None);
+        doc.remove(id);
+        state.prune(&doc);
+        assert!(state.0.is_empty());
     }
 
     #[test]

@@ -187,6 +187,7 @@ fn message(fault: &Fault) -> String {
         Fault::Short(min) => with(text.field_short, &min.to_string()),
         Fault::Pattern(title) if title.is_empty() => text.field_pattern.into(),
         Fault::Pattern(title) => format!("{} {title}", text.field_pattern),
+        Fault::Custom(text) => text.clone(),
     }
 }
 

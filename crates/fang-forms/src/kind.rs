@@ -134,7 +134,7 @@ pub fn members(doc: &Document, form: NodeId) -> Vec<NodeId> {
 }
 
 /// Radio buttons of which only one can be chosen, with this one.
-pub(crate) fn group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
+pub fn group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
     let name = attr(doc, radio, "name").filter(|name| !name.is_empty());
     let Some(name) = name else {
         return vec![radio];

@@ -24,6 +24,8 @@ pub enum Fault {
     Short(usize),
     /// Does not fit the `pattern`, with what the page says about that.
     Pattern(String),
+    /// A script says so, in these words.
+    Custom(String),
 }
 
 /// A number as HTML knows them, or with a comma.
@@ -107,6 +109,10 @@ impl Controls {
     pub fn fault(&self, doc: &Document, id: NodeId) -> Option<Fault> {
         if !self.counts(doc, id) {
             return None;
+        }
+        let message = self.message(id);
+        if !message.is_empty() {
+            return Some(Fault::Custom(message.chars().take(500).collect()));
         }
         let kind = kind(doc, id)?;
         let required = attr(doc, id, "required").is_some();
