@@ -388,7 +388,8 @@ pub(crate) fn set_url_part(url: &mut Url, name: &str, text: &str) {
 }
 
 /// Text with signs such as `%20` put back.
-pub(crate) fn percent_decoded(text: &str) -> String {
+/// Resolves signs such as `%20`. What is no UTF-8 is replaced.
+pub fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;

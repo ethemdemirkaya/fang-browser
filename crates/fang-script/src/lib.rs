@@ -25,6 +25,7 @@ mod timers;
 mod window;
 mod world;
 
+pub use bits::percent_decoded;
 pub use loading::Wish;
 pub use run::{Press, Scripts, Stroke};
 

@@ -11,7 +11,7 @@ use fang_js::{Abrupt, Interrupter, Limits, Res, Runtime, ScriptError, Value, Vm}
 use std::time::{Duration, Instant};
 
 /// One task may take this long. Then it is stopped.
-const TASK: Duration = Duration::from_secs(10);
+const TASK: Duration = Duration::from_secs(5);
 /// After so many stopped tasks the page does not get more time.
 const MAX_STOPS: u32 = 3;
 /// How long tasks run after each other before messages are looked at.
@@ -186,6 +186,16 @@ impl Scripts {
     /// Whether scripts are on their way.
     pub fn is_waiting(&mut self) -> bool {
         self.world().loading.is_waiting()
+    }
+
+    /// Whether the whole page was read, and the scripts that belong to it have run.
+    pub fn is_read(&mut self) -> bool {
+        self.world().loading.is_read()
+    }
+
+    /// Whether scripts wait for any of these events.
+    pub fn hears(&mut self, names: &[&str]) -> bool {
+        self.on && self.world().hears_any(names)
     }
 
     pub fn is_complete(&mut self) -> bool {
@@ -438,6 +448,11 @@ impl Scripts {
     /// The person changed what a control holds. `done`: this change is complete.
     pub fn edited(&mut self, page: Boxed, id: NodeId, text: Option<&str>, done: bool) -> Boxed {
         self.act(page, |vm| act::edited(vm, id, text, done)).0
+    }
+
+    /// The person is done with the field that has the focus, although it keeps the focus.
+    pub fn entered(&mut self, page: Boxed) -> Boxed {
+        self.act(page, |vm| act::entered(vm).map(|()| true)).0
     }
 
     /// Tells the page about a new focus, if there is one.

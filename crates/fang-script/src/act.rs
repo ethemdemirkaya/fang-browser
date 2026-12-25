@@ -494,6 +494,24 @@ fn held(page: &dyn Page, id: NodeId) -> Option<String> {
         .then(|| page.controls().text(page.doc(), id).into_owned())
 }
 
+/// Sends `change` for the field with the focus, if it holds something else than before.
+pub(crate) fn entered(vm: &mut Vm) -> Res<()> {
+    let Some(id) = page(vm).focus().filter(|id| doc(vm).contains(*id)) else {
+        return Ok(());
+    };
+    let now = held(page(vm), id);
+    if now.is_some() && world(vm).before != now {
+        world(vm).before = now;
+        fire(
+            vm,
+            Target::Node(id),
+            "change",
+            Init::new(Class::Event).bubbles(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Sends the events for a new focus.
 pub(crate) fn focus_moved(vm: &mut Vm) -> Res<()> {
     let new = page(vm).focus();

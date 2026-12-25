@@ -186,6 +186,10 @@ impl Loading {
         }
     }
 
+    pub fn is_read(&self) -> bool {
+        self.content_loaded
+    }
+
     pub fn is_parsing(&self) -> bool {
         self.parser.is_some()
     }
