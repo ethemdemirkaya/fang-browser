@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Fang web browser.
 //!
-//! `fang [address]` opens a window, `fang --screenshot file.png address` saves an image.
+//! `fang [address]` opens a window, `fang --screenshot file.png address` saves an image
+//! of its start, in another size with `width height` behind the address.
 //! `--profile-dir folder` in front of them keeps bookmarks, history and settings there, and
 //! `--no-sandbox` before that turns the protection off, for developers.
 //!
@@ -34,7 +35,7 @@ mod window;
 
 use fang_net::{Url, parse_address};
 use fang_paint::Canvas;
-use fang_sandbox::message::Look;
+use fang_sandbox::message::{Look, MAX_SIDE};
 use fang_text::Fonts;
 use instance::{Claim, claim};
 use loader::{Loader, Start};
@@ -48,7 +49,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: fang [--no-sandbox] [--profile-dir <folder>] [address]
-       fang [--no-sandbox] [--profile-dir <folder>] --screenshot <file.png> <address>";
+       fang [--no-sandbox] [--profile-dir <folder>] --screenshot <file.png> <address> [width height]";
 
 /// A page that is not ready after this time is saved as it is.
 const SCREENSHOT_TIME: Duration = Duration::from_secs(90);
@@ -71,9 +72,9 @@ fn main() -> ExitCode {
         rest => (fang_store::profile_dir("Default"), rest),
     };
     let result = match args {
-        ["--screenshot", file, address] => parse_address(address)
+        ["--screenshot", file, address, size @ ..] => parse_address(address)
             .map_err(Into::into)
-            .and_then(|url| screenshot(dir, url, file)),
+            .and_then(|url| screenshot(dir, url, file, size)),
         rest => open(dir, rest),
     };
     match result {
@@ -131,14 +132,27 @@ fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn screenshot(dir: Option<PathBuf>, url: Url, file: &str) -> Result<(), Box<dyn Error>> {
+fn screenshot(
+    dir: Option<PathBuf>,
+    url: Url,
+    file: &str,
+    size: &[&str],
+) -> Result<(), Box<dyn Error>> {
     // Only the filter rules are used, not the cookies.
     Start {
         folder: dir,
         ..Start::default()
     }
     .set();
-    let size = (1000u32, 700u32);
+    let size = match size {
+        [] => (1000, 700),
+        [width, height] => {
+            let side =
+                |text: &str| Some(text.parse().ok()?).filter(|side| (1..=MAX_SIDE).contains(side));
+            side(width).zip(side(height)).ok_or(USAGE)?
+        }
+        _ => return Err(USAGE.into()),
+    };
     let look = Look {
         width: size.0 as f32,
         height: size.1 as f32,
