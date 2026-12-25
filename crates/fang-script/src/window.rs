@@ -6,7 +6,7 @@ use crate::table::Class;
 use crate::world::{
     PLAIN, Thing, add_thing, fail, page, root, text_arg, this_element, world, wrap,
 };
-use crate::{act, bits, custom, element, html, style, timers};
+use crate::{act, bits, custom, element, html, storage, style, timers};
 use fang_js::{Args, Member, Res, Value, Vm, accessor, getter, method};
 use url::Url;
 
@@ -323,6 +323,9 @@ pub(crate) const WINDOW: &[Member] = &[
     accessor("location", get_location, set_location),
     getter("navigator", |vm, _| single(vm, Class::Navigator)),
     getter("clientInformation", |vm, _| single(vm, Class::Navigator)),
+    getter("history", |vm, _| single(vm, Class::History)),
+    getter("localStorage", storage::get),
+    getter("sessionStorage", storage::get),
     accessor("screen", |vm, _| single(vm, Class::Screen), replace),
     accessor("console", |vm, _| single(vm, Class::Console), replace),
     getter("crypto", |vm, _| single(vm, Class::Crypto)),

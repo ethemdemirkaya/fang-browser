@@ -897,6 +897,9 @@ impl App {
             }
             let send = self.send.clone();
             let (post, secret) = tab.take_post();
+            let (steps, state) = tab.steps();
+            let mut look = look;
+            look.scroll = tab.place();
             let order = Order {
                 url,
                 from: tab.from.clone(),
@@ -906,6 +909,9 @@ impl App {
                 look,
                 icon: tab.icon.as_ref().and_then(TabIcon::source),
                 starter: (files != Files::Refuse).then_some(starter),
+                steps,
+                state,
+                area: tab.area.clone(),
             };
             let notify = Arc::new(move |event| send(Event::Page(event)));
             tab.start(Some(page::load(request, order, notify)), visit);
@@ -954,6 +960,11 @@ impl App {
             // The sign of the tab stops turning.
             self.redraw();
         }
+        let stepped = self.tabs.get_mut(index).and_then(Tab::take_stepped);
+        if let Some((url, title)) = stepped {
+            self.add_visit(url, title, false);
+            self.changed();
+        }
         self.take_icon(index);
         self.watch_limit();
         if index == self.tabs.active() {
@@ -990,6 +1001,7 @@ impl App {
 
     /// Shows what the page process has told about the current page.
     fn follow_page(&mut self) {
+        self.tabs.current_mut().follow_steps();
         let Some(loaded) = &mut self.tabs.current_mut().loaded else {
             return;
         };
@@ -1049,11 +1061,27 @@ impl App {
     }
 
     fn travel(&mut self, forward: bool) {
-        if self.tabs.current_mut().travel(forward) {
-            self.end_find();
-            self.load(self.tabs.active(), None, Reload::Nothing);
-            self.changed();
+        if let Some(by) = self.tabs.current().next(forward) {
+            self.travel_by(self.tabs.active(), by);
         }
+    }
+
+    /// Goes some steps back or forward in the history of a tab, if there are so many.
+    fn travel_by(&mut self, index: usize, by: i32) {
+        let tab = self.tabs.get_mut(index);
+        let Some(must_load) = tab.and_then(|tab| tab.travel(by)) else {
+            return;
+        };
+        let is_active = index == self.tabs.active();
+        if is_active {
+            self.end_find();
+        }
+        if must_load {
+            self.load(index, None, Reload::Nothing);
+        } else if is_active {
+            self.sync();
+        }
+        self.changed();
     }
 
     /// Updates everything that depends on the current tab.

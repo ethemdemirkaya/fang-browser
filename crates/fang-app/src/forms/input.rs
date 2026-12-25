@@ -7,6 +7,7 @@ use super::{
     toggle,
 };
 use crate::pictures::Pictures;
+use crate::stage::is_part_of;
 use crate::strings::strings;
 use encoding_rs::Encoding;
 use fang_css::{State, States, Styles};
@@ -375,8 +376,14 @@ impl Desk<'_> {
         let Some(id) = pressed.filter(|_| pressed == found) else {
             return;
         };
-        // The browser process follows links itself.
-        if !named(self.doc, id, "a") {
+        // The browser process follows links itself, except those to a part of this page.
+        if named(self.doc, id, "a") {
+            let href = self.doc.element(id).and_then(|link| link.attr("href"));
+            let url = href.and_then(|href| self.base.join(href.trim()).ok());
+            if url.is_some_and(|url| is_part_of(&url, self.url)) {
+                self.open_link(id, control);
+            }
+        } else {
             let at = areas(self.layout, id).last();
             let at = at.map_or((0, 0), |area| {
                 let y = y + self.look.scroll;

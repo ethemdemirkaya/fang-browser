@@ -1,11 +1,14 @@
 //! Connects the network client with the shields.
 
 use crate::network::SystemProxy;
+use crate::page;
+use crate::storage::{Storage, TabArea, domain};
 use fang_net::{
     CacheMode, Cancel, Certificate, Client, Config, Cookie, CookiePolicy, Error, Guard, Kind,
     Network, Partial, ProxyProblem, Receiver, Request, Response, SameSite, SecureHost, Site, Url,
     Verdict,
 };
+use fang_sandbox::web::{Change, Pairs};
 use fang_shields::{Cookies, Decision, Log, Shields, SiteRules};
 use fang_store::Time;
 use std::collections::BTreeSet;
@@ -35,6 +38,7 @@ static SHARED: LazyLock<Loader> = LazyLock::new(|| {
 static START: Mutex<Start> = Mutex::new(Start {
     folder: None,
     private: false,
+    storage: false,
     cookies: Vec::new(),
     secure_hosts: Vec::new(),
 });
@@ -45,6 +49,8 @@ pub struct Start {
     pub folder: Option<PathBuf>,
     /// Only the filter rules are used from the folder, and nothing about sites goes there.
     pub private: bool,
+    /// What scripts of sites keep stays in the folder.
+    pub storage: bool,
     pub cookies: Vec<fang_store::Cookie>,
     pub secure_hosts: Vec<fang_store::SecureHost>,
 }
@@ -60,6 +66,7 @@ pub struct Loader {
     shields: Arc<Shields>,
     /// The folder of the profile, for the filter rules.
     folder: Option<PathBuf>,
+    storage: Storage,
 }
 
 /// A page to load.
@@ -181,6 +188,7 @@ impl Loader {
             config.cache_dir = Some(folder.join("cache"));
         }
         let loader = Loader {
+            storage: Storage::new(start.folder.clone().filter(|_| start.storage)),
             folder: start.folder,
             ..Loader::with(config)
         };
@@ -207,6 +215,7 @@ impl Loader {
             client,
             shields,
             folder: None,
+            storage: Storage::default(),
         }
     }
 
@@ -425,6 +434,38 @@ impl Loader {
         }
     }
 
+    /// From now on, what is deleted here is also deleted in this tab.
+    pub fn watch(&self, tab: &Arc<TabArea>) {
+        self.storage.watch(tab);
+    }
+
+    /// Everything that the origin of a page keeps, for always if there is no tab. `None` if it
+    /// may keep nothing. `answer` is called before other pages can change it.
+    pub fn read_area<T>(
+        &self,
+        page: &Url,
+        tab: Option<&TabArea>,
+        answer: impl FnOnce(Option<Pairs>) -> T,
+    ) -> T {
+        if self.shields.rules_on(page).cookies == Cookies::BlockAll {
+            return answer(None);
+        }
+        self.storage.read(page, tab, |pairs| answer(Some(pairs)))
+    }
+
+    /// Changes it. `then` is called if other pages have to know.
+    pub fn change_area(
+        &self,
+        page: &Url,
+        tab: Option<&TabArea>,
+        changes: Vec<Change>,
+        then: impl FnOnce(Vec<Change>),
+    ) {
+        if self.shields.rules_on(page).cookies != Cookies::BlockAll {
+            self.storage.change(page, tab, changes, then);
+        }
+    }
+
     /// Loads the icon of the page `top`. If another site has it, that one learns no more than
     /// from any other picture on the page, and gets no cookies.
     pub fn icon(
@@ -494,9 +535,21 @@ impl Loader {
         self.client.cookies().count_site(url)
     }
 
-    /// Deletes the cookies of a site, and those of others on its pages.
+    /// Whether scripts keep something on the pages of a site.
+    pub fn has_storage(&self, url: &Url) -> bool {
+        self.storage.has(domain(url))
+    }
+
+    /// Deletes the cookies of a site and what its scripts keep, also that of others on its
+    /// pages.
     pub fn forget_cookies(&self, url: &Url) {
         self.client.cookies().clear_site(url);
+        self.forget_storage(domain(url));
+    }
+
+    fn forget_storage(&self, site: &str) {
+        self.storage.forget_site(site);
+        page::storage_cleared(self, Some(site));
     }
 
     /// Deletes everything that sites have stored here which are not open any more, if the
@@ -505,6 +558,7 @@ impl Loader {
     pub fn forget_closed(&self, open: &BTreeSet<String>, closed: &BTreeSet<String>) {
         let mut sites = self.client.cookies().domains();
         sites.extend(closed.iter().cloned());
+        sites.extend(self.storage.sites());
         let own = self.shields.sites().into_iter();
         sites.extend(own.map(|(site, _)| site));
         for site in sites.difference(open) {
@@ -512,6 +566,7 @@ impl Loader {
                 && let Ok(url) = Url::parse(&format!("https://{site}/"))
             {
                 self.client.clear_site(&url);
+                self.forget_storage(site);
             }
         }
     }
@@ -534,7 +589,7 @@ impl Loader {
         all.filter_map(to_saved).collect()
     }
 
-    /// Forgets cookies that were created since this time, and all files.
+    /// Forgets cookies and what scripts keep since this time, and all files.
     pub fn forget(&self, since: Time) {
         let jar = self.client.cookies();
         let mut old = jar.export();
@@ -546,6 +601,8 @@ impl Loader {
         hosts.retain(|host| (host.created as Time) < since / 1000);
         hsts.clear();
         hsts.import(hosts);
+        self.storage.forget(since);
+        page::storage_cleared(self, None);
         self.shields.forget_http();
         self.client.clear_cache();
     }

@@ -36,12 +36,13 @@ const FIELDS: &[(&str, Kind)] = &[
     ("lengthComputable", Flag), ("lineno", Number), ("loaded", Number), ("location", Number),
     ("matches", Flag), ("media", Text), ("message", Text), ("metaKey", Flag),
     ("movementX", Number), ("movementY", Number), ("newState", Text), ("newURL", Text),
-    ("oldState", Text), ("oldURL", Text), ("origin", Text), ("persisted", Flag),
+    ("newValue", Null), ("oldState", Text), ("oldURL", Text), ("oldValue", Null), ("origin", Text), ("persisted", Flag),
     ("pointerId", Number), ("pointerType", Text), ("ports", Any), ("pressure", Number),
     ("promise", Any), ("propertyName", Text), ("pseudoElement", Text), ("reason", Any),
     ("relatedTarget", Null), ("repeat", Flag), ("screenX", Number), ("screenY", Number),
-    ("shiftKey", Flag), ("source", Null), ("state", Null), ("submitter", Null),
-    ("tiltX", Number), ("tiltY", Number), ("total", Number), ("view", Null), ("which", Number),
+    ("shiftKey", Flag), ("source", Null), ("state", Null),
+    ("storageArea", Null), ("submitter", Null),
+    ("tiltX", Number), ("tiltY", Number), ("total", Number), ("url", Text), ("view", Null), ("which", Number),
     ("width", Number),
 ];
 
@@ -128,6 +129,9 @@ fn own_fields(class: Class) -> (Option<Class>, &'static [&'static str]) {
         Class::MessageEvent => (None, &["data", "origin", "lastEventId", "source", "ports"]),
         Class::HashChangeEvent => (None, &["oldURL", "newURL"]),
         Class::PopStateEvent => (None, &["state"]),
+        Class::StorageEvent => {
+            (None, &["key", "oldValue", "newValue", "url", "storageArea"])
+        }
         Class::PageTransitionEvent => (None, &["persisted"]),
         Class::ToggleEvent => (None, &["oldState", "newState"]),
         Class::TransitionEvent => (None, &["propertyName", "elapsedTime", "pseudoElement"]),

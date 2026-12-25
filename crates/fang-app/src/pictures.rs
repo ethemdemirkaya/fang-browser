@@ -70,20 +70,30 @@ impl Pictures {
     #[cfg(test)]
     pub fn find(doc: &Document, base: &Url) -> Self {
         let mut found = Self::none();
-        found.search(doc, base);
+        found.search(doc, (base, base), &HashMap::new());
         found
     }
 
     /// Finds the pictures again after the page changed. Files stay. Gives back the elements
     /// whose picture is already here, and whether it can be shown.
-    pub fn search(&mut self, doc: &Document, base: &Url) -> Vec<(NodeId, bool)> {
+    /// The second base is that of styles, and `stays` has the elements that keep an old address.
+    pub fn search(
+        &mut self,
+        doc: &Document,
+        (base, style_base): (&Url, &Url),
+        stays: &HashMap<NodeId, (Url, Url)>,
+    ) -> Vec<(NodeId, bool)> {
         let mut here = Vec::new();
         self.forget_drawings();
         let old = std::mem::take(&mut self.urls);
-        self.base = Some(base.clone());
+        self.base = Some(style_base.clone());
         for id in doc.ids() {
             let Some(url) = address(doc, base, id) else {
                 continue;
+            };
+            let url = match stays.get(&id) {
+                Some((new, old)) if *new == url => old.clone(),
+                _ => url,
             };
             self.read_inside(&url);
             if old.get(&id) != Some(&url)
@@ -98,6 +108,17 @@ impl Pictures {
             }
         }
         here
+    }
+
+    /// Notes the pictures that would have another address with this base.
+    pub fn stay(&self, doc: &Document, base: &Url, stays: &mut HashMap<NodeId, (Url, Url)>) {
+        for (id, url) in &self.urls {
+            if let Some(new) = address(doc, base, *id)
+                && new != *url
+            {
+                stays.insert(*id, (new, url.clone()));
+            }
+        }
     }
 
     /// A picture that is written into its own address.
@@ -530,10 +551,8 @@ mod tests {
             let html: String = (0..MAX_PICTURES)
                 .map(|i| format!("<img src={round}-{i}>"))
                 .collect();
-            pictures.search(
-                &fang_html::parse(&html),
-                &Url::parse("https://a.test").unwrap(),
-            );
+            let base = Url::parse("https://a.test").unwrap();
+            pictures.search(&fang_html::parse(&html), (&base, &base), &HashMap::new());
             let count = pictures.wanted(&page(&[]), 0.0, 100.0).len();
             assert_eq!(count, if round == 0 { MAX_PICTURES } else { 0 });
         }

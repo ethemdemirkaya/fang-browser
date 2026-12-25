@@ -4,7 +4,7 @@ use crate::{Blobs, Look, Page, Press, Rect, Rules, Scripts, Stroke, Touch};
 use fang_css::{State, States};
 use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
-use fang_sandbox::web::{Ask, Credentials, Head, Mode, News, Part, Shape};
+use fang_sandbox::web::{Ask, Change, Credentials, Head, Mode, News, Pairs, Part, Shape};
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -26,6 +26,8 @@ struct Seen {
     asked: Vec<(u32, Ask)>,
     read: Vec<(u32, u32, u64, u64)>,
     aborted: Vec<u32>,
+    steps: Vec<(String, Option<String>, bool)>,
+    kept: Vec<Change>,
 }
 
 struct TestPage {
@@ -154,6 +156,22 @@ impl Page for TestPage {
     }
     fn set_cookie(&mut self, text: &str) {
         self.seen.borrow_mut().cookies.push(text.into());
+    }
+    fn step(&mut self, url: Url, state: Option<String>, replace: bool) -> bool {
+        self.url = url.clone();
+        let step = (url.path().to_owned(), state, replace);
+        self.seen.borrow_mut().steps.push(step);
+        true
+    }
+    fn go(&mut self, by: i32) {
+        self.seen.borrow_mut().visits.push(by.to_string());
+    }
+    fn area(&mut self, always: bool) -> Option<Pairs> {
+        let old = (b"old".to_vec(), "ı".into());
+        always.then(|| vec![old])
+    }
+    fn keep(&mut self, _: bool, change: Change) {
+        self.seen.borrow_mut().kept.push(change);
     }
     fn load(&mut self, number: u32, wish: Wish, url: Url) {
         self.seen
@@ -1186,4 +1204,125 @@ fn servers_can_send_events() {
     reply(&mut browser, 200, "text/event-stream", &text);
     assert_eq!(browser.log(), "a\nb 4|x c");
     assert_eq!(browser.eval("s.readyState"), "2");
+}
+
+#[test]
+fn sites_can_keep_things() {
+    let mut browser = Browser::open("");
+    let mut is = |text: &str, expected: &str| assert_eq!(browser.eval(text), expected, "{text}");
+    is(
+        "localStorage === localStorage && localStorage instanceof Storage",
+        "true",
+    );
+    is(
+        "localStorage.old + localStorage.length + localStorage.key(0) + localStorage.none",
+        "ı1oldundefined",
+    );
+    is(
+        "`${localStorage.getItem('none')}${localStorage.key(5)}`",
+        "nullnull",
+    );
+    is(
+        "localStorage.setItem('a', '\\ud800'); localStorage.a === '\\ud800'",
+        "true",
+    );
+    is(
+        "localStorage.b = 1; localStorage[7] = {}; Object.keys(localStorage).join()",
+        "7,a,b,old",
+    );
+    is(
+        "delete localStorage.b; localStorage.removeItem('x'); 'b' in localStorage",
+        "false",
+    );
+    is(
+        "try { localStorage.setItem('a', 'x'.repeat(5 << 20)) } catch (e) { e.name }",
+        "QuotaExceededError",
+    );
+    is(
+        "localStorage.a.length + localStorage[7]",
+        "1[object Object]",
+    );
+    is(
+        "localStorage.clear(); localStorage.length + JSON.stringify(localStorage)",
+        "0{}",
+    );
+    is(
+        "try { sessionStorage } catch (e) { e.name }",
+        "SecurityError",
+    );
+    let kept = std::mem::take(&mut browser.seen.borrow_mut().kept);
+    let set = |name: &str, value: &[u8]| Change::Set(name.into(), value.into());
+    assert_eq!(
+        kept,
+        [
+            set("a", b"\xed\xa0\x80"),
+            set("b", b"1"),
+            set("7", b"[object Object]"),
+            Change::Remove("b".into()),
+            Change::Clear,
+        ]
+    );
+    // What other pages change.
+    browser.eval(
+        "onstorage = e => console.log(e.key, e.oldValue, e.newValue, e.url, localStorage.length)",
+    );
+    let changes = vec![
+        set("n", b"1"),
+        set("n", b"2"),
+        Change::Remove("n".into()),
+        Change::Clear,
+    ];
+    browser.with(|scripts, page| scripts.kept(page, changes, "u"));
+    assert_eq!(
+        browser.log(),
+        "n null 1 u 1|n 1 2 u 1|n 2 null u 0|null null null u 0"
+    );
+    assert!(browser.seen.borrow().kept.is_empty());
+}
+
+#[test]
+fn pages_can_add_steps_to_the_history() {
+    let mut browser = Browser::open("");
+    browser.scripts.set_history(3, None);
+    let mut is = |text: &str, expected: &str| assert_eq!(browser.eval(text), expected, "{text}");
+    is("history.length + String(history.state)", "3null");
+    is(
+        "var o = { a: [1, -0, NaN, undefined, 5n], d: new Date(5), m: new Map([[1, new Set([2])]]), \
+         b: new Uint8Array([1, 200]) }; o.o = o; history.pushState(o, '', '/new?x'); \
+         location.pathname + history.length",
+        "/new4",
+    );
+    is(
+        "var s = history.state; s !== o && s === history.state && s.o === s && Object.is(s.a[1], -0) \
+         && s.a[2] !== s.a[2] && s.a.length === 5 && s.a[4] === 5n && s.d.getTime() === 5 \
+         && s.m.get(1).has(2) && s.b[1] === 200",
+        "true",
+    );
+    is("history.replaceState(null, ''); history.state", "null");
+    is(
+        "try { history.pushState(1, '', 'https://other.com/') } catch (e) { e.name }",
+        "SecurityError",
+    );
+    is(
+        "try { history.pushState(() => 1, '') } catch (e) { e.name }",
+        "DataCloneError",
+    );
+    is("history.back(); history.go(2); history.go()", "undefined");
+    let seen = browser.seen.borrow();
+    assert_eq!(seen.visits, ["-1", "2", "https://example.com/new?x"]);
+    let steps: Vec<_> = seen
+        .steps
+        .iter()
+        .map(|(path, state, replace)| (&**path, state.is_some(), *replace))
+        .collect();
+    assert_eq!(steps, [("/new", true, false), ("/new", false, true)]);
+    drop(seen);
+    browser.eval("onpopstate = e => console.log(e.state?.x); onhashchange = e => console.log(e.oldURL, e.newURL)");
+    let old = Url::parse("https://example.com/new?x#y").unwrap();
+    let state = Some("[[3,0],[[\"o\",[[\"x\",7]]]]]".to_owned());
+    browser.with(|scripts, page| scripts.moved(page, &old, state, false));
+    assert_eq!(
+        browser.log(),
+        "7|https://example.com/new?x#y https://example.com/new?x"
+    );
 }

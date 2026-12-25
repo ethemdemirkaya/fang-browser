@@ -37,6 +37,7 @@ mod profile;
 mod renderer;
 mod select;
 mod stage;
+mod storage;
 mod strings;
 mod tabs;
 #[cfg(test)]
@@ -167,6 +168,7 @@ fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
             // A profile that did not open is left alone completely.
             if matches!(profile.trouble, None | Some(Trouble::MovedAside)) {
                 Start {
+                    storage: true,
                     folder: Some(dir),
                     private: false,
                     cookies: std::mem::take(&mut profile.cookies),
@@ -235,6 +237,9 @@ fn screenshot(
         look,
         icon: None,
         starter: None,
+        steps: 1,
+        state: None,
+        area: Arc::default(),
     };
     let _loading = page::load(1, order, notify);
     let end = Instant::now() + SCREENSHOT_TIME;

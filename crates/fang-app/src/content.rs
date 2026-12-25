@@ -51,6 +51,12 @@ pub struct Used<T> {
 pub struct Content {
     pub url: Url,
     pub base: Url,
+    /// The base when the page was loaded, for the addresses in its own styles.
+    first_base: Url,
+    first_url: Url,
+    /// Elements that were there before scripts changed the address: what their address would
+    /// be now, and what it still is.
+    stays: HashMap<NodeId, (Url, Url)>,
     pub charset: &'static Encoding,
     reader: Reader,
     is_html: bool,
@@ -216,6 +222,9 @@ impl Content {
     pub fn new(url: Url, kind: String, viewport: Viewport) -> Self {
         Self {
             base: url.clone(),
+            first_base: url.clone(),
+            first_url: url.clone(),
+            stays: HashMap::new(),
             url,
             charset: UTF_8,
             is_html: is_html(&kind),
@@ -320,15 +329,38 @@ impl Content {
         }
     }
 
+    fn base_from(&self, url: &Url) -> Url {
+        let base = self.doc.find("base");
+        let base = base.and_then(|id| self.doc.element(id)?.attr("href"));
+        let base = base.and_then(|href| url.join(href.trim()).ok());
+        base.unwrap_or_else(|| url.clone())
+    }
+
+    /// The page has another address now. What is on it already does not load anything again.
+    pub fn go(&mut self, url: Url) {
+        self.refresh();
+        self.url = url;
+        self.base = self.base_from(&self.url);
+        let mut stays = HashMap::new();
+        for (id, (url, _)) in &self.links {
+            let element = self.doc.element(*id);
+            if let Some((new, _)) = element.and_then(|element| linked(element, &self.base))
+                && new != *url
+            {
+                stays.insert(*id, (new, url.clone()));
+            }
+        }
+        self.pictures.stay(&self.doc, &self.base, &mut stays);
+        self.stays = stays;
+    }
+
     /// Finds what belongs to the page, after it changed.
     pub fn refresh(&mut self) {
         if !std::mem::take(&mut self.is_new) {
             return;
         }
-        let base = self.doc.find("base");
-        let base = base.and_then(|id| self.doc.element(id)?.attr("href"));
-        let base = base.and_then(|href| self.url.join(href.trim()).ok());
-        self.base = base.unwrap_or_else(|| self.url.clone());
+        self.base = self.base_from(&self.url);
+        self.first_base = self.base_from(&self.first_url);
         let (mut sheets, mut links) = (Vec::new(), Vec::new());
         for id in self.doc.ids() {
             let Some(element) = self.doc.element(id) else {
@@ -357,6 +389,10 @@ impl Content {
                 }
                 "link" => {
                     if let Some((url, used)) = linked(element, &self.base) {
+                        let url = match self.stays.get(&id) {
+                            Some((new, old)) if *new == url => old.clone(),
+                            _ => url,
+                        };
                         let media = media(element);
                         links.push((id, url.clone(), used, media.clone()));
                         if let Some(media) = media.filter(|_| used) {
@@ -389,7 +425,8 @@ impl Content {
         if changed {
             self.load_imports();
         }
-        let here = self.pictures.search(&self.doc, &self.base);
+        let bases = (&self.base, &self.first_base);
+        let here = self.pictures.search(&self.doc, bases, &self.stays);
         self.arrived.extend(here);
     }
 
@@ -463,7 +500,7 @@ impl Content {
                     Some(rules) => rules.join("\n"),
                     None => self.doc.text(*id),
                 };
-                (Some(&*from_element), &self.base)
+                (Some(&*from_element), &self.first_base)
             }
             Source::Link(url) => {
                 let file = self.files.get(url);
@@ -616,6 +653,7 @@ impl Content {
         self.pictures.prune(&self.doc);
         self.rules.retain(|id, _| self.doc.contains(*id));
         self.links.retain(|id, _| self.doc.contains(*id));
+        self.stays.retain(|id, _| self.doc.contains(*id));
         self.arrived.retain(|(id, _)| self.doc.contains(*id));
     }
 
@@ -631,7 +669,7 @@ impl Content {
                 return;
             };
             let base = match &sheet.source {
-                Source::Element(..) => &self.base,
+                Source::Element(..) => &self.first_base,
                 Source::Link(url) => url,
             };
             let (start, end) = (sheet.inside.join("{"), "}".repeat(sheet.inside.len()));

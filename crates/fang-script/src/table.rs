@@ -1,6 +1,8 @@
 //! All classes that scripts see, and which one an element has.
 
-use crate::{custom, document, element, events, html, lists, node, observe, style, window};
+use crate::{
+    custom, document, element, events, history, html, lists, node, observe, storage, style, window,
+};
 use fang_dom::{Element, Namespace};
 use fang_js::{Interface, Member, getter};
 
@@ -245,6 +247,11 @@ classes! {
     PopStateEvent: Interface::with("PopStateEvent", under(Class::Event), 1, events::construct, &[
         getter("state", events::field)
     ]),
+    StorageEvent: Interface::with("StorageEvent", under(Class::Event), 1, events::construct, &[
+        getter("key", events::field), getter("oldValue", events::field),
+        getter("newValue", events::field), getter("url", events::field),
+        getter("storageArea", events::field)
+    ]),
     PageTransitionEvent: Interface::with("PageTransitionEvent", under(Class::Event),
         1, events::construct, &[
         getter("persisted", events::field)
@@ -284,6 +291,8 @@ classes! {
     DOMRect: Interface::with("DOMRect", under(Class::DOMRectReadOnly), 0, element::new_rect, NONE),
     DOMImplementation: Interface::new("DOMImplementation", None, document::IMPLEMENTATION),
     Location: Interface::new("Location", None, window::LOCATION),
+    History: Interface::new("History", None, history::HISTORY),
+    Storage: Interface::new("Storage", None, storage::MEMBERS),
     Navigator: Interface::new("Navigator", None, window::NAVIGATOR),
     Screen: Interface::new("Screen", None, window::SCREEN),
     Console: Interface::new("Console", None, window::CONSOLE),

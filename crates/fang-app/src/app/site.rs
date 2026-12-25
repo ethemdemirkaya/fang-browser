@@ -21,6 +21,8 @@ pub struct SiteBubble {
     secure: bool,
     certificate: Option<Certificate>,
     cookies: usize,
+    /// Scripts keep something here.
+    stored: bool,
 }
 
 impl App {
@@ -33,6 +35,7 @@ impl App {
             secure: url.scheme() == "https",
             certificate: loader.certificate(&url),
             cookies: loader.count_cookies(&url),
+            stored: loader.has_storage(&url),
             url,
         });
         self.redraw();
@@ -54,6 +57,7 @@ impl App {
         let loader = Loader::shared();
         loader.forget_cookies(&bubble.url);
         bubble.cookies = loader.count_cookies(&bubble.url);
+        bubble.stored = loader.has_storage(&bubble.url);
         self.worker.run(|store| Loader::shared().save(store));
     }
 
@@ -133,15 +137,17 @@ impl App {
         line(&mut inside, y);
         y += 10.0;
         let mut end = x + width;
-        if bubble.cookies > 0 {
+        if bubble.cookies > 0 || bubble.stored {
             let button = self.button_width(text.delete);
             end -= button;
             let area = rect(end, y, button, BUTTON);
             inside.button(area, text.delete, Button::Plain, Action::ForgetCookies);
         }
-        let label = text
-            .cookies_of_site
-            .replace("{}", &bubble.cookies.to_string());
+        let label = match bubble.stored {
+            true => text.cookies_and_data,
+            false => text.cookies_of_site,
+        };
+        let label = label.replace("{}", &bubble.cookies.to_string());
         inside.text(rect(x, y, end - x - 8.0, BUTTON), label, Type::Small);
         y += BUTTON + 8.0;
 
@@ -192,6 +198,7 @@ impl SiteBubble {
             secure: true,
             certificate,
             cookies: 0,
+            stored: false,
         }
     }
 }

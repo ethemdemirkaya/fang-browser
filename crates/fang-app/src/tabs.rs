@@ -1,16 +1,24 @@
 //! Open tabs and where they have been. Knows nothing about windows or drawing.
 
 use crate::app::TabIcon;
-use crate::page::{Loaded, Loading, Problem};
+use crate::page::{Loaded, Loading, Problem, Step};
 use crate::place::Place;
 use crate::post::Post;
+use crate::storage::TabArea;
 use fang_net::{Url, parse_address};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_CLOSED: usize = 25;
+/// Steps that one page may add to the history of its tab, and all steps in it.
+const MAX_OWN: usize = 50;
+pub const MAX_STEPS: usize = 100;
+/// Bytes that scripts can keep with them.
+const MAX_STATES: usize = 2 << 20;
 /// So often scripts may leave their page without the person, in this time.
 const MAX_MOVES: usize = 10;
+/// Pages set their title soon after they changed their address.
+const TITLE_TIME: Duration = Duration::from_secs(1);
 const MOVES_TIME: Duration = Duration::from_secs(10);
 const ZOOM_STEPS: [u32; 15] = [
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 200, 300, 400, 500,
@@ -37,6 +45,12 @@ struct Entry {
     from: Option<Url>,
     /// There is a password in the address.
     secret: bool,
+    /// What a script keeps with it.
+    state: Option<Arc<str>>,
+    /// The request that the page came from. Steps with the same one are the same page.
+    document: Option<u64>,
+    /// The page added the next step without the person, so the way back does not stop here.
+    skip: bool,
 }
 
 /// What was sent to get a page.
@@ -58,6 +72,9 @@ impl Entry {
             sent: Sent::Nothing,
             from: None,
             secret: false,
+            state: None,
+            document: None,
+            skip: false,
         }
     }
 
@@ -114,6 +131,12 @@ pub struct Tab {
     pub files: Files,
     /// The page that already offered a file without the person.
     offered: Option<u64>,
+    /// `sessionStorage` of all sites here.
+    pub area: Arc<TabArea>,
+    /// The page changed its address after it was loaded.
+    stepped: bool,
+    /// A new step that is not in the list of visits yet, and the title before it.
+    stepped_to: Option<(Url, String, Instant)>,
     /// When scripts took the tab somewhere else without the person.
     moves: Vec<Instant>,
     /// Counts up each time a tab is shown.
@@ -145,7 +168,7 @@ impl Tab {
         tab
     }
 
-    /// The same addresses in a tab that is not loaded.
+    /// The same addresses in a tab that is not loaded, without what sites keep in this one.
     fn copy(&mut self) -> Self {
         self.keep_scroll();
         let mut history = self.history.clone();
@@ -166,8 +189,13 @@ impl Tab {
 
     /// Whether what is loaded belongs to the current address.
     fn is_current(&self) -> bool {
-        let loaded = self.loaded.as_ref().map(|loaded| &loaded.url);
-        loaded.is_some() && loaded == self.url()
+        let entry = self.history.get(self.at);
+        self.loaded.as_ref().is_some_and(|loaded| {
+            entry.is_some_and(|entry| match (entry.document, self.shown) {
+                (Some(own), Some(shown)) => own == shown,
+                _ => entry.url == loaded.url,
+            })
+        })
     }
 
     /// How far the page is scrolled, or will be once it is loaded.
@@ -186,30 +214,116 @@ impl Tab {
         }
     }
 
-    pub fn can_travel(&self, forward: bool) -> bool {
+    /// How many steps the person goes back or forward with one click.
+    pub fn next(&self, forward: bool) -> Option<i32> {
         if forward {
-            self.at + 1 < self.history.len()
-        } else {
-            self.at > 0
+            return (self.at + 1 < self.history.len()).then_some(1);
+        }
+        let before = self.history.get(..self.at)?;
+        let at = before.iter().rposition(|entry| !entry.skip)?;
+        Some(at as i32 - self.at as i32)
+    }
+
+    pub fn can_travel(&self, forward: bool) -> bool {
+        self.next(forward).is_some()
+    }
+
+    /// Goes some steps back or forward. Returns whether the page there still has to be loaded,
+    /// or `None` if there is no such step.
+    pub fn travel(&mut self, by: i32) -> Option<bool> {
+        let at = self.at.checked_add_signed(by.try_into().ok()?)?;
+        if at >= self.history.len() || by == 0 {
+            return None;
+        }
+        self.keep_scroll();
+        self.leave();
+        self.from = None;
+        self.old_title = "".into();
+        self.at = at;
+        let entry = &self.history[at];
+        let is_free = (self.request.as_ref()).is_none_or(|own| Some(own.id) == self.shown);
+        let page = self.loaded.as_mut();
+        match page.filter(|page| page.problem.is_none()) {
+            Some(page) if is_free && self.shown.is_some() && entry.document == self.shown => {
+                page.travel(entry.url.clone(), entry.state.as_deref());
+                self.stepped = true;
+                self.target = Some(entry.scroll);
+                Some(false)
+            }
+            _ => Some(true),
         }
     }
 
-    /// Goes one step back or forward. Returns whether there was one.
-    pub fn travel(&mut self, forward: bool) -> bool {
-        let can = self.can_travel(forward);
-        if can {
-            self.keep_scroll();
-            self.leave();
-            self.from = None;
-            self.old_title = "".into();
-            self.at = if forward { self.at + 1 } else { self.at - 1 };
+    /// Steps in the history, and what a script kept with this one.
+    pub fn steps(&self) -> (u32, Option<Arc<str>>) {
+        let entry = self.history.get(self.at);
+        let state = entry.and_then(|entry| entry.state.clone());
+        (self.history.len() as u32, state)
+    }
+
+    /// The page shown here changed its address.
+    fn follow_step(&mut self, step: Step, touched: bool, title: &str) {
+        let Some(entry) = self.history.get_mut(self.at) else {
+            return;
+        };
+        if entry.document.is_none() || entry.document != self.shown {
+            // The tab is already on its way to something else.
+            return;
         }
-        can
+        let secret = entry.secret && entry.url.query() == step.url.query();
+        if step.replace {
+            (entry.url, entry.state, entry.secret) = (step.url, step.state, secret);
+        } else {
+            entry.skip = !touched;
+            if touched && !secret {
+                let new = (step.url.clone(), title.to_owned(), Instant::now());
+                self.stepped_to = Some(new);
+            }
+            self.push(Entry {
+                state: step.state,
+                document: self.shown,
+                secret,
+                ..Entry::new(step.url)
+            });
+            self.limit_steps();
+        }
+    }
+
+    fn limit_steps(&mut self) {
+        let own = |entry: &Entry| entry.document == self.shown;
+        if self.history.iter().filter(|entry| own(entry)).count() > MAX_OWN
+            && let Some(at) = self.history.iter().position(own)
+        {
+            self.forget_step(at);
+        }
+        while self.history.len() > MAX_STEPS && self.at > 0 {
+            self.forget_step(0);
+        }
+        let mut left = MAX_STATES;
+        for entry in self.history.iter_mut().rev() {
+            let size = entry.state.as_ref().map_or(0, |state| state.len());
+            match left.checked_sub(size) {
+                Some(rest) => left = rest,
+                None => entry.state = None,
+            }
+        }
+    }
+
+    /// A step of the page itself that counts as a visit, as soon as its title is known.
+    pub fn take_stepped(&mut self) -> Option<(Url, String)> {
+        let title = &self.loaded.as_ref()?.title;
+        let is_known =
+            |(_, old, at): &mut (Url, String, Instant)| old != title || at.elapsed() > TITLE_TIME;
+        let (url, ..) = self.stepped_to.take_if(is_known)?;
+        Some((url, title.clone()))
     }
 
     pub fn go(&mut self, url: Url) {
-        let entry = self.history.get(self.at);
-        if entry.is_some_and(|entry| entry.url == url && matches!(entry.sent, Sent::Nothing)) {
+        let entry = self.history.get_mut(self.at);
+        if let Some(entry) = entry.filter(|entry| entry.url == url)
+            && matches!(entry.sent, Sent::Nothing)
+        {
+            entry.state = None;
             return;
         }
         self.push(Entry::new(url));
@@ -368,6 +482,14 @@ impl Tab {
         self.target = self.history.get(self.at).map(|entry| entry.scroll);
         self.shown = self.request.as_ref().map(|request| request.id);
         self.loaded = Some(loaded);
+        self.stepped = false;
+        // Its other steps were made by the same page, which is back now.
+        let old = self.history.get(self.at).and_then(|entry| entry.document);
+        for (at, entry) in self.history.iter_mut().enumerate() {
+            if at == self.at || old.is_some() && entry.document == old {
+                entry.document = self.shown;
+            }
+        }
     }
 
     /// Takes over news from the page process. Returns whether the page has just become
@@ -378,23 +500,62 @@ impl Tab {
         };
         loaded.update();
         let request = self.request.as_ref().map(|request| request.id);
-        if request.is_none() || request != self.shown {
-            return false;
+        let is_loading = request.is_some() && request == self.shown;
+        if is_loading && !self.stepped {
+            self.note_address();
         }
+        self.follow_steps();
+        let Some(loaded) = self.loaded.as_ref().filter(|_| is_loading) else {
+            return false;
+        };
+        if loaded.complete {
+            self.request = None;
+            self.old_title = "".into();
+        }
+        loaded.complete
+    }
+
+    /// Takes over the steps that the page has made. This has to come before its other wishes.
+    pub fn follow_steps(&mut self) {
+        let Some(loaded) = &mut self.loaded else {
+            return;
+        };
+        let (steps, title) = (loaded.take_steps(), loaded.title.clone());
+        let mut touched = loaded.touched;
+        if !steps.is_empty() && !self.stepped {
+            self.note_address();
+        }
+        if touched {
+            for entry in &mut self.history {
+                entry.skip &= entry.document != self.shown;
+            }
+        }
+        for step in steps {
+            self.stepped = true;
+            let is_new = !step.replace;
+            self.follow_step(step, touched, &title);
+            touched &= !is_new;
+        }
+        if let Some(loaded) = &mut self.loaded {
+            loaded.touched = touched;
+        }
+    }
+
+    /// Takes over the address that was loaded in the end.
+    fn note_address(&mut self) {
+        let Some(loaded) = &self.loaded else { return };
         // Going back must not land on an address that only redirects.
         if let Some(entry) = self.history.get_mut(self.at) {
             if !loaded.posted {
                 // Most forms lead to a page of their own, which can be loaded again.
                 entry.sent = Sent::Nothing;
             }
-            entry.secret &= entry.url.query() == loaded.url.query();
-            entry.url = loaded.url.clone();
+            entry.secret &= entry.url.query() == loaded.document.query();
+            if entry.url.origin() != loaded.document.origin() {
+                entry.state = None;
+            }
+            entry.url = loaded.document.clone();
         }
-        if loaded.complete {
-            self.request = None;
-            self.old_title = "".into();
-        }
-        loaded.complete
     }
 
     /// The new address was a file, so the tab goes back to what it still shows. Returns `false`
@@ -595,7 +756,8 @@ impl Tabs {
     /// Opens a copy next to the tab.
     pub fn duplicate(&mut self, index: usize) {
         if let Some(tab) = self.list.get_mut(index) {
-            let copy = tab.copy();
+            let mut copy = tab.copy();
+            copy.area = Arc::new(tab.area.copy());
             self.insert(index + 1, copy);
             self.select(index + 1);
         }
@@ -876,7 +1038,7 @@ mod tests {
     #[test]
     fn remembers_where_a_tab_has_been() {
         let mut tab = Tab::new(None);
-        assert!(!tab.travel(false) && !tab.travel(true));
+        assert!(!tab.can_travel(false) && tab.travel(-1).is_none() && tab.travel(1).is_none());
         for page in [
             "https://a.test",
             "https://b.test",
@@ -885,7 +1047,7 @@ mod tests {
         ] {
             tab.go(url(page));
         }
-        assert!(tab.travel(false) && tab.travel(false));
+        assert_eq!((tab.travel(-1), tab.travel(-1)), (Some(true), Some(true)));
         assert_eq!(tab.url(), Some(&url("https://a.test")));
         assert!(!tab.can_travel(false));
         tab.go(url("https://d.test"));
@@ -997,7 +1159,7 @@ mod tests {
         tabs.current_mut().go(url("https://b.test"));
         tabs.duplicate(0);
         assert_eq!(names(&tabs), "bB");
-        assert!(tabs.current().is_waiting() && tabs.current_mut().travel(false));
+        assert!(tabs.current().is_waiting() && tabs.current_mut().travel(-1) == Some(true));
         assert_eq!(names(&tabs), "bA");
         tabs.forget_history();
         assert!(!tabs.current().can_travel(true));
@@ -1016,7 +1178,7 @@ mod tests {
         // The position is not lost by leaving before the page was loaded.
         tab.go(url("https://c.test"));
         assert_eq!(tab.place(), 0.0);
-        tab.travel(false);
+        tab.travel(-1);
         assert_eq!(tab.place(), 70.0);
         assert_eq!(names(&Tabs::restored(Vec::new(), 5)), "-");
     }

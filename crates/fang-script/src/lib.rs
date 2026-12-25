@@ -10,6 +10,7 @@ mod document;
 mod dom;
 mod element;
 mod events;
+mod history;
 mod host;
 mod html;
 mod lists;
@@ -18,6 +19,7 @@ mod net;
 mod node;
 mod observe;
 mod run;
+mod storage;
 mod style;
 mod table;
 #[cfg(test)]
@@ -34,7 +36,7 @@ pub use run::{Press, Scripts, Stroke};
 use fang_css::States;
 use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
-use fang_sandbox::web::{Ask, Head};
+use fang_sandbox::web::{Ask, Change, Head, Pairs};
 use std::any::Any;
 use std::collections::HashMap;
 use url::Url;
@@ -129,6 +131,17 @@ pub trait Page: Any {
 
     fn cookies(&mut self) -> String;
     fn set_cookie(&mut self, text: &str);
+
+    /// The page has this address from now on, without being loaded again. The browser keeps the
+    /// state for it. `replace`: this is no new step in the history. `false` if the page did
+    /// that too often.
+    fn step(&mut self, url: Url, state: Option<String>, replace: bool) -> bool;
+    /// Goes so many steps back or forward.
+    fn go(&mut self, by: i32);
+
+    /// What the origin keeps, for always or for this tab. `None` if it may not.
+    fn area(&mut self, always: bool) -> Option<Pairs>;
+    fn keep(&mut self, always: bool, change: Change);
 
     /// Asks for a file. The answer goes to [`Scripts::file`].
     fn load(&mut self, number: u32, wish: Wish, url: Url);

@@ -10,7 +10,7 @@ use crate::fonts::finder;
 use crate::forms::Deed;
 use crate::page::MAX_FILES;
 use crate::select;
-use crate::stage::{Ask, Browser, Out, Stage, viewport};
+use crate::stage::{Ask, Browser, Out, Stage, is_part_of, viewport};
 use crate::strings::{language, strings};
 use crate::zone;
 use data_url::DataUrl;
@@ -21,7 +21,7 @@ use fang_sandbox::forms::{Input, Key, Status};
 use fang_sandbox::message::{
     Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
 };
-use fang_sandbox::web::{self, Head, News};
+use fang_sandbox::web::{self, Head, News, Pairs};
 use fang_sandbox::{Canvas, lock_down, pipes};
 use fang_script::{Page, Press, Scripts, Stroke};
 use fang_text::{Fonts, unpack};
@@ -87,6 +87,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
     let (send_font, fonts) = mpsc::channel();
     let (send_cookies, cookies) = mpsc::channel();
     let (send_news, news) = mpsc::channel();
+    let (send_area, areas) = mpsc::channel();
     let awaited = Arc::new(AtomicU32::new(0));
     let number = awaited.clone();
     // Reads all the time, so the browser process never has to wait for a busy page.
@@ -97,6 +98,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
                 // The page is waiting for these in the middle of its work.
                 ToPage::Font(font) => send_font.send(font).is_ok(),
                 ToPage::Cookies(text) => send_cookies.send(text).is_ok(),
+                ToPage::Area(pairs) => send_area.send(pairs).is_ok(),
                 ToPage::News(id, news) if number.load(Ordering::SeqCst) == id => {
                     send_news.send((id, news)).is_ok()
                 }
@@ -113,6 +115,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
         cookies,
         awaited,
         news,
+        areas,
     };
     let mut page = Renderer {
         fonts: Fonts::asking(finder(to.clone(), fonts)),
@@ -147,6 +150,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
         quiet: None,
         kept: 0,
         pressed: None,
+        has_target: false,
     };
     page.tell(&FromPage::Hello { version: VERSION })?;
     let mut wake: Option<Instant> = None;
@@ -174,6 +178,7 @@ struct Questions<W> {
     /// The number of the request that somebody waits for, and what is known about it.
     awaited: Arc<AtomicU32>,
     news: Receiver<(u32, News)>,
+    areas: Receiver<Option<Pairs>>,
 }
 
 impl<W: Write> Questions<W> {
@@ -209,6 +214,11 @@ impl<W: Write> Ask for Questions<W> {
 
     fn set_cookie(&mut self, text: &str) {
         self.tell(&FromPage::SetCookie(text.to_owned()));
+    }
+
+    fn area(&mut self, always: bool) -> Option<Pairs> {
+        let asked = self.tell(&FromPage::Area { always });
+        asked.then(|| self.areas.recv().ok()).flatten().flatten()
     }
 
     fn fetch(&mut self, number: u32, ask: web::Ask) -> Option<(Head, Vec<u8>)> {
@@ -277,6 +287,8 @@ struct Renderer<W> {
     kept: usize,
     /// The press of the mouse that scripts have seen, until it ends.
     pressed: Option<Press>,
+    /// The address names a part of the page, and nobody went there yet.
+    has_target: bool,
 }
 
 struct Find {
@@ -311,10 +323,12 @@ impl<W: Write> Renderer<W> {
                 from,
                 scripts,
                 log,
-                ..
+                steps,
+                state,
             } => {
                 let url = Url::parse(&url).map_err(io::Error::other)?;
                 self.heard = Some(look);
+                self.has_target = look.scroll == 0.0 && url.fragment().is_some();
                 let mut content = Content::new(url, kind, viewport(&look));
                 content.has_scripts = scripts;
                 let browser = self.browser.clone();
@@ -325,6 +339,7 @@ impl<W: Write> Renderer<W> {
                 }
                 self.stage = Some(Box::new(stage));
                 self.scripts = Scripts::new(scripts, zone::offset);
+                self.scripts.set_history(steps, state);
                 // Answers for an earlier start are not wanted any more.
                 self.asked.clear();
                 self.files.clear();
@@ -385,7 +400,7 @@ impl<W: Write> Renderer<W> {
                 });
             }
             // They go to those who wait for them instead.
-            ToPage::Font(_) | ToPage::Cookies(_) => {}
+            ToPage::Font(_) | ToPage::Cookies(_) | ToPage::Area(_) => {}
             ToPage::News(id, news) => {
                 if let Some(stage) = &mut self.stage
                     && !matches!(news, News::Piece(_))
@@ -395,7 +410,22 @@ impl<W: Write> Renderer<W> {
                 }
                 self.scripts.news(id, news);
             }
-            ToPage::Area(_) | ToPage::Kept(..) | ToPage::Travel { .. } => {}
+            ToPage::Kept(changes, url) => {
+                self.run(|scripts, page| (scripts.kept(page, changes, &url), ()));
+            }
+            ToPage::Travel { url, state } => {
+                let url = Url::parse(&url).map_err(io::Error::other)?;
+                if let Some(stage) = &mut self.stage {
+                    // What happened before belongs to the step before.
+                    let moved = stage.moved.take();
+                    let old = stage.content.url.clone();
+                    stage.content.go(url);
+                    if let Some(moved) = moved {
+                        self.moved(&moved, None, true);
+                    }
+                    self.moved(&old, state, false);
+                }
+            }
             ToPage::Input(input) => self.input(input)?,
             ToPage::Rest => {
                 self.find = None;
@@ -459,6 +489,11 @@ impl<W: Write> Renderer<W> {
         let (page, answer) = run(&mut self.scripts, stage);
         self.stage = page.into_any().downcast().ok();
         Some(answer)
+    }
+
+    /// See [`Scripts::moved`].
+    fn moved(&mut self, old: &Url, state: Option<String>, new: bool) {
+        self.run(|scripts, page| (scripts.moved(page, old, state, new), ()));
     }
 
     fn tell_scripts(&mut self, event: &str) {
@@ -754,8 +789,9 @@ impl<W: Write> Renderer<W> {
         let mut out: Vec<_> = wanted.map(|(kind, url)| Out::Load(kind, url, 0)).collect();
         out.append(&mut stage.out);
         let inside = std::mem::take(&mut stage.inside);
-        let moved = std::mem::take(&mut stage.moved);
-        let mut has_answer = !inside.is_empty() || moved || !stage.content.arrived.is_empty();
+        let moved = stage.moved.take();
+        let mut has_answer =
+            !inside.is_empty() || moved.is_some() || !stage.content.arrived.is_empty();
         for (number, text) in inside {
             self.scripts.file(number, text);
         }
@@ -778,8 +814,8 @@ impl<W: Write> Renderer<W> {
                 }
             }
         }
-        if moved {
-            self.tell_scripts("hashchange");
+        if let Some(old) = moved {
+            self.moved(&old, None, true);
         }
         Ok(has_answer && self.scripts.is_on())
     }
@@ -963,6 +999,13 @@ impl<W: Write> Renderer<W> {
         })?;
         if complete {
             self.complete = Some(Instant::now());
+            if std::mem::take(&mut self.has_target)
+                && let Some(stage) = &mut self.stage
+                && stage.look.scroll == 0.0
+            {
+                let url = stage.content.url.clone();
+                stage.go_to_part(&url, true);
+            }
             let icon = self.stage.as_ref().and_then(|stage| stage.content.icon());
             match icon {
                 Some(url) if url.scheme() == "data" => {
@@ -1185,7 +1228,9 @@ impl<W: Write> Renderer<W> {
         }
         let known = content.status(layout, &stage.fonts, look);
         let (link, mut status) = known.unwrap_or((None, Status::default()));
-        status.clicks = content.scripted;
+        let is_part =
+            |(url, save): &(Url, Option<String>)| save.is_none() && is_part_of(url, &content.url);
+        status.clicks = content.scripted || link.as_ref().is_some_and(is_part);
         status.keys = self.scripts.hears(&["keydown", "keypress", "keyup"]);
         let link = link.filter(|(url, _)| url.as_str().len() <= MAX_URL);
         let (link, save) = link.map_or((None, None), |(url, save)| (Some(url.into()), save));

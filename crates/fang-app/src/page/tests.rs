@@ -67,6 +67,9 @@ impl Test {
             look: LOOK,
             icon: None,
             starter: None,
+            steps: 1,
+            state: None,
+            area: Arc::default(),
         };
         Self {
             loading: Some(load_with(loader, connect, 7, order, notify)),
@@ -1024,4 +1027,185 @@ fn scripts_read_chosen_files() {
     picked.take_wishes();
     picked.give_files(vec![path]);
     title(&mut test, "a.txttext/plain3bc");
+}
+
+/// Loads the same address in a tab that has this area.
+fn load_again(
+    loader: &'static Loader,
+    url: &Url,
+    area: &Arc<TabArea>,
+    state: Option<&str>,
+) -> Test {
+    let (send, events) = mpsc::channel();
+    let notify: Notify = Arc::new(move |event| {
+        let _ = send.send(event);
+    });
+    let order = Order {
+        url: url.clone(),
+        from: None,
+        post: None,
+        secret: false,
+        reload: Reload::Nothing,
+        look: LOOK,
+        icon: None,
+        starter: None,
+        steps: 4,
+        state: state.map(Arc::from),
+        area: area.clone(),
+    };
+    Test {
+        loading: Some(load_with(loader, thread, 7, order, notify)),
+        events,
+        page: None,
+    }
+}
+
+fn serve_page(page: &'static str) -> Url {
+    let site = serve_all(move |_| ("200 OK\r\nContent-Type: text/html".into(), page.into()));
+    Url::parse(&site).unwrap()
+}
+
+#[test]
+fn sites_keep_things_for_their_pages() {
+    let url = serve_page(
+        "<title>-</title><script>localStorage.n = (+localStorage.n || 0) + 1; \
+         sessionStorage.n = (+sessionStorage.n || 0) + 1; const show = () => \
+         document.title = [localStorage.n, sessionStorage.n, history.length, history.state].join(); \
+         onstorage = e => { show(); document.title += ' ' + e.key + e.oldValue + e.newValue; }; \
+         show()</script>",
+    );
+    let loader: &'static Loader = Box::leak(Box::new(Loader::new()));
+    let (tab, other) = (Arc::new(TabArea::default()), Arc::new(TabArea::default()));
+    let mut one = load_again(loader, &url, &tab, None);
+    title(&mut one, "1,1,4,");
+    let mut two = load_again(loader, &url, &tab, Some("[7,[]]"));
+    title(&mut two, "2,2,4,7");
+    // The first page hears what the second one did.
+    title(&mut one, "2,1,4, n12");
+    title(&mut load_again(loader, &url, &other, None), "3,1,4,");
+    assert!(loader.has_storage(&url));
+    loader.forget_cookies(&url);
+    assert!(!loader.has_storage(&url));
+    title(&mut two, ",2,4,7 nullnullnull");
+    title(&mut load_again(loader, &url, &tab, None), "1,1,4,");
+}
+
+#[test]
+fn sites_without_cookies_keep_nothing() {
+    let url = serve_page(
+        "<title>-</title><script>const name = f => { try { f(); return 'ok' } catch (e) { return e.name } }; \
+         document.title = [name(() => localStorage), name(() => sessionStorage)].join()</script>",
+    );
+    let loader: &'static Loader = Box::leak(Box::new(Loader::new()));
+    let rules = fang_shields::SiteRules {
+        cookies: Some(fang_shields::Cookies::BlockAll),
+        ..fang_shields::SiteRules::default()
+    };
+    loader
+        .shields()
+        .set_site_rules(url.host_str().unwrap(), rules);
+    let mut test = load_again(loader, &url, &Arc::default(), None);
+    title(&mut test, "SecurityError,SecurityError");
+}
+
+#[test]
+fn a_page_shows_only_addresses_of_its_own() {
+    let check = |from: &str, to: &str| {
+        let (from, to) = (Url::parse(from).unwrap(), Url::parse(to).unwrap());
+        (may_show(&from, &to, true), may_show(&from, &to, false))
+    };
+    let page = "https://a.test/x?y";
+    assert_eq!(check(page, "https://a.test/z#w"), (true, false));
+    assert_eq!(check(page, "https://a.test/x?y#w"), (true, true));
+    for other in [
+        "https://b.test/x?y",
+        "http://a.test/x?y",
+        "https://a.test:444/x?y",
+        "https://bank@a.test/x?y",
+        "blob:https://a.test/x",
+        "data:text/html,x",
+    ] {
+        assert_eq!(check(page, other), (false, false), "{other}");
+    }
+}
+
+#[test]
+fn ends_pages_that_take_the_address_of_others() {
+    let connects: [Connect; 2] = [
+        || {
+            hostile(|to| {
+                say(to, &loaded());
+                let url = "https://bank.test/".to_owned();
+                let (state, replace) = (None, true);
+                say(
+                    to,
+                    &FromPage::Step {
+                        url,
+                        state,
+                        replace,
+                    },
+                );
+            })
+        },
+        || hostile(|to| (0..99).for_each(|_| say(to, &FromPage::Area { always: true }))),
+    ];
+    for connect in connects {
+        let url = serve_one("text/html", b"<p>x");
+        let mut test = Test::new(connect, url.clone());
+        let page = test.until(|page| page.problem.is_some());
+        assert_eq!((&page.problem, &page.url), (&Some(Problem::Crashed), &url));
+    }
+}
+
+#[test]
+fn steps_cannot_fill_the_memory() {
+    let step = |replace, size: usize| Step {
+        url: Url::parse("https://a.test/").unwrap(),
+        state: Some("x".repeat(size).into()),
+        replace,
+    };
+    let mut steps = Vec::new();
+    add_step(&mut steps, step(false, 1));
+    add_step(&mut steps, step(true, 2));
+    assert!(steps.len() == 1 && !steps[0].replace);
+    for _ in 0..100 {
+        add_step(&mut steps, step(false, 1));
+    }
+    assert_eq!(steps.len(), MAX_STEPS);
+    for _ in 0..20 {
+        add_step(&mut steps, step(false, 1 << 19));
+    }
+    assert!(steps.len() <= MAX_STATES >> 19);
+}
+
+#[test]
+fn another_address_loads_nothing_again() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let site = serve_all(move |asked| {
+        seen.lock().unwrap().push(asked.path.clone());
+        let (kind, text) = match &*asked.path {
+            "/" => (
+                "text/html",
+                "<title>-</title><link rel=stylesheet href=a.css><img src=a.png><p id=p>x<script>\
+                 onload = () => { const p = document.querySelector('p'); history.pushState(null, '', '/deep/x'); \
+                 p.innerHTML = '<img src=b.png>'; document.title = 'moved'; const next = p.firstChild; next.onerror = () => \
+                 { document.title = getComputedStyle(p).color + new URL(next.src).pathname } }</script>",
+            ),
+            "/a.css" => ("text/css", "p{color:#010203}"),
+            _ => ("text/plain", "no picture"),
+        };
+        (format!("200 OK\r\nContent-Type: {kind}"), text.into())
+    });
+    let mut test = Test::new(thread, Url::parse(&site).unwrap());
+    let page = test.complete();
+    // Pictures are only loaded when somebody can see them.
+    pixels(page, LOOK);
+    title(&mut test, "moved");
+    pixels(test.page.as_mut().unwrap(), LOOK);
+    title(&mut test, "rgb(1, 2, 3)/deep/b.png");
+    let mut asked = asked.lock().unwrap().clone();
+    asked.retain(|path| path != "/favicon.ico");
+    asked.sort();
+    assert_eq!(asked, ["/", "/a.css", "/a.png", "/deep/b.png"]);
 }

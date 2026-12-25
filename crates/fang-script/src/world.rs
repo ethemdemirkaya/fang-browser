@@ -4,11 +4,13 @@
 use crate::bits::File;
 use crate::custom::Customs;
 use crate::events::{Event, Listener};
+use crate::history::History;
 use crate::host::Link;
 use crate::lists::List;
 use crate::loading::Loading;
 use crate::net::Net;
 use crate::observe::{Mutation, Watch};
+use crate::storage::Area;
 use crate::style::Styled;
 use crate::table::{self, Class};
 use crate::timers::Timers;
@@ -59,6 +61,8 @@ pub(crate) enum Thing {
     Attribute(Option<NodeId>, Box<str>, Box<str>),
     Validity(NodeId),
     Mutation(Mutation),
+    /// `localStorage`, or `sessionStorage` if it is false.
+    Area(bool),
 }
 
 impl Thing {
@@ -105,6 +109,9 @@ pub(crate) struct World {
     pub watch: Watch,
     pub loading: Loading,
     pub net: Net,
+    pub history: History,
+    /// What the tab keeps, and what always stays, once a script asked for it.
+    pub areas: [Option<Area>; 2],
     pub custom: Customs,
     /// Values that stay until the page goes away.
     pub kept: Vec<Value>,
@@ -216,6 +223,8 @@ impl World {
             watch: Watch::default(),
             loading: Loading::default(),
             net: Net::default(),
+            history: History::default(),
+            areas: [None, None],
             custom: Customs::default(),
             kept: Vec::new(),
             event: Value::UNDEFINED,
@@ -266,6 +275,9 @@ impl World {
             .extend(self.singles.values().chain(self.files.values()));
         base.values.extend(&self.frame_hook);
         base.values.extend(&self.net.hook);
+        base.values.extend(&self.history.value);
+        let areas = self.areas.iter().flatten();
+        base.values.extend(areas.map(|area| area.object));
         base.values.extend(
             self.shared
                 .borrow()

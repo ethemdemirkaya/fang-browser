@@ -10,7 +10,7 @@ use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
 use fang_net::Url;
 use fang_sandbox::message::{FromPage, Look, MAX_COOKIE, MAX_LOG, MAX_URL, Wanted};
-use fang_sandbox::web::{self, Head};
+use fang_sandbox::web::{self, Change, Head, MAX_AREA, Pairs};
 use fang_script::{Blobs, Page, Rect, Rules, Touch, Wish};
 use fang_text::Fonts;
 use std::any::Any;
@@ -22,6 +22,11 @@ use std::time::{Duration, Instant};
 const MAX_LINES: usize = 1000;
 /// Scripts often ask for the cookies several times in a row.
 const COOKIE_TIME: Duration = Duration::from_millis(100);
+/// Changes of what the origin keeps that go together.
+const MAX_KEEP: usize = 1000;
+/// So often a page may change its address in this time.
+const MAX_STEPS: usize = 200;
+const STEPS_TIME: Duration = Duration::from_secs(10);
 
 /// What the page wants from outside.
 pub enum Out {
@@ -37,6 +42,8 @@ pub trait Ask {
     /// The cookies of the page.
     fn cookies(&mut self) -> String;
     fn set_cookie(&mut self, text: &str);
+    /// What the origin keeps, for always or for this tab. `None` if it may not.
+    fn area(&mut self, always: bool) -> Option<Pairs>;
     /// Sends a request and waits for the whole answer, but not for long.
     fn fetch(&mut self, number: u32, ask: web::Ask) -> Option<(Head, Vec<u8>)>;
 }
@@ -59,8 +66,14 @@ pub struct Stage {
     pub deeds: Vec<Deed>,
     /// Scripts that were written into their address.
     pub inside: Vec<(u32, Option<String>)>,
-    /// The part of the address after `#` changed.
-    pub moved: bool,
+    /// The address before the part after `#` changed.
+    pub moved: Option<Url>,
+    /// How often the address changed, and since when.
+    steps: (usize, Option<Instant>),
+    /// Bytes in the last message about what the origin keeps.
+    kept: usize,
+    /// The page may keep nothing: for this tab, and for always.
+    refused: [bool; 2],
     /// The page with the link that led here.
     pub from: String,
     blobs: Blobs,
@@ -68,6 +81,17 @@ pub struct Stage {
     lines: usize,
     browser: Browser,
     pub cookies: Option<(String, Instant)>,
+}
+
+/// Whether an address is a part of the page with the other one: only what comes after `#` is
+/// different.
+pub fn is_part_of(url: &Url, page: &Url) -> bool {
+    let whole = |url: &Url| {
+        let mut url = url.clone();
+        url.set_fragment(None);
+        url
+    };
+    url.fragment().is_some() && whole(url) == whole(page)
 }
 
 pub fn viewport(look: &Look) -> Viewport {
@@ -90,7 +114,10 @@ impl Stage {
             out: Vec::new(),
             deeds: Vec::new(),
             inside: Vec::new(),
-            moved: false,
+            moved: None,
+            steps: (0, None),
+            kept: 0,
+            refused: [false; 2],
             from: String::new(),
             blobs: Blobs::new(),
             lines: 0,
@@ -123,24 +150,29 @@ impl Stage {
         }
         let layout = self.layout.as_ref()?;
         let used = (self.content).use_page(layout, &self.fonts, self.look, run)?;
-        self.out.extend(used.out.into_iter().map(Out::Say));
         self.deeds.extend(used.deeds);
+        for message in used.out {
+            // A link to another part of this page does not load it again.
+            if let FromPage::Submit(wish) = &message
+                && wish.entries.is_none()
+                && !wish.new_tab
+                && wish.save.is_none()
+                && let Ok(url) = Url::parse(&wish.url)
+                && self.go_to_part(&url, false)
+            {
+                continue;
+            }
+            self.out.push(Out::Say(message));
+        }
         Some(used.answer)
     }
 
     /// Goes to a place on this page, if the address only differs after `#`.
-    fn go_to_part(&mut self, url: &Url) -> bool {
-        let without = |url: &Url| {
-            let mut url = url.clone();
-            url.set_fragment(None);
-            url
-        };
-        let Some(name) = url.fragment() else {
+    pub fn go_to_part(&mut self, url: &Url, replace: bool) -> bool {
+        let name = url.fragment();
+        let Some(name) = name.filter(|_| is_part_of(url, &self.content.url)) else {
             return false;
         };
-        if without(url) != without(&self.content.url) {
-            return false;
-        }
         let name = fang_script::percent_decoded(name);
         let doc = &self.content.doc;
         let has = |id: &NodeId, key| {
@@ -150,11 +182,16 @@ impl Stage {
         let all = || doc.subtree(doc.root());
         let found = all().find(|id| has(id, "id"));
         let found = found.or_else(|| all().find(|id| has(id, "name")));
-        self.moved |= *url != self.content.url;
-        self.content.url = url.clone();
+        let old = self.content.url.clone();
+        if *url != old && self.step(url.clone(), None, replace) {
+            self.moved.get_or_insert(old);
+        }
         let is_top = name.is_empty() || name.eq_ignore_ascii_case("top");
         if let Some(id) = found {
+            // Without scripts, layouts do not note where everything is.
+            let scripted = std::mem::replace(&mut self.content.scripted, true);
             let area = self.areas(id).first().copied();
+            self.content.scripted = scripted;
             if let Some(area) = area {
                 self.scroll_to(area.y);
             }
@@ -330,7 +367,7 @@ impl Page for Stage {
     fn activate(&mut self, id: NodeId, new_tab: bool) {
         if !new_tab
             && let Some(url) = self.content.link(id)
-            && self.go_to_part(&url)
+            && self.go_to_part(&url, false)
         {
             return;
         }
@@ -349,7 +386,7 @@ impl Page for Stage {
 
     fn navigate(&mut self, url: Url, replace: bool, new_tab: bool) {
         let is_web = matches!(url.scheme(), "http" | "https");
-        if !is_web || url.as_str().len() > MAX_URL || !new_tab && self.go_to_part(&url) {
+        if !is_web || url.as_str().len() > MAX_URL || !new_tab && self.go_to_part(&url, replace) {
             return;
         }
         self.out.push(Out::Say(FromPage::Navigate {
@@ -373,6 +410,81 @@ impl Page for Stage {
             self.browser.borrow_mut().set_cookie(text);
             self.cookies = None;
         }
+    }
+
+    fn step(&mut self, url: Url, state: Option<String>, replace: bool) -> bool {
+        let now = Instant::now();
+        let since = *self.steps.1.get_or_insert(now);
+        if now - since > STEPS_TIME {
+            self.steps = (0, Some(now));
+        }
+        self.steps.0 += 1;
+        if self.steps.0 > MAX_STEPS || url.as_str().len() > MAX_URL {
+            return false;
+        }
+        if url != self.content.url {
+            self.content.go(url.clone());
+        }
+        self.out.push(Out::Say(FromPage::Step {
+            url: url.into(),
+            state,
+            replace,
+        }));
+        true
+    }
+
+    fn go(&mut self, by: i32) {
+        self.out.push(Out::Say(FromPage::Go(by)));
+    }
+
+    fn area(&mut self, always: bool) -> Option<Pairs> {
+        let refused = usize::from(always);
+        if self.refused[refused] {
+            return None;
+        }
+        let pairs = self.browser.borrow_mut().area(always);
+        self.refused[refused] = pairs.is_none();
+        pairs
+    }
+
+    fn keep(&mut self, always: bool, change: Change) {
+        let (name, value) = match &change {
+            Change::Clear => (None, 0),
+            Change::Set(name, value) => (Some(name), value.len()),
+            Change::Remove(name) => (Some(name), 0),
+        };
+        let name_of = |change: &Change| match change {
+            Change::Clear => None,
+            Change::Set(name, _) | Change::Remove(name) => Some(name.clone()),
+        };
+        let size = name.map_or(0, Vec::len) + value;
+        // Pages often change the same value many times in a row.
+        if let Some(Out::Say(FromPage::Keep {
+            always: own,
+            changes,
+        })) = self.out.last_mut()
+            && *own == always
+        {
+            if let Some(last) = changes.last_mut()
+                && name_of(last).as_ref() == name
+            {
+                self.kept -= match &*last {
+                    Change::Clear => 0,
+                    Change::Set(name, value) => name.len() + value.len(),
+                    Change::Remove(name) => name.len(),
+                };
+                self.kept += size;
+                *last = change;
+                return;
+            }
+            if changes.len() < MAX_KEEP && self.kept + size <= MAX_AREA {
+                self.kept += size;
+                return changes.push(change);
+            }
+        }
+        self.kept = size;
+        let changes = vec![change];
+        self.out.push(Out::Say(FromPage::Keep { always, changes }));
     }
 
     fn load(&mut self, number: u32, wish: Wish, url: Url) {

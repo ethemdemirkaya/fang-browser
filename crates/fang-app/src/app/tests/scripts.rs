@@ -179,3 +179,117 @@ fn the_switch_turns_scripts_off() {
     browser.press(ModifiersState::empty(), "F5");
     browser.wait_for_title("off");
 }
+
+fn path(browser: &Browser) -> String {
+    let url = browser.app.tabs.current().url().unwrap();
+    let part = url.fragment().map(|part| format!("#{part}"));
+    format!("{}{}", url.path(), part.unwrap_or_default())
+}
+
+/// An app that shows its pages without loading them.
+const PAGES: &str = "<title>start</title><style>body{margin:0}button{display:block;width:300px;height:30px}\
+    div{height:3000px}</style>\
+    <button onclick=\"n++; history.pushState({n}, '', '/' + n); show()\">push</button>\
+    <button onclick=\"history.go(-2)\">back</button><button onclick=\"location.hash = 'end'\">end</button>\
+    <div></div><p id=end>end</p><script>let n = 0; const all = []; \
+    const show = () => document.title = location.pathname + location.hash + ' ' + history.state?.n; \
+    onpopstate = e => { all.push('p' + e.state?.n); show(); }; \
+    onhashchange = e => { all.push('h'); document.title = all.join() };</script>";
+
+#[test]
+fn scripts_make_steps_in_the_history() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = asked.clone();
+    let site = site(move |path| {
+        if path != "/favicon.ico" {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        PAGES.into()
+    });
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    browser.wait_for_title("start");
+    for step in ["/1 1", "/2 2", "/3 3"] {
+        browser.click(row(&browser, 0), Button::Left);
+        browser.wait_for_title(step);
+        assert_eq!(path(&browser), step[..2]);
+        assert_eq!(
+            browser.app.address.text(),
+            format!("{}{}", &site[7..], &step[..2])
+        );
+    }
+    browser.app.travel(false);
+    browser.wait_for_title("/2 2");
+    assert_eq!(path(&browser), "/2");
+    browser.click(row(&browser, 1), Button::Left);
+    browser.wait_for_title("/ undefined");
+    assert!(!browser.app.tabs.current().can_travel(false));
+    browser.app.travel(true);
+    browser.wait_for_title("/1 1");
+    // Another part of the page is a step too, and is scrolled to.
+    browser.click(row(&browser, 2), Button::Left);
+    browser.wait_for_title("p2,pundefined,p1,pundefined,h");
+    assert_eq!(path(&browser), "/1#end");
+    browser.wait_for("no scroll", |app| app.tabs.current().scroll > 1000.0);
+    browser.app.travel(false);
+    browser.wait_for("not back", |app| app.tabs.current().scroll == 0.0);
+    // Nothing of that was loaded.
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // A new page gets the state that the old one left.
+    browser.app.tabs.current_mut().sleep();
+    browser.app.sync();
+    browser.wait_for("not loaded", |app| app.tabs.current().has_page());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    browser.app.travel(true);
+    browser.wait_for_title("pundefined,h");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn pages_cannot_block_the_way_back() {
+    let site = site(|path| {
+        match path {
+        "/" => format!("<title>first</title>{STYLE}<a href=/trap>go</a>"),
+        _ => "<title>-</title><script>for (let n = 0; n < 150; n++) history.pushState(null, '', '/' + n); \
+              document.title = 'trap'</script>"
+            .into(),
+    }
+    });
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    browser.wait_for_title("first");
+    browser.click(row(&browser, 0), Button::Left);
+    browser.wait_for_title("trap");
+    let steps = browser.app.tabs.current().steps().0;
+    assert!(steps <= 52, "{steps}");
+    browser.app.travel(false);
+    browser.wait_for_title("first");
+}
+
+#[test]
+fn links_to_a_part_of_the_page_do_not_load_it() {
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = asked.clone();
+    let site = site(move |path| {
+        if path != "/favicon.ico" {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        format!(
+            "<title>x</title>{STYLE}<a href=#a>go</a><div style=height:3000px></div><p id=a>a<div style=height:3000px>"
+        )
+    });
+    let dir = TempDir::new();
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    browser.wait_for_title("x");
+    browser.click(row(&browser, 0), Button::Left);
+    browser.wait_for("no scroll", |app| app.tabs.current().scroll > 2900.0);
+    assert_eq!(
+        (path(&browser), asked.load(Ordering::SeqCst)),
+        ("/#a".into(), 1)
+    );
+    browser.app.travel(false);
+    browser.wait_for("not back", |app| app.tabs.current().scroll == 0.0);
+    // An address with a part goes there at once.
+    let mut browser = Browser::start(dir.path(), Some(&format!("{site}/#a")));
+    browser.wait_for("not there", |app| app.tabs.current().scroll > 2900.0);
+}

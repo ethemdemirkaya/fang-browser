@@ -12,6 +12,8 @@ use crate::loader::{Loader, Visit};
 use crate::pictures::MAX_PICTURES;
 use crate::post::Post;
 use crate::renderer;
+use crate::stage::is_part_of;
+use crate::storage::{TabArea, domain};
 use crate::strings::strings;
 use crate::tabs::is_web;
 use fang_forms::File;
@@ -22,13 +24,14 @@ use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::target::Target;
+use fang_sandbox::web::{Change, MAX_AREA};
 use fang_sandbox::{Frame, Mode, Process};
 use fang_shields::Log;
 use fang_store::icon_site;
 use std::collections::VecDeque;
 use std::io::{self, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -38,6 +41,13 @@ use std::time::{Duration, Instant};
 pub const MAX_FILES: usize = MAX_PICTURES + MAX_DOWNLOADS + 2000;
 const MAX_NAMES: usize = 64;
 const DOWNLOADS: usize = 6;
+/// An honest page asks once for each of the two, unless it is started again.
+const MAX_AREAS: usize = 10;
+/// Changes for a page that does not read them. Then it gets no more.
+const MAX_PENDING: usize = 4 * MAX_AREA;
+/// Steps that the window has not seen yet, and bytes in them.
+const MAX_STEPS: usize = 50;
+const MAX_STATES: usize = 4 << 20;
 /// A page that does not answer for so long probably never will. Longer than a script may run
 /// at a time, because such a page goes on when the script was stopped.
 const HUNG: Duration = Duration::from_secs(8);
@@ -70,6 +80,54 @@ pub fn memory() -> u64 {
     // One that has already ended uses nothing.
     let used = pages.filter_map(|page| fang_sandbox::memory(Some(page.process.get()?)));
     used.sum()
+}
+
+/// All pages of one site, or of all sites, have to forget what they know of `localStorage`.
+pub fn storage_cleared(loader: &Loader, site: Option<&str>) {
+    tell_pages(loader, None, vec![Change::Clear], |url| {
+        site.is_none_or(|site| domain(url) == site)
+    });
+}
+
+/// Tells pages about changes of `localStorage`, except the one that made them.
+fn tell_pages(
+    loader: &Loader,
+    except: Option<&Link>,
+    changes: Vec<Change>,
+    concerns: impl Fn(&Url) -> bool,
+) {
+    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    pages.retain(|page| page.strong_count() > 0);
+    let pages: Vec<_> = pages.iter().filter_map(Weak::upgrade).collect();
+    let is = |one: &Link, other: Option<&Link>| other.is_some_and(|other| std::ptr::eq(one, other));
+    let from = except.map(|link| link.state().url.to_string());
+    let size = size_of_changes(&changes);
+    for page in pages {
+        if !std::ptr::eq(page.loader, loader) || is(&page, except) {
+            continue;
+        }
+        let url = {
+            let state = page.state();
+            state.scripts.then(|| state.url.clone())
+        };
+        let Some(url) = url.filter(&concerns) else {
+            continue;
+        };
+        if page.pending.load(Ordering::SeqCst) + size <= MAX_PENDING {
+            page.pending.fetch_add(size, Ordering::SeqCst);
+            let from = from.clone().unwrap_or_else(|| url.into());
+            let _ = page.send.send(ToPage::Kept(changes.clone(), from));
+        }
+    }
+}
+
+fn size_of_changes(changes: &[Change]) -> usize {
+    let sizes = changes.iter().map(|change| match change {
+        Change::Clear => 1,
+        Change::Set(name, value) => name.len() + value.len() + 1,
+        Change::Remove(name) => name.len() + 1,
+    });
+    sizes.sum()
 }
 
 /// Why there is no page.
@@ -138,6 +196,20 @@ pub struct Order {
     pub icon: Option<(String, Url)>,
     /// Saves addresses that turn out to be files. Without it they are a problem.
     pub starter: Option<Starter>,
+    /// How many steps the history of the tab has.
+    pub steps: u32,
+    /// What a script kept with this step, the last time that it was shown.
+    pub state: Option<Arc<str>>,
+    /// `sessionStorage` of the tab.
+    pub area: Arc<TabArea>,
+}
+
+/// The page has another address, without having been loaded again.
+pub struct Step {
+    pub url: Url,
+    pub state: Option<Arc<str>>,
+    /// It takes the place of the current one.
+    pub replace: bool,
 }
 
 /// How to reach a page process.
@@ -205,6 +277,8 @@ pub struct Wishes {
     pub going: Option<Going>,
     /// A script scrolls to this height.
     pub scroll: Option<f32>,
+    /// A script goes so many steps back or forward.
+    pub go: Option<i32>,
 }
 
 /// Where a script wants to go.
@@ -218,6 +292,10 @@ pub struct Going {
 /// What the page process has told so far. The threads write it, the window reads it.
 struct State {
     url: Url,
+    /// The address that was loaded. Scripts can change the other one.
+    document: Url,
+    /// Changes of the address that the window has not seen.
+    steps: Vec<Step>,
     title: String,
     complete: bool,
     height: f32,
@@ -254,6 +332,12 @@ struct State {
 struct Link {
     id: u64,
     process: OnceLock<Process>,
+    loader: &'static Loader,
+    send: Sender<ToPage>,
+    /// Bytes in `send` that other pages caused.
+    pending: Arc<AtomicUsize>,
+    /// `sessionStorage` of the tab.
+    area: Arc<TabArea>,
     /// What the shields blocked on this page.
     log: Arc<Log>,
     closed: AtomicBool,
@@ -395,15 +479,23 @@ fn load_with(
     if order.secret {
         log.hide_addresses();
     }
+    let (send, messages) = mpsc::channel();
+    loader.watch(&order.area);
     let link = Arc::new(Link {
         id,
         process: OnceLock::new(),
+        loader,
+        send: send.clone(),
+        pending: Arc::default(),
+        area: order.area.clone(),
         log,
         closed: AtomicBool::new(false),
         files: Cancel::new(),
         asks: Asks::default(),
         state: Mutex::new(State {
             url: order.url.clone(),
+            document: order.url.clone(),
+            steps: Vec::new(),
             title: String::new(),
             complete: false,
             height: 0.0,
@@ -431,7 +523,10 @@ fn load_with(
     });
     let owner = Arc::new(Owner(link.clone()));
     let _ = link.owner.set(Arc::downgrade(&owner));
-    let (send, messages) = mpsc::channel();
+    let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
+    pages.retain(|page| page.strong_count() > 0);
+    pages.push(Arc::downgrade(&link));
+    drop(pages);
     let document = Cancel::new();
     let loading = Loading {
         id,
@@ -456,6 +551,8 @@ fn load_with(
             look: order.look,
             sent: None,
             posted: false,
+            steps: order.steps,
+            state: (order.url.clone(), order.state.clone()),
         };
         feed.load(loader, &order, &document);
     });
@@ -564,6 +661,9 @@ struct Feed<'a> {
     /// The address, and how much of the body the page process has.
     sent: Option<(Url, usize)>,
     posted: bool,
+    steps: u32,
+    /// What a script kept at this address.
+    state: (Url, Option<Arc<str>>),
 }
 
 impl Feed<'_> {
@@ -616,6 +716,7 @@ impl Feed<'_> {
                     let _ = self.send.send(ToPage::End);
                 } else {
                     self.link.change(|state| {
+                        state.document = response.url.clone();
                         state.url = response.url;
                         state.posted = self.posted;
                     });
@@ -639,6 +740,7 @@ impl Feed<'_> {
                         state.posted = !log.redirected();
                         if log.redirected() {
                             state.url = url.clone();
+                            state.document = url.clone();
                         }
                     });
                 }
@@ -663,12 +765,17 @@ impl Feed<'_> {
                 let scripts = !loader.shields().rules_on(url).no_scripts;
                 self.link.change(|state| {
                     state.url = url.clone();
+                    state.document = url.clone();
+                    state.steps.clear();
                     state.posted = self.posted;
                     state.scripts = scripts;
                 });
                 // Another site only learns as much as its server did.
                 let from = self.from.as_ref();
                 let from = from.and_then(|from| Request::link(url.clone(), from).referer());
+                // A redirect to another origin must not tell it what this one kept.
+                let (own, state) = &self.state;
+                let state = state.as_deref().filter(|_| own.origin() == url.origin());
                 let _ = self.send.send(ToPage::Open {
                     url: url.as_str().to_owned(),
                     kind: short(kind),
@@ -678,8 +785,8 @@ impl Feed<'_> {
                         .unwrap_or_default(),
                     scripts,
                     log: has_console(),
-                    steps: 1,
-                    state: None,
+                    steps: self.steps,
+                    state: state.map(str::to_owned),
                 });
                 0
             }
@@ -709,9 +816,6 @@ fn serve(
         if link.closed.load(Ordering::SeqCst) {
             return process.stop();
         }
-        let mut pages = PAGES.lock().unwrap_or_else(PoisonError::into_inner);
-        pages.retain(|page| page.strong_count() > 0);
-        pages.push(Arc::downgrade(link));
     }
     let mut from = BufReader::new(from);
     // It says this after it gave up its rights. Nothing from the web is sent to it before.
@@ -720,12 +824,16 @@ fn serve(
         _ => return link.fail(Problem::Sandbox("the page process did not start".into())),
     }
     let to: Pipe = Arc::new(Mutex::new(to));
-    let writer = to.clone();
+    let (writer, pending) = (to.clone(), link.pending.clone());
     // Writing can block for as long as the page is busy, so the window never does it.
     std::thread::spawn(move || {
         while let Ok(message) = messages.recv()
             && write(&writer, &message).is_ok()
-        {}
+        {
+            if let ToPage::Kept(changes, _) = &message {
+                pending.fetch_sub(size_of_changes(changes), Ordering::SeqCst);
+            }
+        }
     });
     let mut files = Files {
         link: link.clone(),
@@ -734,6 +842,7 @@ fn serve(
         to,
         asked: 0,
         names: 0,
+        areas: 0,
         icons,
         fonts: 0,
         copies: fonts::MAX_COPIED,
@@ -776,6 +885,8 @@ struct Files {
     to: Pipe,
     asked: usize,
     names: usize,
+    /// How often the page asked for what its origin keeps.
+    areas: usize,
     icons: Icons,
     fonts: usize,
     /// Bytes of fonts that may still be copied.
@@ -925,10 +1036,52 @@ impl Files {
                 asks::start(&self.link, self.loader, &self.to, id, wish)?;
             }
             FromPage::Abort(id) => self.link.asks.abort(id),
-            FromPage::Area { .. }
-            | FromPage::Keep { .. }
-            | FromPage::Step { .. }
-            | FromPage::Go(_) => return None,
+            FromPage::Area { always } => {
+                self.areas += 1;
+                if self.areas > MAX_AREAS {
+                    return None;
+                }
+                let page = self.page_with_scripts()?;
+                let tab = (!always).then_some(&*self.link.area);
+                // Later changes of other pages come after it.
+                let answer = |pairs| send.send(ToPage::Area(pairs)).ok();
+                self.loader.read_area(&page, tab, answer)?;
+            }
+            FromPage::Keep { always, changes } => {
+                let page = self.page_with_scripts()?;
+                let tab = (!always).then_some(&*self.link.area);
+                let origin = page.origin();
+                self.loader.change_area(&page, tab, changes, |changes| {
+                    let same = |url: &Url| url.origin() == origin;
+                    tell_pages(self.loader, Some(&self.link), changes, same);
+                });
+            }
+            FromPage::Step {
+                url,
+                state,
+                replace,
+            } => {
+                let url = Url::parse(&url).ok()?;
+                let mut allowed = false;
+                self.link.change(|link| {
+                    allowed = may_show(&link.url, &url, link.scripts);
+                    if allowed {
+                        link.url = url.clone();
+                        let state = state.map(Arc::from).filter(|_| link.scripts);
+                        let step = Step {
+                            url,
+                            state,
+                            replace,
+                        };
+                        add_step(&mut link.steps, step);
+                    }
+                });
+                allowed.then_some(())?;
+            }
+            FromPage::Go(by) => {
+                self.page_with_scripts()?;
+                self.link.change(|state| state.wishes.go = Some(by));
+            }
             FromPage::Found { number, found } => {
                 self.link.change(|state| state.found = (number, found));
             }
@@ -988,6 +1141,34 @@ impl Files {
                 let _ = write(&to, &ToPage::File { id, kind, body });
             }
         });
+    }
+}
+
+/// Whether a page at `from` may show `to` as its address. Without scripts only links to its
+/// parts can do that.
+fn may_show(from: &Url, to: &Url, scripts: bool) -> bool {
+    is_web(to)
+        && from.origin() == to.origin()
+        && (from.username(), from.password()) == (to.username(), to.password())
+        && (scripts || is_part_of(to, from))
+}
+
+/// A page cannot fill the RAM with steps while the window is busy.
+fn add_step(steps: &mut Vec<Step>, step: Step) {
+    if step.replace
+        && let Some(last) = steps.last_mut()
+    {
+        let replace = last.replace;
+        *last = Step { replace, ..step };
+    } else {
+        steps.push(step);
+    }
+    let size = |steps: &[Step]| -> usize {
+        let states = steps.iter().filter_map(|step| step.state.as_ref());
+        states.map(|state| state.len()).sum()
+    };
+    while steps.len() > MAX_STEPS || steps.len() > 1 && size(steps) > MAX_STATES {
+        steps.remove(0);
     }
 }
 
@@ -1072,6 +1253,11 @@ fn looks_like_data(body: &[u8]) -> bool {
 /// A page of a tab, as the window sees it.
 pub struct Loaded {
     pub url: Url,
+    /// The address that was loaded. Scripts can change the other one.
+    pub document: Url,
+    steps: Vec<Step>,
+    /// The person used the page since the last step in its history.
+    pub touched: bool,
     pub title: String,
     /// `false` while more of the page is arriving.
     pub complete: bool,
@@ -1180,6 +1366,9 @@ impl Loaded {
     fn new(state: &State, side: Option<Side>, log: Arc<Log>) -> Self {
         Self {
             url: state.url.clone(),
+            document: state.document.clone(),
+            steps: Vec::new(),
+            touched: false,
             title: state.title.clone(),
             complete: state.complete,
             problem: state.problem.clone(),
@@ -1208,7 +1397,10 @@ impl Loaded {
     /// Tells about a problem without having tried to load anything.
     pub fn problem(url: Url, problem: Problem) -> Self {
         Self {
+            document: url.clone(),
             url,
+            steps: Vec::new(),
+            touched: false,
             title: String::new(),
             complete: true,
             problem: Some(problem),
@@ -1245,6 +1437,26 @@ impl Loaded {
         std::mem::take(&mut self.wishes)
     }
 
+    /// The changes of the address since the last call.
+    pub fn take_steps(&mut self) -> Vec<Step> {
+        self.changed |= !self.steps.is_empty();
+        std::mem::take(&mut self.steps)
+    }
+
+    /// Goes to another step in the history of this page.
+    pub fn travel(&mut self, url: Url, state: Option<&str>) {
+        let Some(side) = &mut self.side else { return };
+        side.sent = None;
+        side.owner.0.state().url = url.clone();
+        let message = ToPage::Travel {
+            url: url.as_str().to_owned(),
+            state: state.map(str::to_owned),
+        };
+        let _ = side.send.send(message);
+        self.url = url;
+        self.changed = true;
+    }
+
     /// Passes on what the person does with the page.
     pub fn input(&mut self, input: Input) {
         if let Some(side) = &mut self.side {
@@ -1252,6 +1464,7 @@ impl Loaded {
             side.sent = None;
             if !matches!(input, Input::Active(_) | Input::Wheel { .. }) {
                 self.used = Some(None);
+                self.touched = true;
             }
             let _ = side.send.send(ToPage::Input(input));
         }
@@ -1297,6 +1510,8 @@ impl Loaded {
         self.changed |= (&self.url, &self.title, self.complete, self.height)
             != (&state.url, &state.title, state.complete, state.height);
         self.url.clone_from(&state.url);
+        self.document.clone_from(&state.document);
+        self.steps.append(&mut state.steps);
         self.title.clone_from(&state.title);
         self.complete = state.complete;
         self.height = state.height;
@@ -1314,6 +1529,7 @@ impl Loaded {
         own.reveal = new.reveal.or(own.reveal);
         own.going = new.going.or(own.going.take());
         own.scroll = new.scroll.or(own.scroll);
+        own.go = new.go.or(own.go);
         self.waiting = state.waiting;
         if let Some(icon) = state.icon.take() {
             self.icon = Some(icon);

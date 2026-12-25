@@ -298,6 +298,10 @@ impl App {
                 return self.move_on(self.tabs.active(), Move::Form(submission));
             }
         }
+        if let Some(by) = wishes.go {
+            let touched = touched.is_some_and(|at| at.elapsed() < GRANT);
+            return self.travel_for_script(self.tabs.active(), by, touched);
+        }
         if let Some(going) = wishes.going {
             if !going.new_tab {
                 let touched = touched.is_some_and(|at| at.elapsed() < GRANT);
@@ -328,6 +332,25 @@ impl App {
             && !going.new_tab
         {
             self.move_on(index, Move::Script(going, false));
+        } else if let Some(by) = wishes.go {
+            self.travel_for_script(index, by, false);
+        } else if let Some(y) = wishes.scroll
+            && let Some(tab) = self.tabs.get_mut(index)
+        {
+            tab.scroll = y;
+        }
+    }
+
+    /// A script goes back or forward. Without the person this only works a few times in a row.
+    fn travel_for_script(&mut self, index: usize, by: i32, touched: bool) {
+        let is_active = index == self.tabs.active();
+        if let Some(tab) = self.tabs.get_mut(index)
+            && (touched || tab.may_move())
+        {
+            if !touched {
+                tab.limit_files(is_active);
+            }
+            self.travel_by(index, by);
         }
     }
 

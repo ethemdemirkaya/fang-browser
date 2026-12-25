@@ -5,11 +5,12 @@ use crate::host::{Link, PageHost};
 use crate::loading::{self, Job, Stage, Text, Todo};
 use crate::table::{Class, INTERFACES};
 use crate::world::{KEEPER, Target, World, page, world, wrap_some};
-use crate::{Page, act, bits, observe, timers};
+use crate::{Page, act, bits, history, observe, storage, timers};
 use fang_dom::NodeId;
 use fang_js::{Abrupt, Interrupter, Limits, Res, Runtime, ScriptError, Value, Vm};
-use fang_sandbox::web::News;
+use fang_sandbox::web::{Change, News};
 use std::time::{Duration, Instant};
+use url::Url;
 
 /// One task may take this long. Then it is stopped.
 const TASK: Duration = Duration::from_secs(5);
@@ -187,6 +188,33 @@ impl Scripts {
     /// Requests of scripts that have no whole answer yet.
     pub fn requests(&mut self) -> usize {
         self.world().net.running()
+    }
+
+    /// How many steps the tab has, and what a script kept with this one. For a new page.
+    pub fn set_history(&mut self, steps: u32, state: Option<String>) {
+        let history = &mut self.world().history;
+        history.steps = steps;
+        history.go(state, false);
+    }
+
+    /// The page has another address now, because of a link in it (`new`) or a step in the
+    /// history.
+    pub fn moved(&mut self, page: Boxed, old: &Url, state: Option<String>, new: bool) -> Boxed {
+        self.give(page);
+        self.world().history.go(state, new);
+        if self.is_heard(None, "popstate") || self.is_heard(None, "hashchange") {
+            self.task(|vm| history::moved(vm, old));
+        }
+        self.take()
+    }
+
+    /// Another page of the same origin, at `url`, changed what they both keep.
+    pub fn kept(&mut self, page: Boxed, changes: Vec<Change>, url: &str) -> Boxed {
+        self.give(page);
+        if self.runtime.is_some() {
+            self.task(|vm| storage::changed_elsewhere(vm, changes, url));
+        }
+        self.take()
     }
 
     /// Whether the page is still being read.

@@ -21,6 +21,7 @@ pub(crate) enum File {
     Blob,
     Stream,
     Net,
+    Pack,
 }
 
 /// The files, and what they add to the window.
@@ -54,6 +55,7 @@ const FILES: &[(File, &str, &str, &[&str])] = &[
         "Headers", "Request", "Response", "fetch", "XMLHttpRequest", "XMLHttpRequestEventTarget",
         "XMLHttpRequestUpload", "EventSource",
     ]),
+    (File::Pack, "fang:pack", include_str!("js/pack.js"), &[]),
 ];
 
 /// Functions for these files only.
