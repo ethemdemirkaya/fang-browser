@@ -14,6 +14,7 @@
 //! What the file system or an SSD keeps of overwritten blocks is outside our control; only disk
 //! encryption helps against that.
 
+mod areas;
 mod bookmarks;
 mod cookies;
 mod downloads;
@@ -29,6 +30,7 @@ mod settings;
 mod sites;
 mod suggest;
 
+pub use areas::{AreaChange, AreaLimits, Areas};
 pub use bookmarks::{Bookmark, Folder, OTHER, TOOLBAR};
 pub use cookies::{Cookie, SameSite};
 pub use downloads::{Download, DownloadState, NewDownload};
