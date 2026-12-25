@@ -66,6 +66,20 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - Bir form yalnızca sunucu onu kesinlikle almadıysa (bağlantı hiç kurulamadıysa) `http` ile yeniden denenir. Zaman aşımından ya da kopan bağlantıdan sonra denenmez. Sıkı kip, formu `http` ile göndermeden önce uyarı sayfasını gösterir.
 - Adresinde şifre olan sayfada engellenenler listesine yalnızca site adları yazılır.
 
+## Gizli pencere
+Gizli pencere ayrı bir tarayıcı sürecidir (`fang --private`). Çerez, HSTS, önbellek (en çok 8 MB), geçmiş, oturum, kapatılan sekmeler, simgeler, izinler ve form içerikleri yalnızca o sürecin belleğinde durur. Kapanışta silinecek dosya olmadığı için çökme ya da elektrik kesintisi de profilde iz bırakmaz. Bu, gerçek süreçlerle, hem kapatarak hem öldürerek test edilir: profil ve geçici klasördeki bütün dosyalarda adres, başlık ve çerez aranır.
+
+- Normal pencereyle hiçbir çerez, önbellek ya da oturum paylaşılmaz. Aynı profilin bütün gizli sekmeleri tek süreçtedir ve birbirinin çerezini görür; son gizli pencere kapanınca hepsi biter.
+- Açılırken profilden ayarlar, yer imleri, arama motorları, filtre kuralları ve sitelere özel yakınlaştırma, kalkan ve uyutma ayarları okunur. Verilmiş izinler, geçmiş ve engellenen sayısı okunmaz.
+- Profile yalnızca kişinin kendi yaptığı yazılır: yer imi ve ayar değişikliği. Siteye özel ayar değişiklikleri pencereyle birlikte unutulur, çünkü site adını açığa çıkarırlar.
+- Adres, "gizli pencerede aç" denince yeni sürece komut satırından değil, borudan verilir; komut satırını başka programlar görebilir.
+- Arama önerileri varsayılan olarak kapalıdır. Varsayılan arama motoru ayrıca seçilir.
+- Windows'a, klavyenin yazılanı öğrenmemesi ve ekranın Recall'a alınmaması söylenir. Kopyalanan yazı, pano geçmişine ve bulut panosuna girmemesi için işaretlenir. Bunlar rica niteliğindedir; uymak Windows'a kalır.
+
+Bedeli (özel çalışma kümesi, gerçek sürüm derlemesi, normal pencerenin yanında): boş gizli pencere 12,7 MB, uzun bir Wikipedia sayfasıyla 27,9 MB. Aynı profilin normal penceresi 15,8 ve 27,9 MB. Boştayken ikisi de işlemci kullanmaz.
+
+**Neyi gizlemez?** İnternet sağlayıcısı, ağ yöneticisi ve siteler ziyareti görür (Tor yok). İndirilen dosyalar ve eklenen yer imleri kalır. Windows; site adını DNS önbelleğinde, belleği ise takas ya da hazırda bekletme dosyasında tutabilir. Bir çökmede Windows küçük bir hata raporu saklayabilir (rapora bellek yığını konmaz). Dosya seçme penceresi son kullanılan klasörleri hatırlar. Pencere başlığını, bilgisayardaki başka programlar okuyabilir.
+
 ## Sorun olursa
 - Sayfa çökerse yalnızca o sekme etkilenir, "Yenile" düğmesi çıkar.
 - 5 saniye yanıt vermeyen sayfa için "Sayfayı durdur" düğmesi çıkar.

@@ -44,7 +44,7 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 | 19 | Ses ve video, otomatik oynatma denetimi | ENG-16, SHD-36 | Şart | 16 | Bekliyor |
 | 20 | Sekme uyutma ve boşaltma, RAM tavanı ve göstergesi | RAM-01…05 | Şart | 8, 12 | Bitti. Eksik: ses, indirme ve görüşme istisnası (o özelliklerle gelecek), sayfanın küçük resmi |
 | 21 | İndirme, sağ tık menüsü, yazdırma ve PDF | COR-04, CMD-04, OMN-04, COR-06 | Şart | 8 | Bekliyor |
-| 22 | Gizli pencere | PRV-01 | Şart | 8, 10 | Bekliyor |
+| 22 | Gizli pencere | PRV-01 | Şart | 8, 10 | Bitti. Eksik: otomatik doldurma seçeneği (29 ile gelecek), Tor, ikinci normal pencere (Ctrl+N) |
 | 23 | Geliştirici araçları, basit sürüm | COR-23 | Önemli | 15 | Bekliyor |
 | 24 | **`v0.1.0`:** imzalı güncelleme, kurulum, varsayılan tarayıcı, ayar sayfaları | COR-26…28, COR-30 | Şart | 16, 17, 19, 20, 21, 22 | Bekliyor |
 
