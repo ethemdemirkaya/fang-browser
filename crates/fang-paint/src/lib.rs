@@ -47,7 +47,20 @@ impl Pictures for NoPictures {
     }
 }
 
-/// Paints the part of `page` that starts at `scroll`. `scale` is pixels per CSS pixel.
+/// The first row of the picture when `scroll` is at its top. Whole rows, so that a picture can
+/// be moved instead of being painted again.
+pub fn first_row(scroll: f32, scale: f32) -> f32 {
+    nearest(scroll * scale)
+}
+
+/// Rounds halves up. `round` turns them away from zero, so things would jump by one row on
+/// their way out of the picture.
+fn nearest(at: f32) -> f32 {
+    (at + 0.5).floor()
+}
+
+/// Paints the part of `page` that starts at `scroll`. `scale` is pixels per CSS pixel. A part
+/// of the rows gets the same pixels as in the whole picture.
 pub fn paint(
     page: &Page,
     fonts: &Fonts,
@@ -66,14 +79,19 @@ pub fn paint(
         },
         page.background,
     );
-    let view = canvas.height as f32 / scale;
+    let first = first_row(scroll, scale);
+    // One row more on both sides, because places are rounded.
+    let (above, below) = (
+        (first - 1.0) / scale,
+        (first + canvas.height as f32 + 1.0) / scale,
+    );
     for item in &page.items {
         match item {
             Item::Fill { rect, color } => {
-                if rect.y < scroll + view && rect.y + rect.height > scroll {
+                if rect.y < below && rect.y + rect.height > above {
                     let rect = Rect {
                         x: rect.x * scale,
-                        y: (rect.y - scroll) * scale,
+                        y: rect.y * scale - first,
                         width: rect.width * scale,
                         height: rect.height * scale,
                     };
@@ -81,10 +99,10 @@ pub fn paint(
                 }
             }
             Item::Image { rect, clip, node } => {
-                if clip.y < scroll + view && clip.y + clip.height > scroll {
+                if clip.y < below && clip.y + clip.height > above {
                     let scaled = |rect: &Rect| Rect {
                         x: rect.x * scale,
-                        y: (rect.y - scroll) * scale,
+                        y: rect.y * scale - first,
                         width: rect.width * scale,
                         height: rect.height * scale,
                     };
@@ -108,9 +126,9 @@ pub fn paint(
                 font,
                 color,
             } => {
-                let y = baseline - scroll;
-                if y > -font.size && y < view + 2.0 * font.size {
-                    let (place, font) = ((x * scale, y * scale), font.scaled(scale));
+                if *baseline > above - font.size && *baseline < below + 2.0 * font.size {
+                    let place = (x * scale, baseline * scale - first);
+                    let font = font.scaled(scale);
                     canvas.run(fonts, place, text, font, *color, canvas.columns());
                 }
             }
@@ -310,7 +328,7 @@ impl Canvas<'_> {
     pub fn picture(&mut self, rect: Rect, clip: Rect, image: &Image) {
         // Pages can ask for any size, so keep the numbers small enough to calculate with.
         let edges = |start: f32, size: f32| {
-            let start = start.round().clamp(-1e9, 1e9) as i64;
+            let start = nearest(start).clamp(-1e9, 1e9) as i64;
             (start, start + size.round().clamp(1.0, 1e9) as i64)
         };
         let (left, right) = edges(rect.x, rect.width);
@@ -367,10 +385,10 @@ impl Canvas<'_> {
         // Casts from float to integer clamp, so huge and negative values are fine.
         let left = (rect.x.round() as usize).min(self.width);
         let right = ((rect.x + rect.width).round() as usize).min(self.width);
-        let top = (rect.y.round() as usize).min(self.height);
-        let mut bottom = ((rect.y + rect.height).round() as usize).min(self.height);
+        let top = (nearest(rect.y) as usize).min(self.height);
+        let mut bottom = (nearest(rect.y + rect.height) as usize).min(self.height);
         // Thin lines must not disappear.
-        if rect.height > 0.0 && rect.y >= 0.0 && bottom == top {
+        if rect.height > 0.0 && nearest(rect.y) >= 0.0 && bottom == top {
             bottom = (top + 1).min(self.height);
         }
         for y in top..bottom {

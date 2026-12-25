@@ -486,6 +486,11 @@ impl Content {
         fang_paint::paint(layout, view.fonts, &view, scroll, scale, canvas);
     }
 
+    /// Whether something lies above the page that does not simply move with it.
+    pub fn has_popup(&self) -> bool {
+        self.forms.has_popup()
+    }
+
     /// Paints what lies above the page, such as an open list.
     pub fn paint_above(
         &self,

@@ -183,10 +183,11 @@ pub fn draw(
     zoom: f32,
     canvas: &mut Canvas,
 ) {
-    let view = canvas.height as f32 / zoom;
+    let view = canvas.height as f32;
+    let first = fang_paint::first_row(scroll, zoom);
     for (index, found) in matches.iter().enumerate() {
         for (area, _, item) in pieces(page, fonts, *found) {
-            let y = area.y - scroll;
+            let y = area.y * zoom - first;
             let Item::Text {
                 x,
                 baseline,
@@ -197,19 +198,19 @@ pub fn draw(
             else {
                 continue;
             };
-            if y > view || y + area.height < 0.0 {
+            if y > view || y + area.height * zoom < 0.0 {
                 continue;
             }
             let area = Rect {
                 x: area.x * zoom,
-                y: y * zoom,
+                y,
                 width: area.width * zoom,
                 height: area.height * zoom,
             };
             let color = if index == current { CURRENT } else { FOUND };
             canvas.fill(area, color);
             // Letters can be joined to those outside the match, so the whole text is drawn.
-            let place = (x * zoom, (baseline - scroll) * zoom);
+            let place = (x * zoom, baseline * zoom - first);
             let columns = area.x..area.x + area.width;
             canvas.part_of_text(fonts, place, text, font.scaled(zoom), Color::BLACK, columns);
         }

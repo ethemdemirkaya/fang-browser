@@ -21,6 +21,7 @@ use fang_sandbox::{Canvas, lock_down, pipes};
 use fang_text::{Fonts, unpack};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
+use std::ops::Range;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -471,19 +472,36 @@ impl<W: Write> Renderer<W> {
         };
         let end = (layout.height - look.height).max(0.0);
         let scroll = look.scroll.clamp(0.0, end);
+        let first = fang_paint::first_row(scroll, look.scale);
         let place = Look {
             pointer: None,
+            scroll: first,
             ..look
         };
         let new = self.painted != Some(place);
         if new && let Some(canvas) = &mut self.canvas {
             let (width, height) = (canvas.width as usize, canvas.height as usize);
-            let mut canvas = fang_paint::Canvas {
-                pixels: canvas.pixels(),
-                width,
-                height,
+            let pixels = canvas.pixels();
+            let old = self.painted.filter(|old| {
+                let same = Look {
+                    scroll: first,
+                    ..*old
+                };
+                same == place && !content.has_popup()
+            });
+            // Only the rows that come into view are painted.
+            let rows = match old {
+                Some(old) => move_rows(pixels, width, height, (first - old.scroll) as i64),
+                None => 0..height,
             };
             let (fonts, scale) = (&self.fonts.with(&content.web_fonts), look.scale);
+            let shown = scroll;
+            let scroll = (first + rows.start as f32) / scale;
+            let mut canvas = fang_paint::Canvas {
+                pixels: &mut pixels[rows.start * width..rows.end * width],
+                width,
+                height: rows.len(),
+            };
             content.paint(layout, fonts, scroll, scale, &mut canvas);
             if let Some(find) = &self.find
                 && let Go::To(at) = find.go
@@ -492,6 +510,9 @@ impl<W: Write> Renderer<W> {
                 find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
             }
             content.paint_above(layout, fonts, scroll, scale, &mut canvas);
+            if old.is_some() {
+                content.pictures.still_visible(layout, shown, look.height);
+            }
             content.pictures.release_hidden();
             self.painted = Some(place);
         }
@@ -514,6 +535,23 @@ impl<W: Write> Renderer<W> {
     }
 }
 
+/// Moves the picture up by `by` rows, or down if that is negative. Returns the rows that have
+/// to be painted.
+fn move_rows(pixels: &mut [u32], width: usize, height: usize, by: i64) -> Range<usize> {
+    let distance = by.unsigned_abs() as usize;
+    if distance >= height {
+        return 0..height;
+    }
+    let (kept, all) = ((height - distance) * width, height * width);
+    if by >= 0 {
+        pixels.copy_within(distance * width..all, 0);
+        height - distance..height
+    } else {
+        pixels.copy_within(..kept, distance * width);
+        0..distance
+    }
+}
+
 /// The picture of a site in the size that the browser process wants.
 fn icon(bytes: &[u8]) -> Option<Icon> {
     let image = fang_image::decode(bytes, Some((ICON_SIDE, ICON_SIDE)), &ICON_LIMITS).ok()?;
@@ -530,5 +568,24 @@ fn finite(height: f32) -> f32 {
         0.0
     } else {
         height.clamp(0.0, 1e9)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::move_rows;
+
+    #[test]
+    fn moves_rows() {
+        let moved = |by| {
+            let mut pixels = [1, 1, 2, 2, 3, 3];
+            (move_rows(&mut pixels, 2, 3, by), pixels)
+        };
+        assert_eq!(moved(1), (2..3, [2, 2, 3, 3, 3, 3]));
+        assert_eq!(moved(-2), (0..2, [1, 1, 2, 2, 1, 1]));
+        assert_eq!(moved(0), (3..3, [1, 1, 2, 2, 3, 3]));
+        for far in [3, -3, i64::MIN, i64::MAX] {
+            assert_eq!(moved(far), (0..3, [1, 1, 2, 2, 3, 3]));
+        }
     }
 }

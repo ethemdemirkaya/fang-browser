@@ -233,6 +233,11 @@ impl States for Forms {
 }
 
 impl Forms {
+    /// Whether an open list or a message is there.
+    pub fn has_popup(&self) -> bool {
+        self.popup.is_some() || self.bubble.is_some()
+    }
+
     /// Text fields always show that they have the focus.
     fn shows_focus(&self, doc: &Document, id: NodeId) -> bool {
         self.ring || kind(doc, id).is_some_and(Kind::is_text)

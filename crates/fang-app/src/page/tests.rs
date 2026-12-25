@@ -135,6 +135,38 @@ fn shows_a_page() {
     assert_eq!(pixels(page, LOOK)[60_000 - 1], 0x00ff00);
 }
 
+/// Scrolling moves the pixels that are there and paints only the rest. That must look like
+/// painting everything.
+#[test]
+fn moves_the_same_pixels_that_it_would_paint() {
+    let line = "<p>Yaz\u{131} \u{11f}\u{fc}zel<input value=x><textarea>a b\nc</textarea><button>ok</button>\
+        <img src='data:image/gif;base64,R0lGODdhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs='><hr>";
+    let body = format!(
+        "<meta charset=utf-8><style>body{{margin:0;background:#eef}}p{{margin:.3px;font:15px/22.5px serif;\
+         border-bottom:.4px solid red}}p:nth-child(3n){{background:rgba(0,99,0,.4);font-size:27px}}\
+         img{{width:33px;height:41.5px}}</style>{}",
+        line.repeat(40)
+    );
+    let mut test = html(&body);
+    let page = test.until(|page| page.complete && page.waiting == 0);
+    for scale in [1.0, 1.25, 1.5] {
+        let look = |scroll| Look {
+            scroll,
+            scale,
+            ..LOOK
+        };
+        pixels(page, look(0.0));
+        for scroll in [1.0, 7.4, 30.5, 90.0, 89.0, 60.3, 61.0, 700.0, 640.2, 0.0] {
+            let moved = pixels(page, look(scroll));
+            page.rest();
+            let whole = pixels(page, look(scroll));
+            let wrong = moved.iter().zip(&whole).position(|(a, b)| a != b);
+            let row = wrong.map(|at| at / SIZE.0 as usize);
+            assert_eq!(row, None, "scroll {scroll}, scale {scale}");
+        }
+    }
+}
+
 #[test]
 fn finds_and_marks_text() {
     let body = "<body style=margin:0>one<div style=height:3000px></div>One<p>one";

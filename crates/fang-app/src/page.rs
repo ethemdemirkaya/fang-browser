@@ -889,6 +889,8 @@ impl Side {
     }
 }
 
+const WHITE: u32 = 0x00ff_ffff;
+
 impl Loaded {
     fn new(state: &State, side: Option<Side>, log: Arc<Log>) -> Self {
         Self {
@@ -1118,12 +1120,17 @@ impl Loaded {
         });
     }
 
-    /// Copies the last pixels. Returns `false` if there are none.
+    /// Copies the last pixels. Returns `false` if there are none. A page of another size does
+    /// not fill everything until it is painted again, so the rest is white.
     pub fn copy_to(&self, pixels: &mut [u32], width: usize) -> bool {
         let Some(frame) = self.side.as_ref().and_then(|side| side.frame.as_ref()) else {
+            pixels.fill(WHITE);
             return false;
         };
-        for (row, pixels) in (0..frame.height).zip(pixels.chunks_exact_mut(width.max(1))) {
+        for (row, pixels) in (0..).zip(pixels.chunks_mut(width.max(1))) {
+            if row >= frame.height || frame.width < pixels.len() as u32 {
+                pixels.fill(WHITE);
+            }
             frame.read_row(row, pixels);
         }
         true

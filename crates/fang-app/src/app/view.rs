@@ -436,7 +436,7 @@ impl App {
     }
 
     /// Draws the page and mixes in what was there before, while a new page appears.
-    fn draw_page(&self, canvas: &mut Canvas, scale: f32) {
+    pub fn draw_page(&self, canvas: &mut Canvas, scale: f32) {
         self.draw_content(canvas, scale);
         if let Some((old, part)) = self.motion.old_page(self.motion.now())
             && old.len() == canvas.pixels.len()
@@ -463,8 +463,6 @@ impl App {
                 problem.draw(&self.fonts, canvas, scale);
             }
             (Some(loaded), None) => {
-                // A page of another size does not fill everything until it is painted again.
-                canvas.pixels.fill(0x00ff_ffff);
                 loaded.copy_to(canvas.pixels, canvas.width);
             }
             (None, None) => canvas.pixels.fill(pixel(GROUND)),

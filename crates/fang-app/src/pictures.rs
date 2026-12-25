@@ -117,6 +117,21 @@ impl Pictures {
         }
     }
 
+    /// The pixels on the screen were moved, so what is visible still counts as drawn.
+    pub fn still_visible(&self, page: &Page, scroll: f32, view: f32) {
+        let mut drawn = self.drawn.borrow_mut();
+        for item in &page.items {
+            if let Item::Image { clip, node, .. } = item
+                && clip.y < scroll + view
+                && clip.y + clip.height > scroll
+                && let Some(url) = self.urls.get(node)
+                && !drawn.contains(url)
+            {
+                drawn.insert(url.clone());
+            }
+        }
+    }
+
     /// Forgets the pixels of everything that was not drawn since the last call.
     pub fn release_hidden(&self) {
         let drawn = self.drawn.take();

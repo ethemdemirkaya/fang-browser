@@ -7,7 +7,7 @@ use crate::shared::{View, section};
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use windows_sys::Win32::System::Memory::{FILE_MAP_READ, FILE_MAP_WRITE};
 
 fn count(width: u32, height: u32) -> io::Result<usize> {
@@ -58,9 +58,32 @@ impl Frame {
         // lives. Atomics may change under a shared reference.
         let all = unsafe { std::slice::from_raw_parts(start, self.view.length / 4) };
         let row = &all[row as usize * self.width as usize..][..self.width as usize];
-        for (out, pixel) in out.iter_mut().zip(row) {
-            *out = pixel.load(Ordering::Relaxed);
-        }
+        copy(row, out);
+    }
+}
+
+/// Atomics cannot be copied many at a time by the compiler, but one instruction does it.
+#[cfg(target_arch = "x86_64")]
+fn copy(from: &[AtomicU32], to: &mut [u32]) {
+    let count = from.len().min(to.len());
+    // SAFETY: both have at least `count` pixels. The compiler does not look into assembly, so
+    // for it these are reads of memory that others may change, as with atomics. The direction
+    // flag is always clear here.
+    unsafe {
+        std::arch::asm!(
+            "rep movsb",
+            inout("rcx") count * 4 => _,
+            inout("rsi") from.as_ptr() => _,
+            inout("rdi") to.as_mut_ptr() => _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn copy(from: &[AtomicU32], to: &mut [u32]) {
+    for (to, from) in to.iter_mut().zip(from) {
+        *to = from.load(std::sync::atomic::Ordering::Relaxed);
     }
 }
 
