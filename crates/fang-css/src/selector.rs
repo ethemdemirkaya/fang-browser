@@ -938,6 +938,17 @@ mod tests {
     }
 
     #[test]
+    fn names_that_look_like_codes_end_at_a_space() {
+        for text in [".a12 ul", "#b *", ".c1 .d", "#\\31 a .b", ".x\\61 b"] {
+            assert!(Selector::parse(text).is_some(), "{text}");
+        }
+        let selector = Selector::parse(".a12 ul").unwrap();
+        assert_eq!(selector.compounds().count(), 2);
+        let selector = Selector::parse(".x\\61 b").unwrap();
+        assert_eq!(selector.compounds().count(), 1);
+    }
+
+    #[test]
     fn limits_hostile_selectors() {
         Selector::parse(&":not(".repeat(10_000));
         Selector::parse(&format!("a{}", ":is(a".repeat(5000)));
