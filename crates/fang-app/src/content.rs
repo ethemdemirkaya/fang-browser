@@ -292,7 +292,7 @@ impl Content {
         match touch {
             Touch::Tree(_) => (self.is_new, self.has_names) = (is_on_page || self.is_new, true),
             Touch::Attribute(_, name) => {
-                let is_source = matches!(&**name, "src" | "srcset");
+                let is_source = matches!(&**name, "src" | "srcset" | "poster");
                 if is_source && !is_on_page && named(id, &["img"]) {
                     let (wanted, here) = self.pictures.load(&self.doc, &self.base, id);
                     self.wanted.extend(wanted.map(|url| (Wanted::Image, url)));

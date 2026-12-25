@@ -30,7 +30,7 @@ impl<'a> Flow<'a> {
         if elem.name == "svg" {
             return self.drawing(elem);
         }
-        if !matches!(elem.name, "img" | "input") {
+        if !matches!(elem.name, "img" | "input" | "video") {
             return None;
         }
         let style = elem.style;
@@ -55,7 +55,7 @@ impl<'a> Flow<'a> {
         let attribute = |name| element.attr(name)?.trim().parse::<f32>().ok();
         let shape = attribute("width").zip(attribute("height"));
         let sized = style.width != Size::Auto || style.height != Size::Auto;
-        (sized || shape.is_some()).then(|| Picture {
+        (sized || shape.is_some() || elem.name == "video").then(|| Picture {
             size: (0.0, 0.0),
             ratio: own.or_else(|| ratio(shape?)),
             fills: false,

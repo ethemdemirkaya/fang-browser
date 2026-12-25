@@ -656,6 +656,8 @@ fn media(query: &str, viewport: Viewport) -> bool {
     if let Some(query) = query.strip_prefix("not ") {
         return !media(query, viewport);
     }
+    // Some pages forget the spaces, as in "(a)and (b)".
+    let query = query.replace(")and", ") and").replace("and(", "and (");
     query.split(" and ").all(|part| {
         let part = part.trim();
         let part = part.strip_prefix("only ").unwrap_or(part);
@@ -792,6 +794,10 @@ mod tests {
     fn applies_media_queries() {
         assert_eq!(count("@media (max-width: 900px) { a { color: red } }"), 1);
         assert_eq!(count("@media (max-width: 700px) { a { color: red } }"), 0);
+        assert_eq!(
+            count("@media screen and (min-width:5px)and (max-width:900px){a{color:red}}"),
+            1
+        );
         assert_eq!(
             count("@media print, screen and (min-width:50em){a{color:red}}"),
             1

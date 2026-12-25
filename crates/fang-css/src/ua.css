@@ -73,3 +73,5 @@ s, strike, del { text-decoration: line-through }
 bdi { unicode-bidi: isolate }
 bdo { unicode-bidi: bidi-override }
 hr { margin: .5em auto; border-top: 1px solid gray }
+/* The picture of a film that cannot be played yet. */
+video[poster] { display: inline-block; object-fit: contain }

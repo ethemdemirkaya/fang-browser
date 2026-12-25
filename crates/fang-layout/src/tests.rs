@@ -611,6 +611,16 @@ fn flows_text_around_floats() {
 }
 
 #[test]
+fn boxes_as_wide_as_their_content_have_room_for_floats() {
+    let css = "section{float:left;clear:left;line-height:20px} \
+               i{float:right;width:20px;height:20px;background:red}";
+    for word in ["DİĞER", "SICAK", "wide", "x", "Merhaba", "1234567"] {
+        let found = page(&format!("<section>{word} <i></i></section>"), css);
+        assert_eq!(fills(&found)[0].y, 0.0, "{word}");
+    }
+}
+
+#[test]
 fn stacks_and_clears_floats() {
     let found = page(&"<b></b>".repeat(5), FLOATS);
     let places: Vec<_> = fills(&found).iter().map(|rect| (rect.x, rect.y)).collect();

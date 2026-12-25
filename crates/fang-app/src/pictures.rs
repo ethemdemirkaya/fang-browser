@@ -356,6 +356,7 @@ fn address(doc: &Document, base: &Url, id: NodeId) -> Option<Url> {
     let element = doc.element(id)?;
     let is_picture = match &*element.name {
         "img" => true,
+        "video" => element.attr("poster").is_some(),
         "input" => Kind::of(element) == Some(Kind::Image),
         _ => false,
     };
@@ -366,8 +367,10 @@ fn address(doc: &Document, base: &Url, id: NodeId) -> Option<Url> {
         let candidate = element.attr(list)?.split_ascii_whitespace().next()?;
         Some(candidate.trim_end_matches(','))
     };
-    let src = element.attr("src").map(str::trim);
+    let film = &*element.name == "video";
+    let src = element.attr(if film { "poster" } else { "src" });
     let address = src
+        .map(str::trim)
         .filter(|src| !src.is_empty())
         .or_else(|| first("srcset"));
     let address = address.filter(|address| address.len() <= MAX_DATA_URL)?;
@@ -535,6 +538,17 @@ mod tests {
             assert_eq!(count, if round == 0 { MAX_PICTURES } else { 0 });
         }
     }
+
+    #[test]
+    fn shows_the_pictures_of_films() {
+        let (doc, pictures) = find(&format!(
+            "<video src=x poster='{GIF}'></video><video src=x>"
+        ));
+        let film = doc.find("video").unwrap();
+        assert_eq!(pictures.urls.len(), 1);
+        assert_eq!(Images::size(&pictures, film), Some((1.0, 1.0)));
+    }
+
     #[test]
     fn draws_svg_elements_with_the_colors_of_the_page() {
         let html = "<style>.a{color:#0f0} .a path{fill:currentColor} symbol path{fill:var(--b)}\

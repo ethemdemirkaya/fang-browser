@@ -150,7 +150,7 @@ impl<'a> Flow<'a> {
             let margin = across(margins(elem.style, self.cx.width));
             let width = self.used_width(elem, self.cx.width - margin, true) + margin;
             let room = self.line_space().1 - self.cx.line.width();
-            if width > room || !self.cx.late_floats.is_empty() {
+            if width > room + SLACK || !self.cx.late_floats.is_empty() {
                 self.cx.late_floats.push((elem, self.link));
                 return;
             }
