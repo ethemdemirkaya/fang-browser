@@ -433,7 +433,8 @@ impl Content {
         let (_, styles) = self.styles.insert(known.unwrap_or_else(|| {
             let (mut sheets, mut rules) = (Vec::new(), Vec::new());
             for (css, base) in &self.css {
-                let sheet = Stylesheet::parse(css, viewport);
+                let join = |url: &str| Some(base.join(url).ok()?.into());
+                let sheet = Stylesheet::parse_from(css, viewport, &join);
                 rules.extend(faces(&sheet, base));
                 sheets.push(sheet);
             }
