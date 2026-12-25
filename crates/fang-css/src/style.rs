@@ -1,5 +1,7 @@
+use crate::decor::{self, Decor, LineKind, Shadow, shadows};
 use crate::font::{Family, Lang, weight_number};
 use crate::grid::{Area, Line, Track, Tracks, areas, track_list};
+use crate::parser::split;
 use crate::value::{Color, Size, Units, length, number};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -69,6 +71,20 @@ impl Display {
             Self::InlineTable => Self::Table,
             other => other,
         }
+    }
+
+    /// Whether there is a single box that can be moved and mixed as a whole. Lines and rows of
+    /// tables only hold others.
+    pub fn is_box(self) -> bool {
+        !matches!(
+            self,
+            Self::Inline
+                | Self::Contents
+                | Self::TableRow
+                | Self::TableBody
+                | Self::TableHeader
+                | Self::TableFooter
+        )
     }
 
     pub fn is_inline(self) -> bool {
@@ -291,6 +307,7 @@ pub struct Style {
     pub align_blocks: bool,
     pub list_style: ListStyle,
     pub line_height: LineHeight,
+    /// Of the inline elements around the text. Boxes have [`Decor::opacity`].
     pub opacity: f32,
     /// `width` and `height` include padding and border.
     pub border_box: bool,
@@ -317,6 +334,7 @@ pub struct Style {
     pub table_fixed: bool,
     text: Option<Arc<TextStyle>>,
     rare: Option<Box<Rare>>,
+    decor: Option<Box<Decor>>,
 }
 
 /// Inherited values that few pages set. Parents and children share them.
@@ -328,6 +346,14 @@ pub struct TextStyle {
     pub case: Case,
     pub word_break: WordBreak,
     pub overflow_wrap: OverflowWrap,
+    pub shadows: Vec<Shadow>,
+    /// Colour of the letters, if it is not the text colour.
+    pub fill: Option<Color>,
+    /// Look of the lines under, over and through the text.
+    pub line_kind: LineKind,
+    pub line_width: Option<f32>,
+    /// Distance between the text and the line below it.
+    pub line_offset: Option<f32>,
 }
 
 static PLAIN: TextStyle = TextStyle {
@@ -337,6 +363,11 @@ static PLAIN: TextStyle = TextStyle {
     case: Case::Unchanged,
     word_break: WordBreak::Normal,
     overflow_wrap: OverflowWrap::Normal,
+    shadows: Vec::new(),
+    fill: None,
+    line_kind: LineKind::Solid,
+    line_width: None,
+    line_offset: None,
 };
 
 /// Values that few elements set. They are stored apart to keep `Style` small.
@@ -464,12 +495,33 @@ impl Style {
             table_fixed: false,
             text: None,
             rare: None,
+            decor: None,
         }
     }
 
     /// Flex, grid and positioning values, or their defaults.
     pub fn rare(&self) -> &Rare {
         self.rare.as_deref().unwrap_or(&COMMON)
+    }
+
+    /// Pictures, corners, shadows and transforms, or their defaults.
+    pub fn decor(&self) -> &Decor {
+        self.decor.as_deref().unwrap_or(&decor::PLAIN)
+    }
+
+    /// Whether [`Style::decor`] has anything special.
+    pub fn is_decorated(&self) -> bool {
+        self.decor.is_some()
+    }
+
+    /// The same without anything behind the content.
+    pub(crate) fn without_background(&self) -> Self {
+        let mut style = self.clone();
+        style.background = Color::TRANSPARENT;
+        if let Some(decor) = &mut style.decor {
+            decor.layers = Vec::new();
+        }
+        style
     }
 
     /// Spacing, line breaking and similar values.
@@ -537,8 +589,12 @@ pub(crate) struct Draft {
     /// The element asked for these lines itself: under, over and through the text.
     own_lines: [bool; 3],
     line_color: Option<Color>,
-    /// The background is only meant to be seen through a picture.
-    masked: bool,
+    /// Kinds of these lines, and the opacity of the element itself.
+    kinds: Edges<LineKind>,
+    opacity: f32,
+    /// Properties for [`decor::build`], in order.
+    decor: Vec<(Box<str>, Box<str>)>,
+    units: Units,
 }
 
 /// What `initial` means for a property. Only for values that differ from "ignore it".
@@ -572,6 +628,7 @@ fn initial(name: &str) -> &'static str {
         | "border-style"
         | "text-decoration"
         | "text-decoration-line"
+        | "text-shadow"
         | "text-transform"
         | "content" => "none",
         "font-weight" | "font-style" | "line-height" | "white-space" | "justify-content"
@@ -606,14 +663,17 @@ fn is_inherited(name: &str) -> bool {
                 | "letter-spacing"
                 | "overflow-wrap"
                 | "text-indent"
+                | "text-shadow"
                 | "text-transform"
+                | "text-underline-offset"
+                | "-webkit-text-fill-color"
                 | "word-break"
                 | "word-spacing"
         )
 }
 
 impl Draft {
-    pub fn new(parent: &Style) -> Self {
+    pub fn new(parent: &Style, units: Units) -> Self {
         Self {
             style: Style {
                 // "medium"; counts only on sides that get a border style.
@@ -624,25 +684,28 @@ impl Draft {
             lines: Edges::all(false),
             own_lines: [false; 3],
             line_color: None,
-            masked: false,
+            kinds: Edges::all(LineKind::Solid),
+            opacity: 1.0,
+            decor: Vec::new(),
+            units,
         }
     }
 
-    pub fn finish(mut self) -> Style {
+    pub fn finish(mut self, parent: &Style) -> Style {
         for side in ["top", "right", "bottom", "left"] {
             if !self.lines.side(side).is_some_and(|line| *line) {
                 set(self.style.border.side(side), Some(0.0));
             }
         }
         let style = &mut self.style;
-        if self.masked {
-            // Masks are not supported yet. Without one, an icon would be a plain square.
-            style.background = Color::TRANSPARENT;
-        }
         if style.is_absolute() {
             style.float = Float::None;
         }
-        if style.is_absolute() || style.float != Float::None {
+        let is_item = matches!(
+            parent.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+        if style.is_absolute() || style.float != Float::None || is_item {
             style.display = style.display.blockified();
         }
         if style.display.is_inline() && style.display != Display::Inline
@@ -655,6 +718,12 @@ impl Draft {
         if self.own_lines.contains(&true) {
             style.line_color = self.line_color.unwrap_or(style.color);
         }
+        let mut opacity = self.opacity;
+        if !style.display.is_box() {
+            style.opacity *= std::mem::replace(&mut opacity, 1.0);
+        }
+        style.decor = decor::build(&self.decor, self.kinds, opacity, style, parent, self.units);
+        style.color_letters();
         if style.text.as_deref() == Some(&PLAIN) {
             style.text = None;
         }
@@ -704,6 +773,8 @@ impl Draft {
             "word-spacing" => style.text_mut().word_spacing = parent.text().word_spacing,
             "text-indent" => style.text_mut().indent = parent.text().indent,
             "text-transform" => style.text_mut().case = parent.text().case,
+            "text-shadow" => style.text_mut().shadows = parent.text().shadows.clone(),
+            "-webkit-text-fill-color" => style.text_mut().fill = parent.text().fill,
             "word-break" => style.text_mut().word_break = parent.text().word_break,
             "overflow-wrap" => style.text_mut().overflow_wrap = parent.text().overflow_wrap,
             "visibility" => style.hidden = parent.hidden,
@@ -739,6 +810,13 @@ impl Draft {
             self.content = Content::Value(value.into());
             return;
         }
+        if decor::is_decor(name) {
+            // Addresses keep their case. The colour of a background is read below.
+            self.decor.push((name.into(), value.into()));
+            if name != "background" {
+                return;
+            }
+        }
         let lower = value.to_ascii_lowercase();
         let value = lower.as_str();
         match value {
@@ -769,17 +847,20 @@ impl Draft {
                 }
             }
             "background" => {
-                let color = words(value).into_iter().find_map(Color::parse);
+                let last = split(value, b',').pop().unwrap_or("");
+                let color = words(last).into_iter().find_map(|word| match word {
+                    "currentcolor" => Some(style.color),
+                    _ => Color::parse(word),
+                });
                 style.background = color.unwrap_or(Color::TRANSPARENT);
             }
-            "mask-image" => self.masked = value != "none",
             "opacity" => {
                 let part = match value.strip_suffix('%') {
                     Some(percent) => number(percent).map(|n| n / 100.0),
                     None => number(value),
                 };
                 if let Some(part) = part {
-                    style.opacity = parent.opacity * part.clamp(0.0, 1.0);
+                    self.opacity = part.clamp(0.0, 1.0);
                 }
             }
             "visibility" => style.hidden = matches!(value, "hidden" | "collapse"),
@@ -815,7 +896,30 @@ impl Draft {
                 style.underline = parent.underline || self.own_lines[0];
                 style.overline = parent.overline || self.own_lines[1];
                 style.line_through = parent.line_through || self.own_lines[2];
+                let text = style.text_mut();
+                text.line_kind = words
+                    .iter()
+                    .find_map(|word| line_kind(word))
+                    .unwrap_or(LineKind::Solid);
+                text.line_width = words.iter().find_map(|word| line_width(word, units));
                 self.line_color = words.into_iter().find_map(Color::parse);
+            }
+            "text-decoration-style" => {
+                style.text_mut().line_kind = line_kind(value).unwrap_or(LineKind::Solid);
+            }
+            "text-decoration-thickness" => style.text_mut().line_width = line_width(value, units),
+            "text-underline-offset" => {
+                let offset = length(value, units).and_then(|size| size.resolve(units.em));
+                style.text_mut().line_offset = offset;
+            }
+            "text-shadow" => {
+                // The colour may still change, but then the shadow usually has its own.
+                if let Some(found) = shadows(value, units, style.color) {
+                    style.text_mut().shadows = found;
+                }
+            }
+            "-webkit-text-fill-color" => {
+                style.text_mut().fill = Color::parse(value);
             }
             "text-decoration-color" => self.line_color = Color::parse(value),
             "lang" => style.lang = Lang::parse(value),
@@ -1063,7 +1167,7 @@ impl Draft {
         let style = &mut self.style;
         let visible = |word: &str| match word {
             "none" | "hidden" => Some(false),
-            _ => LINES.contains(&word).then_some(true),
+            _ => LineKind::parse(word).map(|_| true),
         };
         let color = |word: &str| match word {
             "currentcolor" => Some(None),
@@ -1072,12 +1176,18 @@ impl Draft {
         match name {
             "border" => {
                 let (line, width, color) = border_line(value, units);
-                self.lines = Edges::all(line);
+                self.lines = Edges::all(line.is_some());
+                self.kinds = Edges::all(line.unwrap_or(LineKind::Solid));
                 style.border = Edges::all(width);
                 style.border_color = Edges::all(color);
             }
             "border-width" => box_sides(&mut style.border, value, |word| border(word, units)),
-            "border-style" => box_sides(&mut self.lines, value, visible),
+            "border-style" => {
+                box_sides(&mut self.lines, value, visible);
+                box_sides(&mut self.kinds, value, |word| {
+                    Some(LineKind::parse(word).unwrap_or(LineKind::Solid))
+                });
+            }
             "border-color" => box_sides(&mut style.border_color, value, color),
             _ => {
                 let mut parts = name.split('-').skip(1);
@@ -1087,11 +1197,15 @@ impl Draft {
                 }
                 match kind {
                     Some("width") => set(style.border.side(side), border(value, units)),
-                    Some("style") => set(self.lines.side(side), visible(value)),
+                    Some("style") => {
+                        set(self.lines.side(side), visible(value));
+                        set(self.kinds.side(side), LineKind::parse(value));
+                    }
                     Some("color") => set(style.border_color.side(side), color(value)),
                     _ => {
                         let (line, width, color) = border_line(value, units);
-                        set(self.lines.side(side), Some(line));
+                        set(self.lines.side(side), Some(line.is_some()));
+                        set(self.kinds.side(side), line);
                         set(style.border.side(side), Some(width));
                         set(style.border_color.side(side), Some(color));
                     }
@@ -1251,6 +1365,22 @@ impl Draft {
 }
 
 impl Style {
+    /// Letters that only show the picture behind them get one of its colours instead.
+    fn color_letters(&mut self) {
+        let is_cut = |layer: &&decor::Layer| layer.clip == decor::Area::Text;
+        let layer = self.decor().layers.iter().find(is_cut);
+        let color = match layer.map(|layer| &layer.picture) {
+            Some(decor::Picture::Gradient(gradient)) => gradient.middle(),
+            _ if self.decor().color_clip == decor::Area::Text => self.background,
+            _ => return,
+        };
+        if self.text().fill.is_some_and(|fill| fill.a == 0) {
+            self.text_mut().fill = Some(color);
+        } else if self.color.a == 0 {
+            self.color = color;
+        }
+    }
+
     fn set_line_height(&mut self, value: &str, units: Units) {
         if value == "normal" {
             self.line_height = LineHeight::Normal;
@@ -1388,20 +1518,29 @@ fn border(text: &str, units: Units) -> Option<f32> {
     }
 }
 
-/// Border styles that draw something. They all look solid for now.
-const LINES: [&str; 8] = [
-    "solid", "dashed", "dotted", "double", "inset", "outset", "groove", "ridge",
-];
-
-/// `border: 1px solid red`: whether it is visible, the width, and the colour.
-fn border_line(text: &str, units: Units) -> (bool, f32, Option<Color>) {
+/// `border: 1px solid red`: the kind of a visible line, the width, and the colour.
+fn border_line(text: &str, units: Units) -> (Option<LineKind>, f32, Option<Color>) {
     let words = words(text);
     let width = words.iter().find_map(|word| border(word, units));
     (
-        words.iter().any(|word| LINES.contains(word)),
+        words.iter().find_map(|word| LineKind::parse(word)),
         width.unwrap_or(3.0),
         words.iter().find_map(|word| Color::parse(word)),
     )
+}
+
+/// The style of a line through text.
+fn line_kind(text: &str) -> Option<LineKind> {
+    match text {
+        "wavy" => Some(LineKind::Wavy),
+        "solid" | "double" | "dotted" | "dashed" => LineKind::parse(text),
+        _ => None,
+    }
+}
+
+fn line_width(text: &str, units: Units) -> Option<f32> {
+    let px = length(text, units)?.resolve(units.em)?;
+    Some(px.clamp(0.0, 1000.0))
 }
 
 fn gap(text: &str, units: Units) -> Option<Size> {

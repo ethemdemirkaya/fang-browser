@@ -20,9 +20,16 @@ pub struct Styles {
     generated: HashMap<(NodeId, bool), (u32, Box<str>)>,
     /// Parts of selectors that ask for a [`State`].
     changing: Vec<Compound>,
+    /// The element whose background covers the whole window, as it was before.
+    canvas: Option<Style>,
 }
 
 impl Styles {
+    /// What lies behind the whole page. The element that it comes from does not have it.
+    pub fn canvas(&self) -> Option<&Style> {
+        self.canvas.as_ref()
+    }
+
     /// Style of an element. Text nodes get the style of their parent.
     pub fn get(&self, id: NodeId) -> &Style {
         &self.list[self.index[id.index()] as usize]
@@ -190,7 +197,7 @@ impl<'a> Cascade<'a> {
         } else {
             Some(Rc::new(Vars::extend(inherited.clone(), own)))
         };
-        let mut draft = Draft::new(parent);
+        let mut draft = Draft::new(parent, self.units);
         // "em" depends on the font size, and sides such as "inline-start" on the direction.
         for first in [true, false] {
             for d in ordered() {
@@ -263,7 +270,8 @@ impl<'a> Cascade<'a> {
             .chain(&inline)
             .collect();
         let (draft, vars) = self.draft(&all, parent);
-        let style = self.store(draft.finish(), vars, parent);
+        let style = draft.finish(&self.list[parent as usize]);
+        let style = self.store(style, vars, parent);
         if reusable {
             self.known.insert(inputs, style);
         }
@@ -290,7 +298,7 @@ impl<'a> Cascade<'a> {
             return None;
         };
         let text = content(value, element)?;
-        let style = draft.finish();
+        let style = draft.finish(&self.list[parent as usize]);
         if style.display == Display::None {
             return None;
         }
@@ -451,8 +459,23 @@ pub fn compute_with(
             }
         }
     }
+    let mut canvas = None;
+    for id in ["html", "body"]
+        .into_iter()
+        .filter_map(|name| doc.find(name))
+    {
+        let style = &cascade.list[index[id.index()] as usize];
+        if style.background.a > 0 || !style.decor().layers.is_empty() {
+            let rest = style.without_background();
+            canvas = Some(style.clone());
+            index[id.index()] = cascade.list.len() as u32;
+            cascade.list.push(rest);
+            break;
+        }
+    }
     cascade.list.shrink_to_fit();
     Styles {
+        canvas,
         index,
         list: cascade.list,
         generated,
@@ -717,5 +740,39 @@ mod tests {
             let found = style("<p>x", css, "p");
             assert!(found.opacity.is_finite());
         }
+    }
+    #[test]
+    fn the_whole_page_takes_the_background_of_html_or_body() {
+        let canvas = |css| styles("<body><p>x", css);
+        let color = |styles: &Styles| styles.canvas().map(|style| style.background);
+        let red = Color::rgb(0xff0000);
+        let (doc, found) = canvas("body{background:red; margin:3px}");
+        assert_eq!(color(&found), Some(red));
+        let body = found.get(doc.find("body").unwrap());
+        assert_eq!(body.background, Color::TRANSPARENT);
+        assert_eq!(body.margin.top, Size::Px(3.0));
+        let (doc, found) = canvas("html{background:red} body{background:blue}");
+        assert_eq!(color(&found), Some(red));
+        let body = found.get(doc.find("body").unwrap());
+        assert_eq!(body.background, Color::rgb(0xff));
+        assert_eq!(color(&canvas("p{background:red}").1), None);
+    }
+
+    #[test]
+    fn items_of_flex_and_grid_boxes_are_blocks() {
+        let display = |css| style("<div><span>x", css, "span").display;
+        assert_eq!(display("div{display:flex}"), Display::Block);
+        assert_eq!(
+            display("div{display:grid} span{display:inline-flex}"),
+            Display::Flex
+        );
+        assert_eq!(display("span{display:inline}"), Display::Inline);
+    }
+
+    #[test]
+    fn the_last_layer_brings_the_color() {
+        let found = style("<p>x", "p{background:url(a.png) no-repeat, lime}", "p");
+        assert_eq!(found.background, Color::rgb(0xff00));
+        assert_eq!(found.decor().layers.len(), 1);
     }
 }
