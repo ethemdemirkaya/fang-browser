@@ -10,7 +10,7 @@ use crate::fonts::finder;
 use crate::forms::Deed;
 use crate::page::MAX_FILES;
 use crate::select;
-use crate::stage::{Out, Stage, viewport};
+use crate::stage::{Cookies, Out, Stage, viewport};
 use crate::strings::{language, strings};
 use crate::zone;
 use data_url::DataUrl;
@@ -109,8 +109,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
             _ => String::new(),
         }
     };
-    let ask_cookies: Rc<RefCell<dyn FnMut(Option<&str>) -> String>> =
-        Rc::new(RefCell::new(move |new: Option<&str>| ask_cookies(new)));
+    let ask_cookies: Cookies = Rc::new(RefCell::new(ask_cookies));
     let mut page = Renderer {
         fonts: Fonts::asking(finder(to.clone(), fonts)),
         cookies: ask_cookies,
@@ -167,7 +166,7 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
 struct Renderer<W> {
     to: Arc<Mutex<W>>,
     fonts: Fonts,
-    cookies: Rc<RefCell<dyn FnMut(Option<&str>) -> String>>,
+    cookies: Cookies,
     /// The page. `None` before the first message, and while scripts have it.
     stage: Option<Box<Stage>>,
     scripts: Scripts,
@@ -257,7 +256,6 @@ impl<W: Write> Renderer<W> {
                 self.heard = Some(look);
                 let content = Content::new(url, kind, viewport(&look));
                 let ask = self.cookies.clone();
-                let ask = Box::new(move |new: Option<&str>| (*ask.borrow_mut())(new));
                 let mut stage = Stage::new(content, self.fonts.clone(), look, ask);
                 stage.from = from;
                 if log {

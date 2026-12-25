@@ -13,6 +13,8 @@ use fang_sandbox::message::{FromPage, Look, MAX_COOKIE, MAX_LOG, MAX_URL, Wanted
 use fang_script::{Page, Rect, Rules, Touch, Wish};
 use fang_text::Fonts;
 use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Lines for developers that one page may write.
@@ -28,7 +30,8 @@ pub enum Out {
 }
 
 /// Asks the browser process for the cookies of the page, or changes one.
-pub type Cookies = Box<dyn FnMut(Option<&str>) -> String>;
+pub type AskCookies = dyn FnMut(Option<&str>) -> String;
+pub type Cookies = Rc<RefCell<AskCookies>>;
 
 pub struct Stage {
     pub content: Content,
@@ -348,14 +351,14 @@ impl Page for Stage {
         let known = self.cookies.take();
         let (text, at) = known
             .filter(|(_, at)| at.elapsed() < COOKIE_TIME)
-            .unwrap_or_else(|| ((self.ask_cookies)(None), Instant::now()));
+            .unwrap_or_else(|| (self.ask_cookies.borrow_mut()(None), Instant::now()));
         self.cookies = Some((text.clone(), at));
         text
     }
 
     fn set_cookie(&mut self, text: &str) {
         if text.len() <= MAX_COOKIE {
-            (self.ask_cookies)(Some(text));
+            self.ask_cookies.borrow_mut()(Some(text));
             self.cookies = None;
         }
     }
