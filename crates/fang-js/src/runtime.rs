@@ -467,6 +467,27 @@ impl Vm {
         Some(crate::builtins::typed::detach(self, o))
     }
 
+    /// A new `ArrayBuffer` with these bytes.
+    pub fn new_buffer(&mut self, bytes: Vec<u8>) -> Res<ObjId> {
+        crate::builtins::typed::with_bytes(self, bytes)
+    }
+
+    /// What is in an `ArrayBuffer`, or in the part of it that a view shows.
+    pub fn bytes(&self, v: Value) -> Option<&[u8]> {
+        crate::builtins::typed::bytes(self, v.as_obj()?)
+    }
+
+    /// A string as UTF-8, where lone halves of signs are allowed in the same form.
+    pub fn string_bytes(&mut self, s: StrId) -> Vec<u8> {
+        crate::string::to_wtf8(self.heap.flat(s))
+    }
+
+    /// The string for the bytes of `string_bytes`. Others give a strange one.
+    pub fn string_from(&mut self, bytes: &[u8]) -> Value {
+        let s = self.heap.string(crate::string::from_wtf8(bytes));
+        self.hold(Value::str(s))
+    }
+
     /// Makes an object look like `undefined` to `typeof`, `==` and conditions. The web needs
     /// this for `document.all`.
     pub fn look_undefined(&mut self, o: ObjId) {

@@ -215,17 +215,48 @@ pub(crate) fn owns(vm: &Vm, key: Key) -> bool {
 
 /// Memory of a page for buffers has the same limit as everything else.
 pub(crate) fn new_buffer(vm: &mut Vm, proto: ObjId, n: usize, max: Option<usize>) -> Res<ObjId> {
+    check_size(vm, n)?;
+    Ok(add_buffer(vm, proto, vec![0; n], max))
+}
+
+fn check_size(vm: &mut Vm, n: usize) -> Res<()> {
     if n.saturating_add(vm.heap.bytes) > vm.limits.memory {
         return vm.range_error("the buffer is too big");
     }
-    vm.tick(n / 1024)?;
-    vm.heap.bytes += n;
+    vm.tick(n / 1024)
+}
+
+fn add_buffer(vm: &mut Vm, proto: ObjId, bytes: Vec<u8>, max: Option<usize>) -> ObjId {
+    vm.heap.bytes += bytes.len();
     let d = BufferData {
-        bytes: vec![0; n],
+        bytes,
         max,
         detached: false,
     };
-    Ok(vm.object_of(proto, Kind::Buffer(Box::new(d))))
+    vm.object_of(proto, Kind::Buffer(Box::new(d)))
+}
+
+/// A buffer for the host.
+pub(crate) fn with_bytes(vm: &mut Vm, bytes: Vec<u8>) -> Res<ObjId> {
+    check_size(vm, bytes.len())?;
+    Ok(add_buffer(vm, vm.intr.buffer_proto, bytes, None))
+}
+
+/// The bytes that a buffer or view shows. `None` for other objects.
+pub(crate) fn bytes(vm: &Vm, o: ObjId) -> Option<&[u8]> {
+    match &vm.heap.obj(o).kind {
+        Kind::Buffer(b) => Some(&b.bytes),
+        Kind::Typed(v) | Kind::DataView(v) => {
+            let size = match vm.heap.obj(o).kind {
+                Kind::DataView(_) => 1,
+                _ => v.kind.size(),
+            };
+            let from = v.offset;
+            let length = length(vm, o).unwrap_or(0) * size;
+            buffer(vm, v.buffer).bytes.get(from..from + length)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) const BUFFER: NativeDef = ctor("ArrayBuffer", 1, |vm, a| {
