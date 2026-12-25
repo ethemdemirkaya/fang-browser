@@ -2,7 +2,7 @@
 
 use crate::decor::close_count;
 use crate::flow::{Elem, Flow, Mark, across, align, ends, fade, fill_count, font, margins, sides};
-use crate::{Item, Paint, Rect, Shape};
+use crate::{End, Item, Paint, Rect, Shape};
 use fang_css::{Color, Display, LineKind, Overflow, OverflowWrap, Style, VerticalAlign};
 use fang_dom::NodeId;
 use fang_text::{Font, bidi, lines};
@@ -109,6 +109,11 @@ impl Line<'_> {
 
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    fn ends_with_space(&self) -> bool {
+        let last = self.pieces.last().map(|piece| &piece.part);
+        self.space.is_some() || matches!(last, Some(Part::Space))
     }
 }
 
@@ -405,14 +410,14 @@ impl<'a> Flow<'a> {
         let font = leveled(style, self.level_at(word).0);
         let line = &self.cx.line;
         if !line.is_empty() && line.cut == line.pieces.len() {
-            self.end_line();
+            self.full_line();
         }
         let (mut start, mut at, mut width) = (0, 0, 0.0);
         for (end, advance) in self.fonts.clusters(font, word) {
             let used = self.cx.line.width + width;
             if used > 0.0 && used + advance > self.line_space().1 + SLACK {
                 self.leveled(&word[start..at], style);
-                self.end_line();
+                self.full_line();
                 (start, width) = (at, 0.0);
             }
             width += advance;
@@ -505,9 +510,30 @@ impl<'a> Flow<'a> {
         next.open = open;
         line.hyphen = matches!(line.pieces.last(), Some(Piece { part: Part::Text(text), .. })
             if text.ends_with(SOFT_HYPHEN));
+        let space = line.ends_with_space();
+        let start = self.page.items.len();
         self.finish_line();
+        self.note_end(start, space);
         self.place_late_floats();
         self.cx.line = next;
+    }
+
+    /// Ends a line whose text goes on in the next one.
+    fn full_line(&mut self) {
+        let (start, space) = (self.page.items.len(), self.cx.line.ends_with_space());
+        self.end_line();
+        self.note_end(start, space);
+    }
+
+    /// Notes on the last text of a full line how the text goes on. `start` is its first item.
+    fn note_end(&mut self, start: usize, space: bool) {
+        let mut texts = self.page.items[start..].iter_mut().rev();
+        if let Some(end) = texts.find_map(|item| match item {
+            Item::Text { end, .. } => Some(end),
+            _ => None,
+        }) {
+            *end = if space { End::Space } else { End::Nothing };
+        }
     }
 
     /// Finishes the current line, if there is one.
@@ -777,6 +803,7 @@ impl<'a> Flow<'a> {
                     text: text.as_str().into(),
                     font,
                     color: Color::BLACK,
+                    end: End::Line,
                 };
                 let clip = item.bounds().grow(1.5 * shadow.blur);
                 if let Item::Text {
@@ -801,6 +828,7 @@ impl<'a> Flow<'a> {
                 text: text.into(),
                 font,
                 color: fade(look.fill.unwrap_or(style.color), style.opacity),
+                end: End::Line,
             });
         }
     }

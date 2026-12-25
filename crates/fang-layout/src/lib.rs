@@ -26,7 +26,7 @@ use fang_css::{Color, Style, Styles, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_text::Fonts;
 pub use flow::font;
-pub use item::{Effect, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
+pub use item::{Effect, End, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {

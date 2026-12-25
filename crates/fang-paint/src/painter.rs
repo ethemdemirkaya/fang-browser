@@ -151,6 +151,7 @@ impl<'a> Painter<'a> {
                     text,
                     font,
                     color,
+                    ..
                 } => {
                     let (x, y) = view.at(*x, *baseline);
                     let font = font.scaled(view.scale);

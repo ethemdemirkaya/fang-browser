@@ -6,6 +6,18 @@ use fang_dom::NodeId;
 use fang_text::Font;
 use std::sync::Arc;
 
+/// What stands between a text and the next line, for copying.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    /// A new line begins there, or the next text is on the same line.
+    #[default]
+    Line,
+    /// The line was full. There was a space.
+    Space,
+    /// The line was full in the middle of a word.
+    Nothing,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Fill {
@@ -18,6 +30,7 @@ pub enum Item {
         text: Box<str>,
         font: Font,
         color: Color,
+        end: End,
     },
     /// A picture, stretched to `rect`, or a control. Only the part inside `clip` is visible.
     Image {

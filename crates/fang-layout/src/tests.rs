@@ -51,6 +51,29 @@ fn collapses_spaces_and_wraps() {
 }
 
 #[test]
+fn notes_how_full_lines_end() {
+    let ends = |html: &str| -> Vec<End> {
+        let found = page(html, "p{width:60px}");
+        let ends = found.items.iter().filter_map(|item| match item {
+            Item::Text { end, .. } => Some(*end),
+            _ => None,
+        });
+        ends.collect()
+    };
+    let (line, space, nothing) = (End::Line, End::Space, End::Nothing);
+    assert_eq!(ends("<p>aaaaaaa bbbbbbb"), [space, line]);
+    assert_eq!(ends("<p>aaaaaaa <b>bbbbbbb</b>"), [space, line]);
+    assert_eq!(ends("<p>aaaaaaa<br>bbbbbbb"), [line, line]);
+    assert_eq!(ends("<p>aaaaaaa-bbbbbbb"), [nothing, line]);
+    assert_eq!(ends("<p>aaa&shy;aaaa&shy;bbbbbbb"), [nothing, line]);
+    assert_eq!(
+        ends("<p style='overflow-wrap:anywhere'>aa aaaaaaaaaaaaaa"),
+        [space, nothing, line]
+    );
+    assert_eq!(ends("<p>aa<p>bb"), [line, line]);
+}
+
+#[test]
 fn collapses_margins() {
     let css = "div{background:red} p{margin:20px 0; line-height:10px}";
     let found = page("<div><p>a</p><p>b</p></div>", css);

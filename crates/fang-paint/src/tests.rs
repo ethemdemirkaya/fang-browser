@@ -225,6 +225,7 @@ fn clips_everything_outside() {
         text: "Wğ".into(),
         font: Font::new(Family::Sans, 30.0),
         color: Color::BLACK,
+        end: fang_layout::End::Line,
     };
     let huge = 1e30;
     render(
