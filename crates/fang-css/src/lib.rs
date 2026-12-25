@@ -2,6 +2,7 @@
 
 mod cascade;
 mod color;
+mod computed;
 mod decor;
 mod font;
 mod gradient;
@@ -16,6 +17,7 @@ mod value;
 mod vars;
 
 pub use cascade::{Styles, compute, compute_with};
+pub use computed::computed;
 pub use decor::{
     Area as BoxArea, Decor, Filter, Fit, Layer, LayerSize, LineKind, Picture, Repeat, Shadow, Step,
 };
