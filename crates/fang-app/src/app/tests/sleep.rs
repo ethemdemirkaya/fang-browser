@@ -57,6 +57,8 @@ impl Browser {
 
 #[test]
 fn hidden_tabs_sleep_and_wake_at_the_same_place() {
+    // Another test clears the cache.
+    let _guard = SHARED.lock();
     let (dir, (site, loads)) = (TempDir::new(), noted());
     let mut browser = Browser::with_tabs(&dir, &site, &["/first"]);
     browser.go(&format!("{site}/kept"));
