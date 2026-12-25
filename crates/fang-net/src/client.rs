@@ -29,7 +29,8 @@ const MAX_CERTIFICATES: usize = 64;
 const MAX_EARLY: usize = 3;
 /// A server that takes longer than this is asked again by the real request.
 const EARLY_TIMEOUT: Duration = Duration::from_secs(8);
-const USER_AGENT: &str = concat!("Fang/", env!("CARGO_PKG_VERSION"));
+/// How the browser calls itself.
+pub const USER_AGENT: &str = concat!("Fang/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
 pub struct Response {
@@ -45,6 +46,12 @@ pub struct Response {
 impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
         http::header(&self.headers, name)
+    }
+
+    /// Whether the server lets pages of another origin read this, if they asked without cookies.
+    pub fn is_shared_with(&self, page: &Url) -> bool {
+        let shared = self.header("access-control-allow-origin").map(str::trim);
+        shared.is_some_and(|shared| shared == "*" || shared == origin(page))
     }
 }
 
@@ -699,7 +706,13 @@ impl Hop<'_> {
     fn origin(&self) -> Option<String> {
         let request = &self.request;
         let from = request.initiator.as_ref()?;
-        let cross_fetch = request.kind == Kind::Fetch && !same_origin(from, &request.url);
+        // Scripts without cookies are asked for in the same way, see `Response::is_shared_with`.
+        let asks = match request.kind {
+            Kind::Fetch => true,
+            Kind::Script => !request.credentials,
+            _ => false,
+        };
+        let cross_fetch = asks && !same_origin(from, &request.url);
         if request.is_safe() && !cross_fetch {
             return None;
         }

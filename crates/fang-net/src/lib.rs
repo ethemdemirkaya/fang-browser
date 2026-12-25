@@ -20,7 +20,7 @@ mod tests;
 
 pub use cache::CacheMode;
 pub use certificate::Certificate;
-pub use client::{Client, Config, Guard, Partial, Receiver, Response, Verdict};
+pub use client::{Client, Config, Guard, Partial, Receiver, Response, USER_AGENT, Verdict};
 pub use cookie::{Cookie, CookieJar, CookiePolicy, SameSite};
 pub use error::{CertificateProblem, Error, Result};
 pub use hsts::{Hsts, SecureHost};

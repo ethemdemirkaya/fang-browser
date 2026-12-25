@@ -206,7 +206,7 @@ impl Request {
     }
 
     /// `strict-origin-when-cross-origin`, the default of the web.
-    pub(crate) fn referer(&self) -> Option<String> {
+    pub fn referer(&self) -> Option<String> {
         let mut from = self.referrer.clone()?;
         if !matches!(from.scheme(), "http" | "https")
             || (from.scheme() == "https" && self.url.scheme() == "http")
