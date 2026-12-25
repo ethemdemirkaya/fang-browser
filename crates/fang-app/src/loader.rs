@@ -731,7 +731,7 @@ mod tests {
                     cancel: &Cancel::default(),
                     log: &log,
                 };
-                loader.page(visit, &mut |_| {}).unwrap();
+                loader.page(visit, &mut Nobody).unwrap();
             }
             // The other window writes the file to its cache, this one keeps it in memory.
             let found = traces(&[dir.path()], since, &["-84"]);

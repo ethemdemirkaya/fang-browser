@@ -251,6 +251,7 @@ fn searches_only_after_a_click() {
     browser.app.engines = fang_store::Engines {
         list: fang_store::BUILT_IN_ENGINES.to_vec(),
         chosen: 2,
+        ..browser.app.engines.clone()
     };
     browser.right_click(20.0, 5);
     let label = text.search_picture.replace("{}", "Google");
