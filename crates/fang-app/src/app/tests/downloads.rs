@@ -149,6 +149,9 @@ fn a_download_does_not_need_its_tab() {
     browser.go(&format!("{site}/other"));
     browser.go(&file);
     browser.until(|info| info.received == 4);
+    // So few bytes are no news for the window, so it is told here.
+    let id = browser.app.download_infos()[0].0;
+    browser.app.event(Event::Download(News::Changed(id)));
     let view = browser.app.downloads_view().unwrap();
     assert_eq!(view.progress, Some(0.5));
     browser.picture("downloads-running.png");

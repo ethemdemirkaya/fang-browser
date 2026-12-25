@@ -132,6 +132,12 @@ fn logs_in() {
     assert_eq!(sent_posts(&log), 1);
     browser.close();
     assert_nothing_kept(&dir, "parolam");
+    log_out(&site);
+}
+
+/// Takes back the cookie of "/login", which other tests would count.
+fn log_out(site: &str) {
+    Loader::shared().forget_cookies(&Url::parse(site).unwrap());
 }
 
 fn sent_posts(log: &Log) -> usize {
@@ -361,6 +367,7 @@ fn other_sites_get_no_strict_cookies() {
     assert_eq!((&*pay.method, &*pay.path), ("POST", "/pay"));
     assert_eq!(pay.cookie, "");
     assert_eq!(pay.origin, evil.replace("127.0.0.1", "localhost"));
+    log_out(&bank);
 }
 
 #[test]

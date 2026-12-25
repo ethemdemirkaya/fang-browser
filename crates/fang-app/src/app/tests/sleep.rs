@@ -171,6 +171,7 @@ fn some_tabs_stay_awake() {
 
 #[test]
 fn chosen_sites_stay_awake() {
+    let _guard = SHARED.lock();
     let text = strings();
     let (dir, (site, _)) = (TempDir::new(), noted());
     let mut browser = Browser::with_tabs(&dir, &site, &["/a", "/b"]);
