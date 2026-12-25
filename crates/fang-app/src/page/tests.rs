@@ -725,7 +725,7 @@ fn title(test: &mut Test, title: &str) {
 fn runs_scripts_in_their_order() {
     let page = "<title>a</title><script>document.title += 'b'</script>\
                 <script src=1.js></script><script>document.title += 'd'</script>\
-                <noscript><p style=height:5000px></noscript>";
+                <noscript style=display:block;height:5000px>no</noscript>";
     let mut test = Test::new(
         thread,
         served(&[

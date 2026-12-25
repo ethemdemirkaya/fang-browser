@@ -254,7 +254,8 @@ impl<W: Write> Renderer<W> {
             } => {
                 let url = Url::parse(&url).map_err(io::Error::other)?;
                 self.heard = Some(look);
-                let content = Content::new(url, kind, viewport(&look));
+                let mut content = Content::new(url, kind, viewport(&look));
+                content.has_scripts = scripts;
                 let ask = self.cookies.clone();
                 let mut stage = Stage::new(content, self.fonts.clone(), look, ask);
                 stage.from = from;

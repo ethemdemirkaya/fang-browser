@@ -64,6 +64,8 @@ pub struct Content {
     parsed: Option<(Viewport, Vec<Stylesheet>)>,
     /// The style sheet that hides empty ad places.
     hiding: String,
+    /// Scripts may run, even if there are none.
+    pub has_scripts: bool,
     /// What scripts have made of `<style>` elements.
     pub rules: Rules,
     /// Names in the document that were sent, as hashes, and whether there may be more.
@@ -161,6 +163,9 @@ struct Sheet {
     media: String,
 }
 
+/// With scripts, this element is only for others.
+const NO_NOSCRIPT: &str = "noscript { display: none !important }";
+
 #[derive(PartialEq)]
 enum Source {
     /// A `<style>`, with a hash of its text.
@@ -214,6 +219,7 @@ impl Content {
             links: HashMap::new(),
             parsed: None,
             hiding: String::new(),
+            has_scripts: false,
             rules: Rules::new(),
             named: HashSet::new(),
             has_names: false,
@@ -535,6 +541,9 @@ impl Content {
             let sheet = Stylesheet::parse_from(&css, viewport, &join);
             rules.extend(faces(&sheet, base));
             sheets.push(sheet);
+        }
+        if self.has_scripts {
+            sheets.push(Stylesheet::parse(NO_NOSCRIPT, viewport));
         }
         sheets.push(Stylesheet::parse(&self.hiding, viewport));
         if self.web_fonts.rules() != rules {
