@@ -1,3 +1,4 @@
+use crate::decor::url;
 use crate::font::{FontFace, add_face};
 use crate::selector::Selector;
 use crate::value::{Size, Units, Viewport, length};
@@ -6,20 +7,35 @@ use std::rc::Rc;
 /// Properties we understand, sorted for binary search. Everything else is dropped while
 /// parsing to save memory.
 const PROPERTIES: &[&str] = &[
+    "-webkit-text-fill-color",
     "align-content",
     "align-items",
     "align-self",
     "appearance",
     "aspect-ratio",
+    "backface-visibility",
     "background",
+    "background-attachment",
+    "background-clip",
     "background-color",
+    "background-image",
+    "background-origin",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+    "background-repeat",
+    "background-size",
     "border",
     "border-bottom",
     "border-bottom-color",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
     "border-bottom-style",
     "border-bottom-width",
     "border-collapse",
     "border-color",
+    "border-end-end-radius",
+    "border-end-start-radius",
     "border-inline-end",
     "border-inline-end-color",
     "border-inline-end-style",
@@ -32,18 +48,24 @@ const PROPERTIES: &[&str] = &[
     "border-left-color",
     "border-left-style",
     "border-left-width",
+    "border-radius",
     "border-right",
     "border-right-color",
     "border-right-style",
     "border-right-width",
     "border-spacing",
+    "border-start-end-radius",
+    "border-start-start-radius",
     "border-style",
     "border-top",
     "border-top-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
     "border-top-style",
     "border-top-width",
     "border-width",
     "bottom",
+    "box-shadow",
     "box-sizing",
     "caption-side",
     "clear",
@@ -52,6 +74,7 @@ const PROPERTIES: &[&str] = &[
     "content",
     "direction",
     "display",
+    "filter",
     "flex",
     "flex-basis",
     "flex-direction",
@@ -104,11 +127,19 @@ const PROPERTIES: &[&str] = &[
     "margin-left",
     "margin-right",
     "margin-top",
+    "mask",
+    "mask-clip",
     "mask-image",
+    "mask-origin",
+    "mask-position",
+    "mask-repeat",
+    "mask-size",
     "max-height",
     "max-width",
     "min-height",
     "min-width",
+    "object-fit",
+    "object-position",
     "opacity",
     "order",
     "outline",
@@ -132,16 +163,25 @@ const PROPERTIES: &[&str] = &[
     "place-self",
     "position",
     "right",
+    "rotate",
     "row-gap",
+    "scale",
     "table-layout",
     "text-align",
     "text-decoration",
     "text-decoration-color",
     "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-thickness",
     "text-indent",
     "text-overflow",
+    "text-shadow",
     "text-transform",
+    "text-underline-offset",
     "top",
+    "transform",
+    "transform-origin",
+    "translate",
     "unicode-bidi",
     "vertical-align",
     "visibility",
@@ -156,8 +196,51 @@ const PROPERTIES: &[&str] = &[
 /// the block axis are fixed.
 const ALIASES: &[(&str, &str)] = &[
     ("-moz-appearance", "appearance"),
+    ("-moz-border-radius", "border-radius"),
+    ("-moz-box-shadow", "box-shadow"),
+    ("-moz-box-sizing", "box-sizing"),
+    ("-moz-transform", "transform"),
+    ("-ms-transform", "transform"),
+    ("-webkit-align-content", "align-content"),
+    ("-webkit-align-items", "align-items"),
+    ("-webkit-align-self", "align-self"),
     ("-webkit-appearance", "appearance"),
+    ("-webkit-backface-visibility", "backface-visibility"),
+    ("-webkit-background-clip", "background-clip"),
+    ("-webkit-background-origin", "background-origin"),
+    ("-webkit-background-size", "background-size"),
+    (
+        "-webkit-border-bottom-left-radius",
+        "border-bottom-left-radius",
+    ),
+    (
+        "-webkit-border-bottom-right-radius",
+        "border-bottom-right-radius",
+    ),
+    ("-webkit-border-radius", "border-radius"),
+    ("-webkit-border-top-left-radius", "border-top-left-radius"),
+    ("-webkit-border-top-right-radius", "border-top-right-radius"),
+    ("-webkit-box-shadow", "box-shadow"),
+    ("-webkit-box-sizing", "box-sizing"),
+    ("-webkit-filter", "filter"),
+    ("-webkit-flex", "flex"),
+    ("-webkit-flex-basis", "flex-basis"),
+    ("-webkit-flex-direction", "flex-direction"),
+    ("-webkit-flex-flow", "flex-flow"),
+    ("-webkit-flex-grow", "flex-grow"),
+    ("-webkit-flex-shrink", "flex-shrink"),
+    ("-webkit-flex-wrap", "flex-wrap"),
+    ("-webkit-justify-content", "justify-content"),
+    ("-webkit-mask", "mask"),
+    ("-webkit-mask-clip", "mask-clip"),
     ("-webkit-mask-image", "mask-image"),
+    ("-webkit-mask-origin", "mask-origin"),
+    ("-webkit-mask-position", "mask-position"),
+    ("-webkit-mask-repeat", "mask-repeat"),
+    ("-webkit-mask-size", "mask-size"),
+    ("-webkit-order", "order"),
+    ("-webkit-transform", "transform"),
+    ("-webkit-transform-origin", "transform-origin"),
     ("block-size", "height"),
     ("grid-column-gap", "column-gap"),
     ("grid-gap", "gap"),
@@ -224,9 +307,15 @@ pub struct Stylesheet {
 
 impl Stylesheet {
     pub fn parse(css: &str, viewport: Viewport) -> Self {
+        Self::parse_from(css, viewport, &|_| None)
+    }
+
+    /// Like [`Stylesheet::parse`], with a function that completes the addresses of pictures,
+    /// which are relative to the sheet.
+    pub fn parse_from(css: &str, viewport: Viewport, join: Join) -> Self {
         let css = strip_comments(css);
         let mut sheet = Self::default();
-        sheet.rules(&css, viewport, 0);
+        sheet.rules(&css, viewport, join, 0);
         sheet
     }
 
@@ -235,7 +324,7 @@ impl Stylesheet {
         &self.faces
     }
 
-    fn rules(&mut self, mut css: &str, viewport: Viewport, nesting: usize) {
+    fn rules(&mut self, mut css: &str, viewport: Viewport, join: Join, nesting: usize) {
         loop {
             css = css.trim_start();
             css = css
@@ -273,11 +362,17 @@ impl Stylesheet {
                     _ => false,
                 };
                 if applies && nesting < MAX_NESTING {
-                    self.rules(block, viewport, nesting + 1);
+                    self.rules(block, viewport, join, nesting + 1);
                 }
                 continue;
             }
-            let declarations: Rc<[Declaration]> = declarations(block).into();
+            let mut declarations = declarations(block);
+            for declaration in &mut declarations {
+                if let Some(value) = complete(&declaration.value, join) {
+                    declaration.value = value.into();
+                }
+            }
+            let declarations: Rc<[Declaration]> = declarations.into();
             if declarations.is_empty() {
                 continue;
             }
@@ -289,6 +384,34 @@ impl Stylesheet {
             }
         }
     }
+}
+
+/// Completes an address, or leaves it as it is.
+pub type Join<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// A value with complete addresses, if it has any.
+fn complete(value: &str, join: Join) -> Option<String> {
+    let start = value.find("url(")?;
+    let mut out = value[..start].to_owned();
+    let mut rest = &value[start..];
+    while let Some(start) = rest.find("url(") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = 4 + find(&rest[4..], b")");
+        let whole = &rest[..(end + 1).min(rest.len())];
+        let address = url(whole).filter(|url| !url.starts_with(['#']) && !url.contains("data:"));
+        match address.and_then(join) {
+            Some(address) => {
+                out.push_str("url(\"");
+                out.push_str(&address);
+                out.push_str("\")");
+            }
+            None => out.push_str(whole),
+        }
+        rest = &rest[whole.len()..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 pub(crate) fn declarations(block: &str) -> Vec<Declaration> {
@@ -587,5 +710,18 @@ mod tests {
             count(css);
         }
         count(&"@media screen{".repeat(10_000));
+    }
+    #[test]
+    fn completes_addresses_of_pictures() {
+        let join = |url: &str| (url != "bad").then(|| format!("https://a.test/{url}"));
+        let css = "p{background:url(x.png) red;-webkit-mask-image:url('y.svg')}";
+        let sheet = Stylesheet::parse_from(css, VIEW, &join);
+        let values: Vec<_> = sheet.rules[0]
+            .declarations
+            .iter()
+            .map(|d| &*d.value)
+            .collect();
+        assert!(values[0].contains("https://a.test/x.png") && values[0].contains("red"));
+        assert!(values[1].contains("https://a.test/y.svg"));
     }
 }
