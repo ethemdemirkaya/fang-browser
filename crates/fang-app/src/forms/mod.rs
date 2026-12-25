@@ -334,6 +334,10 @@ impl fang_layout::Images for View<'_> {
         self.pictures.size(node)
     }
 
+    fn background(&self, url: &str) -> Option<(f32, f32)> {
+        self.pictures.background(url)
+    }
+
     fn control(&self, node: NodeId, style: &Style, fonts: &Fonts) -> Option<Control> {
         let doc = self.doc;
         let own = font(style);

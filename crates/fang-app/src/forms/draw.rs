@@ -136,6 +136,10 @@ impl fang_paint::Pictures for View<'_> {
         <Pictures as fang_paint::Pictures>::get(self.pictures, node, size)
     }
 
+    fn background(&self, url: &str, size: (u32, u32)) -> Option<Arc<Image>> {
+        <Pictures as fang_paint::Pictures>::background(self.pictures, url, size)
+    }
+
     fn draw(&self, node: NodeId, place: Place, canvas: &mut Canvas) -> bool {
         let Some(kind) = kind(self.doc, node) else {
             return false;

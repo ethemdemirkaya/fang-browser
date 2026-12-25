@@ -2,13 +2,15 @@
 //! visible ones are kept as pixels.
 
 use data_url::DataUrl;
+use fang_css::Picture;
 use fang_dom::{Document, NodeId};
 use fang_forms::Kind;
 use fang_image::{Image, ImageCache, Limits};
-use fang_layout::{Images, Item, Page};
+use fang_layout::{Effect, Images, Item, Page, Paint, Rect, Tile};
 use fang_net::Url;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 pub const MAX_PICTURES: usize = 1000;
@@ -21,8 +23,15 @@ pub struct Pictures {
     urls: HashMap<NodeId, Url>,
     asked: HashSet<Url>,
     cache: RefCell<ImageCache>,
-    /// Drawn since the last call of [`Pictures::release_hidden`].
-    drawn: RefCell<HashSet<Url>>,
+    /// Hashes of the names of all that were drawn since the last call of
+    /// [`Pictures::release_hidden`].
+    drawn: RefCell<HashSet<u64>>,
+    /// What addresses in the document are relative to.
+    base: Option<Url>,
+    /// Pictures inside addresses of style sheets that were already read.
+    read: RefCell<HashSet<Box<str>>>,
+    /// How many were asked for.
+    count: usize,
 }
 
 impl Pictures {
@@ -32,6 +41,9 @@ impl Pictures {
             asked: HashSet::new(),
             cache: RefCell::new(ImageCache::new(BUDGET, Limits::default())),
             drawn: RefCell::default(),
+            base: None,
+            read: RefCell::default(),
+            count: 0,
         }
     }
 
@@ -44,6 +56,7 @@ impl Pictures {
     /// Finds the pictures again after more of the page arrived. Files stay.
     pub fn search(&mut self, doc: &Document, base: &Url) {
         self.urls.clear();
+        self.base = Some(base.clone());
         for id in doc.ids() {
             let address = doc
                 .element(id)
@@ -71,10 +84,8 @@ impl Pictures {
                 "http" | "https" => {}
                 "data" if self.asked.contains(&url) => {}
                 "data" => {
-                    let file = DataUrl::process(url.as_str()).ok();
-                    let bytes = file.and_then(|file| Some(file.decode_to_vec().ok()?.0));
                     self.asked.insert(url.clone());
-                    self.add(bytes.map(|bytes| (url.clone(), bytes)));
+                    self.add(inside(url.as_str()).map(|bytes| (url.clone(), bytes)));
                 }
                 _ => continue,
             }
@@ -87,26 +98,81 @@ impl Pictures {
 
     /// Pictures that should be downloaded now. Each one is returned only once.
     pub fn wanted(&mut self, page: &Page, scroll: f32, view: f32) -> Vec<Url> {
-        if self.urls.values().all(|url| self.asked.contains(url)) {
-            return Vec::new();
-        }
         let (top, bottom) = (scroll - view, scroll + 2.0 * view);
+        let is_far = |area: &Rect| area.y > bottom || area.y + area.height < top;
         let mut far = HashSet::new();
+        let mut wanted = Vec::new();
         for item in &page.items {
-            if let Item::Image { clip, node, .. } = item
-                && (clip.y > bottom || clip.y + clip.height < top)
-            {
-                far.insert(*node);
+            let tiles: &mut dyn Iterator<Item = &Tile> = match item {
+                Item::Image { clip, node, .. } => {
+                    if is_far(clip) {
+                        far.insert(*node);
+                    }
+                    continue;
+                }
+                Item::Shape(shape) => match &shape.paint {
+                    Paint::Picture { tile, .. } if tile.fixed || !is_far(&shape.clip) => {
+                        &mut std::iter::once(tile)
+                    }
+                    _ => continue,
+                },
+                Item::Open(group) => match &group.effect {
+                    Effect::Mix { masks, .. } => &mut masks.iter().map(|(_, tile)| tile),
+                    Effect::Round(_) => continue,
+                },
+                _ => continue,
+            };
+            for tile in tiles {
+                if let Picture::Url(address) = &tile.picture
+                    && tile.rect.is_empty()
+                    && let Some(url) = self.address(address)
+                    && matches!(url.scheme(), "http" | "https")
+                    && self.asked.insert(url.clone())
+                {
+                    wanted.push(url);
+                }
             }
         }
         // A picture without a known size is not on the page yet, so its place is unknown.
-        let mut wanted = Vec::new();
         for (node, url) in &self.urls {
             if !far.contains(node) && self.asked.insert(url.clone()) {
                 wanted.push(url.clone());
             }
         }
+        // The browser process ends pages that ask for more.
+        wanted.truncate(MAX_PICTURES - self.count);
+        self.count += wanted.len();
         wanted
+    }
+
+    /// The whole address of a picture behind a box.
+    fn address(&self, address: &str) -> Option<Url> {
+        if address.len() > MAX_DATA_URL {
+            return None;
+        }
+        self.base.as_ref()?.join(address).ok()
+    }
+
+    /// Calls `run` with the name of a picture behind a box in the cache. Pictures inside
+    /// addresses are read when they are needed for the first time.
+    fn behind<T>(
+        &self,
+        address: &str,
+        run: impl FnOnce(&mut ImageCache, &str) -> Option<T>,
+    ) -> Option<T> {
+        if !address.get(..5)?.eq_ignore_ascii_case("data:") {
+            let url = self.address(address)?;
+            return run(&mut self.cache.borrow_mut(), url.as_str());
+        }
+        let cache = &mut *self.cache.borrow_mut();
+        if address.len() <= MAX_DATA_URL
+            && cache.info(address).is_none()
+            && self.read.borrow_mut().insert(address.into())
+            && let Some(bytes) = inside(address)
+        {
+            let _ = cache.insert(address, bytes);
+        }
+        run(cache, address)
     }
 
     /// Adds downloaded files. Those that are not pictures are ignored.
@@ -136,15 +202,33 @@ impl Pictures {
     pub fn release_hidden(&self) {
         let drawn = self.drawn.take();
         let mut cache = self.cache.borrow_mut();
-        for url in &self.asked {
-            if !drawn.contains(url) {
-                cache.release(url.as_str());
+        let read = self.read.borrow();
+        let names = self.asked.iter().map(Url::as_str);
+        for name in names.chain(read.iter().map(|name| &**name)) {
+            if !drawn.contains(&hash(name)) {
+                cache.release(name);
             }
         }
     }
 }
 
+fn hash(name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The bytes of a picture inside its address.
+fn inside(address: &str) -> Option<Vec<u8>> {
+    Some(DataUrl::process(address).ok()?.decode_to_vec().ok()?.0)
+}
+
 impl Images for Pictures {
+    fn background(&self, url: &str) -> Option<(f32, f32)> {
+        let info = self.behind(url, |cache, name| cache.info(name))?;
+        Some((info.width as f32, info.height as f32))
+    }
+
     fn size(&self, node: NodeId) -> Option<(f32, f32)> {
         let info = self.cache.borrow().info(self.urls.get(&node)?.as_str())?;
         Some((info.width as f32, info.height as f32))
@@ -155,15 +239,22 @@ impl fang_paint::Pictures for Pictures {
     fn get(&self, node: NodeId, size: (u32, u32)) -> Option<Arc<Image>> {
         let url = self.urls.get(&node)?;
         let image = self.cache.borrow_mut().get(url.as_str(), size)?.ok()?;
-        self.drawn.borrow_mut().insert(url.clone());
+        self.drawn.borrow_mut().insert(hash(url.as_str()));
         Some(image)
+    }
+
+    fn background(&self, url: &str, size: (u32, u32)) -> Option<Arc<Image>> {
+        self.behind(url, |cache, name| {
+            self.drawn.borrow_mut().insert(hash(name));
+            cache.get(name, size)?.ok()
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fang_layout::Rect;
+    use fang_text::Fonts;
 
     /// One red pixel.
     const GIF: &str = "data:image/gif;base64,R0lGODdhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs=";
@@ -234,5 +325,55 @@ mod tests {
         assert_eq!(pictures.cache.borrow().used(), with_pixels);
         pictures.release_hidden();
         assert_eq!(pictures.cache.borrow().used(), with_pixels - 4);
+    }
+    #[test]
+    fn asks_for_pictures_behind_near_boxes() {
+        let doc = fang_html::parse("<div></div><i></i><p><b>");
+        let css = format!(
+            "div,p,b{{display:block; height:1000px; background:url(near.png)}} \
+             p{{background:url(//b.test/far.png)}} b{{background:url({GIF})}} \
+             i{{display:block; height:9px; background:url(file:///C:/x), url(javascript:x)}}"
+        );
+        let view = fang_css::Viewport {
+            width: 100.0,
+            height: 100.0,
+        };
+        let sheet = fang_css::Stylesheet::parse(&css, view);
+        let styles = fang_css::compute(&doc, &[sheet], view);
+        let base = Url::parse("https://a.test/b/").unwrap();
+        let mut pictures = Pictures::find(&doc, &base);
+        let page = fang_layout::layout_with_images(&doc, &styles, &Fonts::new(), view, &pictures);
+        assert_eq!(pictures.wanted(&page, 0.0, 100.0).len(), 1);
+        assert_eq!(pictures.wanted(&page, 0.0, 100.0).len(), 0);
+        assert_eq!(
+            fang_layout::Images::background(&pictures, GIF),
+            Some((1.0, 1.0))
+        );
+        assert!(fang_paint::Pictures::background(&pictures, GIF, (2, 2)).is_some());
+
+        let url = base.join("near.png").unwrap();
+        assert_eq!(
+            fang_layout::Images::background(&pictures, url.as_str()),
+            None
+        );
+        let bytes = inside(GIF).unwrap();
+        pictures.add([(url.clone(), bytes)]);
+        assert!(fang_layout::Images::background(&pictures, url.as_str()).is_some());
+    }
+
+    #[test]
+    fn one_page_cannot_ask_for_pictures_forever() {
+        let (_, mut pictures) = find("");
+        for round in 0..3 {
+            let html: String = (0..MAX_PICTURES)
+                .map(|i| format!("<img src={round}-{i}>"))
+                .collect();
+            pictures.search(
+                &fang_html::parse(&html),
+                &Url::parse("https://a.test").unwrap(),
+            );
+            let count = pictures.wanted(&page(&[]), 0.0, 100.0).len();
+            assert_eq!(count, if round == 0 { MAX_PICTURES } else { 0 });
+        }
     }
 }
