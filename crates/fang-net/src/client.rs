@@ -4,14 +4,16 @@ use crate::cache::{Cache, CacheMode};
 use crate::certificate::Certificate;
 use crate::cookie::{Context, CookieJar, CookiePolicy};
 use crate::date;
-use crate::error::{Error, Result};
+use crate::error::{Error, ProxyProblem, Result};
 use crate::h2;
 use crate::hsts::Hsts;
 use crate::http::{self, Headers, Parts, Watch};
 use crate::pool::{Connection, Key, Pool, PoolLimits, Slot, Turn};
-use crate::request::{Cancel, Kind, Request, check_url};
+use crate::request::{Kind, Request, check_url};
+use crate::resolver::Wants;
+use crate::route::{Network, Route};
 use crate::site::{Site, origin, same_origin};
-use crate::stream::{self, Deadline};
+use crate::stream::{self, Deadline, Forward, Way};
 use rustls::ClientConfig;
 use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
@@ -136,6 +138,8 @@ pub struct Config {
     pub early_time: Duration,
     /// How long to wait for an answer after [`Verdict::Try`].
     pub try_time: Duration,
+    /// Can be changed later with [`Client::set_network`].
+    pub network: Network,
 }
 
 impl Default for Config {
@@ -148,6 +152,7 @@ impl Default for Config {
             cache_dir: None,
             early_time: Duration::from_secs(10),
             try_time: Duration::from_secs(3),
+            network: Network::default(),
         }
     }
 }
@@ -159,6 +164,7 @@ pub struct Client(Arc<Inner>);
 
 struct Inner {
     pool: Pool,
+    route: Mutex<Arc<Route>>,
     guard: Option<Arc<dyn Guard>>,
     cookies: CookieJar,
     hsts: Hsts,
@@ -192,12 +198,20 @@ struct Hop<'a> {
     receiver: RefCell<&'a mut dyn Receiver>,
     /// Whether the receiver takes the body. Nothing before it was asked.
     taken: Cell<Option<bool>>,
+    /// A proxy reads the request and could answer itself.
+    through_proxy: Cell<bool>,
 }
 
 impl Client {
     pub fn new(config: Config) -> Self {
+        let route = Route::new(config.network.clone());
+        Self::with_route(config, route)
+    }
+
+    pub(crate) fn with_route(config: Config, route: Route) -> Self {
         Self(Arc::new(Inner {
             pool: Pool::new(config.pool),
+            route: Mutex::new(Arc::new(route)),
             guard: config.guard,
             cookies: CookieJar::new(config.cookies),
             hsts: Hsts::default(),
@@ -236,6 +250,7 @@ impl Client {
             was_secure: false,
             receiver: RefCell::new(receiver),
             taken: Cell::new(None),
+            through_proxy: Cell::new(false),
         };
         let mut response = self.follow(&mut hop)?;
         // Nobody was asked about a file from the cache or an answer without a body.
@@ -244,6 +259,22 @@ impl Client {
             hop.piece(&body)?;
         }
         Ok(response)
+    }
+
+    /// Changes the way to the servers. Requests that are under way still finish on the old one.
+    pub fn set_network(&self, network: Network) {
+        let mut route = self.0.route.lock().unwrap_or_else(PoisonError::into_inner);
+        if route.network == network {
+            return;
+        }
+        *route = Arc::new(route.next(network));
+        drop(route);
+        self.close_idle();
+    }
+
+    fn route(&self) -> Arc<Route> {
+        let route = self.0.route.lock();
+        route.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn cookies(&self) -> &CookieJar {
@@ -353,7 +384,8 @@ impl Client {
     /// One request and its answer, over an open connection if possible.
     fn exchange(&self, hop: &Hop, mut headers: Headers) -> Result<Parts> {
         let request = &hop.request;
-        let key = Key::new(&request.url, request.top_site());
+        let route = self.route();
+        let key = Key::new(&request.url, request.top_site(), route.number);
         let guard = self.0.guard.as_ref();
         let policy = guard.and_then(|guard| guard.cookies(request));
         if request.credentials {
@@ -362,7 +394,7 @@ impl Client {
                 headers.push(("Cookie".into(), cookies));
             }
         }
-        let parts = self.transfer(hop, &key, &headers)?;
+        let parts = self.transfer(hop, &route, &key, &headers)?;
         if request.credentials {
             let context = Context::of(request, hop.cross_site, policy);
             let mut refused = false;
@@ -377,7 +409,13 @@ impl Client {
     }
 
     /// Chooses a connection, and repeats the request if that cannot do any harm.
-    fn transfer(&self, hop: &Hop, key: &Key, headers: &Headers) -> Result<Parts> {
+    fn transfer(
+        &self,
+        hop: &Hop,
+        route: &Arc<Route>,
+        key: &Key,
+        headers: &Headers,
+    ) -> Result<Parts> {
         let request = &hop.request;
         let pool = &self.0.pool;
         // A connection can close just before the request arrives. Then nobody knows if the
@@ -405,7 +443,7 @@ impl Client {
                     let connection = match old {
                         Some(connection) => connection,
                         None => {
-                            match self.open(&request.url, key, &request.cancel, hop.deadline.at) {
+                            match self.open(request, route, key, hop.deadline.at) {
                                 Ok(Some(connection)) => connection,
                                 // HTTP/2: take a turn on the new shared connection.
                                 Ok(None) => {
@@ -432,13 +470,24 @@ impl Client {
     /// Opens a connection. Nothing means that it speaks HTTP/2 and is in the pool now.
     fn open(
         &self,
-        url: &Url,
+        request: &Request,
+        route: &Arc<Route>,
         key: &Key,
-        cancel: &Cancel,
         deadline: Instant,
     ) -> Result<Option<Connection>> {
+        let url = &request.url;
         let tls = || self.tls(&key.top);
-        let stream = stream::open(url, tls, cancel, deadline)?;
+        let way = Way {
+            route,
+            top: &key.top,
+            wants: match request.kind {
+                Kind::Document => Wants::Page,
+                _ => Wants::Part,
+            },
+            cancel: &request.cancel,
+            deadline,
+        };
+        let stream = stream::open(url, tls, &way)?;
         if let Some(certificate) = stream.certificate() {
             self.remember(url, certificate);
         }
@@ -495,7 +544,8 @@ impl Client {
             Some(Verdict::Block | Verdict::Insecure) => return,
             Some(Verdict::Replace(url) | Verdict::Try(url)) => request.go_to(url),
         }
-        let key = Key::new(&request.url, request.top_site());
+        let route = self.route();
+        let key = Key::new(&request.url, request.top_site(), route.number);
         if request.check().is_err() || request.check_mixed().is_err() || self.0.pool.has(&key) {
             return;
         }
@@ -510,7 +560,7 @@ impl Client {
             .name("fang-early".into())
             .stack_size(256 * 1024)
             .spawn(move || {
-                let opened = client.open_early(&request, &key);
+                let opened = client.open_early(&request, &route, &key);
                 client.early().retain(|other| *other != key);
                 // The wait must not keep a client alive that nobody uses any more.
                 let (inner, wait) = (Arc::downgrade(&client.0), client.0.early_time);
@@ -531,7 +581,7 @@ impl Client {
         self.0.early.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open_early(&self, request: &Request, key: &Key) -> Result<()> {
+    fn open_early(&self, request: &Request, route: &Arc<Route>, key: &Key) -> Result<()> {
         let deadline = Instant::now() + EARLY_TIMEOUT;
         let pool = &self.0.pool;
         // Holding the slot makes a request that comes now wait for this connection.
@@ -539,7 +589,7 @@ impl Client {
             match slot.connection.take() {
                 Some(connection) => slot.keep(connection),
                 None => {
-                    if let Some(new) = self.open(&request.url, key, &request.cancel, deadline)? {
+                    if let Some(new) = self.open(request, route, key, deadline)? {
                         slot.keep_unused(new);
                     }
                 }
@@ -566,12 +616,14 @@ impl Client {
     /// For background and low memory.
     pub fn close_idle(&self) {
         self.0.pool.close_idle();
+        self.route().resolver.close_idle();
         *self.0.tls.lock().unwrap_or_else(PoisonError::into_inner) = Vec::new();
     }
 
     /// Forgets all files, and which hosts showed a certificate.
     pub fn clear_cache(&self) {
         self.0.cache.clear();
+        self.route().resolver.forget();
         self.certificates().clear();
     }
 
@@ -620,7 +672,7 @@ fn utf8(text: &str) -> String {
 impl http::Watch for Hop<'_> {
     fn takes(&self, status: u16, headers: &Headers) -> bool {
         self.request.cancel.lift_limit();
-        if (300..400).contains(&status) {
+        if (300..400).contains(&status) || self.is_from_proxy(status) {
             return false;
         }
         let answer = self.partial(status, headers, &[]);
@@ -638,7 +690,7 @@ impl http::Watch for Hop<'_> {
     }
 
     fn show(&self, status: u16, headers: &Headers, body: &[u8]) {
-        if !(300..400).contains(&status) {
+        if !(300..400).contains(&status) && !self.is_from_proxy(status) {
             let answer = self.partial(status, headers, body);
             self.receiver.borrow_mut().show(answer);
         }
@@ -646,6 +698,11 @@ impl http::Watch for Hop<'_> {
 }
 
 impl Hop<'_> {
+    /// The proxy wants a password. Its page must not look like one of the server.
+    fn is_from_proxy(&self, status: u16) -> bool {
+        self.through_proxy.get() && status == 407
+    }
+
     fn partial<'a>(&'a self, status: u16, headers: &'a Headers, body: &'a [u8]) -> Partial<'a> {
         Partial {
             url: &self.request.url,
@@ -738,9 +795,14 @@ impl Hop<'_> {
         let wire = connection.get_mut().wire();
         wire.deadline = self.deadline.clone();
         wire.cancel = request.cancel.clone();
-        self.write(headers, connection.get_mut())?;
+        let forward = wire.forward.clone();
+        self.write(headers, connection.get_mut(), forward.as_ref())?;
         let bodiless = request.method == "HEAD";
+        self.through_proxy.set(forward.is_some());
         let (parts, keep) = http::read(&mut connection, bodiless, request.limit(), self)?;
+        if self.is_from_proxy(parts.status) {
+            return Err(Error::Proxy(ProxyProblem::Login));
+        }
         if keep && connection.buffer().is_empty() {
             slot.keep(connection);
         }
@@ -752,6 +814,8 @@ impl Hop<'_> {
         connection: &Arc<h2::Connection>,
         headers: &Headers,
     ) -> std::result::Result<Parts, h2::Failure> {
+        // Only a secure tunnel gets here.
+        self.through_proxy.set(false);
         let request = &self.request;
         let headers: Vec<_> = headers
             .iter()
@@ -784,14 +848,24 @@ impl Hop<'_> {
         !self.request.body.is_empty() || !self.request.is_safe()
     }
 
-    fn write(&self, headers: &Headers, stream: &mut impl Write) -> Result<()> {
+    fn write(
+        &self,
+        headers: &Headers,
+        stream: &mut impl Write,
+        forward: Option<&Forward>,
+    ) -> Result<()> {
         let request = &self.request;
         let mut head = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\n",
+            "{} {}{} HTTP/1.1\r\nHost: {}\r\n",
             request.method,
+            // A proxy needs the whole address.
+            forward.map_or(String::new(), |_| format!("http://{}", host(&request.url))),
             path(&request.url),
             host(&request.url)
         );
+        if let Some(login) = forward.and_then(|forward| forward.authorization.as_ref()) {
+            head += &format!("Proxy-Authorization: {login}\r\n");
+        }
         for (name, value) in headers {
             head += &format!("{name}: {value}\r\n");
         }

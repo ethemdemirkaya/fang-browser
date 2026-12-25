@@ -1,12 +1,16 @@
 //! Connections: DNS, TCP and TLS, each with a time limit.
 
 use crate::certificate::Certificate;
-use crate::error::{Error, Result};
+use crate::error::{Error, ProxyProblem, Result};
+use crate::proxy::ProxyKind;
 use crate::request::Cancel;
+use crate::resolver::{Question, Wants};
+use crate::route::Route;
+use crate::site::Site;
 use rustls::client::Resumption;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -61,6 +65,23 @@ pub(crate) struct Wire {
     pub tcp: TcpStream,
     pub deadline: Deadline,
     pub cancel: Cancel,
+    /// The other end is a proxy that reads every request.
+    pub forward: Option<Forward>,
+}
+
+/// What a proxy needs to know with every request that is not encrypted.
+#[derive(Clone)]
+pub(crate) struct Forward {
+    pub authorization: Option<String>,
+}
+
+/// How to reach a server, and for whom.
+pub(crate) struct Way<'a> {
+    pub route: &'a Arc<Route>,
+    pub top: &'a Site,
+    pub wants: Wants,
+    pub cancel: &'a Cancel,
+    pub deadline: Instant,
 }
 
 impl Wire {
@@ -198,15 +219,46 @@ impl Write for Stream {
 pub(crate) fn open(
     url: &Url,
     config: impl FnOnce() -> Arc<ClientConfig>,
-    cancel: &Cancel,
-    deadline: Instant,
+    way: &Way,
 ) -> Result<Stream> {
-    let wire = Wire {
-        tcp: connect(url, cancel, deadline)?,
-        deadline: Deadline::new(deadline),
-        cancel: cancel.clone(),
+    let secure = url.scheme() == "https";
+    let proxy = way.route.proxy(url)?;
+    let mut wire = Wire {
+        tcp: match proxy {
+            None => connect(url.host(), url.port_or_known_default().unwrap_or(443), way)?,
+            Some(server) => {
+                let host = match server.host.parse() {
+                    Ok(IpAddr::V4(ip)) => Host::Ipv4(ip),
+                    Ok(IpAddr::V6(ip)) => Host::Ipv6(ip),
+                    Err(_) => Host::Domain(server.host.as_str()),
+                };
+                let way = Way {
+                    wants: Wants::Proxy,
+                    ..*way
+                };
+                connect(Some(host), server.port, &way).map_err(|error| match error {
+                    Error::Connect(why) => Error::Proxy(ProxyProblem::Unreachable(why)),
+                    Error::Timeout if !way.cancel.is_cancelled() => {
+                        Error::Proxy(ProxyProblem::Unreachable("no answer".into()))
+                    }
+                    error => error,
+                })?
+            }
+        },
+        deadline: Deadline::new(way.deadline),
+        cancel: way.cancel.clone(),
+        forward: None,
     };
-    if url.scheme() != "https" {
+    if let Some(server) = proxy {
+        if secure || server.kind == ProxyKind::Socks {
+            server.pass_on(&mut wire, url)?;
+        } else {
+            wire.forward = Some(Forward {
+                authorization: server.authorization(),
+            });
+        }
+    }
+    if !secure {
         return Ok(Stream::Plain(wire));
     }
     // IPv6 hosts are written in brackets in addresses, but not in certificates.
@@ -226,22 +278,29 @@ pub(crate) fn open(
 
 /// Windows cannot interrupt a DNS lookup or a connection attempt. They run on a small
 /// thread of their own, so that a cancelled request returns at once.
-fn connect(url: &Url, cancel: &Cancel, deadline: Instant) -> Result<TcpStream> {
-    let port = url.port_or_known_default().unwrap_or(443);
-    let host = match url.host() {
+fn connect(host: Option<Host<&str>>, port: u16, way: &Way) -> Result<TcpStream> {
+    let host = match host {
         Some(Host::Ipv4(ip)) => Target::Address((ip, port).into()),
         Some(Host::Ipv6(ip)) => Target::Address((ip, port).into()),
         Some(Host::Domain(name)) => Target::Name(name.to_owned(), port),
         None => return Err(Error::Address("it has no host")),
     };
-    let deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    let (cancel, wants) = (way.cancel, way.wants);
+    let deadline = way.deadline.min(Instant::now() + CONNECT_TIMEOUT);
     let (sender, receiver) = mpsc::sync_channel(1);
-    let stop = cancel.clone();
+    let (route, top, stop) = (way.route.clone(), way.top.clone(), cancel.clone());
     std::thread::Builder::new()
         .name("fang-connect".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let _ = sender.send(try_all(host, &stop, deadline));
+            let way = Way {
+                route: &route,
+                top: &top,
+                wants,
+                cancel: &stop,
+                deadline,
+            };
+            let _ = sender.send(try_all(host, &way));
         })?;
     loop {
         cancel.check()?;
@@ -265,15 +324,21 @@ enum Target {
     Name(String, u16),
 }
 
-fn try_all(target: Target, cancel: &Cancel, deadline: Instant) -> Result<TcpStream> {
+fn try_all(target: Target, way: &Way) -> Result<TcpStream> {
     let addresses: Vec<_> = match target {
         Target::Address(address) => vec![address],
-        Target::Name(name, port) => match (name.as_str(), port).to_socket_addrs() {
-            Ok(found) => found.take(16).collect(),
-            Err(_) => return Err(Error::Dns(name)),
-        },
+        Target::Name(name, port) => {
+            let found = way.route.addresses(&Question {
+                name: &name,
+                top: way.top,
+                wants: way.wants,
+                cancel: way.cancel,
+                deadline: way.deadline,
+            })?;
+            found.into_iter().map(|ip| (ip, port).into()).collect()
+        }
     };
-    race(&attempts(&addresses), cancel, deadline)
+    race(&attempts(&addresses), way.cancel, way.deadline)
 }
 
 /// The order of the attempts: IPv6 and IPv4 take turns, because one of them can be broken.

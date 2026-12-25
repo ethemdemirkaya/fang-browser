@@ -14,6 +14,15 @@ pub enum Error {
     BadRequest(String),
     /// The host name was not found.
     Dns(String),
+    /// The chosen DNS service could not be asked, and nobody else may be.
+    SecureDns(String),
+    /// Only the own network could know this name, but the settings forbid to ask it.
+    LocalName(String),
+    /// A name of the internet that leads to a device in the own network. That is how a page
+    /// could reach a router (DNS rebinding).
+    LocalAddress(String),
+    /// The proxy did not pass the connection on.
+    Proxy(ProxyProblem),
     /// The server did not accept a connection.
     Connect(String),
     /// The server could not prove who it is.
@@ -50,6 +59,17 @@ pub enum CertificateProblem {
     Other(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProxyProblem {
+    Unreachable(String),
+    /// It wants a name and a password, or did not accept them.
+    Login,
+    Refused(String),
+    /// The settings name a kind of proxy that Fang does not know.
+    Unusable,
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {
@@ -62,6 +82,14 @@ impl fmt::Display for Error {
             ),
             Self::BadRequest(why) => write!(f, "The request is not valid: {why}"),
             Self::Dns(host) => write!(f, "The server {host} was not found"),
+            Self::SecureDns(why) => write!(f, "The secure DNS service cannot be used: {why}"),
+            Self::LocalName(host) => {
+                write!(f, "Only the local network can know the name {host}")
+            }
+            Self::LocalAddress(host) => {
+                write!(f, "The name {host} leads to a device in the local network")
+            }
+            Self::Proxy(problem) => write!(f, "The proxy cannot be used: {problem}"),
             Self::Connect(why) => write!(f, "The server did not accept a connection: {why}"),
             Self::Certificate(problem) => write!(f, "The connection is not safe: {problem}"),
             Self::Tls(why) => write!(f, "A secure connection could not be made: {why}"),
@@ -93,6 +121,17 @@ impl fmt::Display for CertificateProblem {
             Self::Revoked => "the certificate was revoked",
             Self::Other(why) => why,
         })
+    }
+}
+
+impl fmt::Display for ProxyProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable(why) => write!(f, "no connection to it ({why})"),
+            Self::Login => f.write_str("it wants a user name and a password"),
+            Self::Refused(why) => f.write_str(why),
+            Self::Unusable => f.write_str("its address or kind is not supported"),
+        }
     }
 }
 

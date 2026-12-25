@@ -19,15 +19,18 @@ pub(crate) struct Key {
     pub host: String,
     pub port: u16,
     pub top: Site,
+    /// Number of the [`crate::route::Route`].
+    pub route: u32,
 }
 
 impl Key {
-    pub fn new(url: &Url, top: Site) -> Self {
+    pub fn new(url: &Url, top: Site, route: u32) -> Self {
         Self {
             secure: url.scheme() == "https",
             host: url.host_str().unwrap_or("").into(),
             port: url.port_or_known_default().unwrap_or(443),
             top,
+            route,
         }
     }
 }
