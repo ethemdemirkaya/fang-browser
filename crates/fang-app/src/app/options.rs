@@ -325,8 +325,12 @@ impl App {
             text.cookies_third => Cookies::BlockThirdParty,
             text.cookies_all => Cookies::BlockAll);
         switch!(forget, text.forget_site, text.forget_detail);
-        switch!(no_scripts, text.no_scripts, text.scripts_note);
-        switch!(hide_fingerprint, text.hide_fingerprint, text.scripts_note);
+        switch!(no_scripts, text.no_scripts, text.no_scripts_detail);
+        switch!(
+            hide_fingerprint,
+            text.hide_fingerprint,
+            text.fingerprint_note
+        );
         switch!(
             strip_tracking,
             text.strip_tracking,

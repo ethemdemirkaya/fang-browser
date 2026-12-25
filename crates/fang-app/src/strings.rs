@@ -219,7 +219,8 @@ pub struct Strings {
     pub cookies_all: &'static str,
     pub cookies_allow: &'static str,
     pub no_scripts: &'static str,
-    pub scripts_note: &'static str,
+    pub no_scripts_detail: &'static str,
+    pub fingerprint_note: &'static str,
     pub hide_fingerprint: &'static str,
     pub forget_site: &'static str,
     pub forget_detail: &'static str,
@@ -572,7 +573,8 @@ const ENGLISH: Strings = Strings {
     cookies_all: "Block all",
     cookies_allow: "Allow",
     no_scripts: "Block scripts",
-    scripts_note: "Fang does not run scripts yet. Your choice is kept for later.",
+    no_scripts_detail: "Many sites do not work without scripts.",
+    fingerprint_note: "This has no effect yet. Your choice is kept for later.",
     hide_fingerprint: "Block fingerprinting",
     forget_site: "Forget me when I close this site",
     forget_detail: "Deletes cookies and files of a site when its last tab is closed",
@@ -950,7 +952,8 @@ const TURKISH: Strings = Strings {
     cookies_all: "Tümünü engelle",
     cookies_allow: "İzin ver",
     no_scripts: "Scriptleri engelle",
-    scripts_note: "Fang henüz script çalıştırmıyor. Seçiminiz ileride kullanılacak.",
+    no_scripts_detail: "Birçok site scriptler olmadan çalışmaz.",
+    fingerprint_note: "Bunun henüz bir etkisi yok. Seçiminiz ileride kullanılacak.",
     hide_fingerprint: "Parmak izi almayı engelle",
     forget_site: "Siteyi kapatınca beni unut",
     forget_detail: "Sitenin son sekmesi kapanınca çerezleri ve dosyaları silinir",
@@ -1100,6 +1103,12 @@ const TURKISH: Strings = Strings {
     ],
     date: |day, month, year, weekday| format!("{day} {month} {year} {weekday}"),
 };
+
+/// The language of Windows, for scripts.
+pub fn language() -> &'static str {
+    static LANGUAGE: OnceLock<String> = OnceLock::new();
+    LANGUAGE.get_or_init(|| sys_locale::get_locale().unwrap_or_else(|| "en-US".into()))
+}
 
 /// Texts in the language of Windows, or English.
 pub fn strings() -> &'static Strings {

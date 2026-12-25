@@ -686,12 +686,21 @@ impl App {
         }
         for (label, switch, on, note) in [
             (text.forget_site, Switch::Forget, now.forget, ""),
-            (text.no_scripts, Switch::Scripts, now.no_scripts, ""),
+            (
+                text.no_scripts,
+                Switch::Scripts,
+                now.no_scripts,
+                if now.no_scripts {
+                    text.no_scripts_detail
+                } else {
+                    ""
+                },
+            ),
             (
                 text.hide_fingerprint,
                 Switch::Fingerprint,
                 now.hide_fingerprint,
-                text.scripts_note,
+                text.fingerprint_note,
             ),
         ] {
             let row = rect(x - 8.0, y, width + 16.0, ROW);
