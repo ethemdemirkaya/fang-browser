@@ -1,5 +1,5 @@
 use super::*;
-use fang_css::Stylesheet;
+use fang_css::{Color, LineKind, Stylesheet};
 
 const VIEW: Viewport = Viewport {
     width: 400.0,
@@ -1108,4 +1108,207 @@ fn survives_hostile_text() {
     ] {
         page(&html, "");
     }
+}
+
+fn paints(page: &Page) -> Vec<&Shape> {
+    let shapes = page.items.iter().filter_map(|item| match item {
+        Item::Shape(shape) => Some(&**shape),
+        _ => None,
+    });
+    shapes.collect()
+}
+
+fn area(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+struct OnePicture;
+
+impl Images for OnePicture {
+    fn size(&self, _: NodeId) -> Option<(f32, f32)> {
+        Some((80.0, 60.0))
+    }
+
+    fn background(&self, url: &str) -> Option<(f32, f32)> {
+        (url == "a").then_some((80.0, 60.0))
+    }
+}
+
+fn page_with_pictures(html: &str, css: &str) -> Page {
+    let doc = fang_html::parse(html);
+    let css = format!("body{{margin:0}} {css}");
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(&css, VIEW)], VIEW);
+    layout_with_images(&doc, &styles, &Fonts::new(), VIEW, &OnePicture)
+}
+
+#[test]
+fn places_pictures_behind_boxes() {
+    let tile = |css: &str| {
+        let css = format!(
+            "p{{margin:0; width:100px; height:100px; padding:10px; \
+             border:5px solid; {css}}}"
+        );
+        let found = page_with_pictures("<p>", &css);
+        let shapes = paints(&found);
+        let Paint::Picture { area, tile, .. } = &shapes[0].paint else {
+            panic!("no picture")
+        };
+        (area.rect, tile.rect, tile.step)
+    };
+    // The place refers to the padding box, but the border is covered too.
+    let (clip, rect, step) = tile("background:url(a)");
+    assert_eq!(
+        (clip, rect),
+        (area(0.0, 0.0, 130.0, 130.0), area(5.0, 5.0, 80.0, 60.0))
+    );
+    assert_eq!(step, (80.0, 60.0));
+    let (_, rect, step) = tile("background:url(a) right bottom/50% no-repeat");
+    assert_eq!((rect, step), (area(65.0, 80.0, 60.0, 45.0), (0.0, 0.0)));
+    let (_, rect, _) = tile("background:url(a) center/cover");
+    assert_eq!(rect, area(-15.0, 5.0, 160.0, 120.0));
+    let (_, rect, _) = tile("background:url(a) center/contain");
+    assert_eq!(rect, area(5.0, 20.0, 120.0, 90.0));
+    let (clip, rect, _) = tile("background:url(a) content-box");
+    assert_eq!((clip.x, rect.x), (15.0, 15.0));
+    let (_, rect, step) = tile("background:url(a) round 0 0/50px 50px");
+    assert_eq!((rect.width, step), (60.0, (60.0, 60.0)));
+    let (_, _, step) = tile("background:url(a) space 0 0/50px 50px");
+    assert_eq!(step, (70.0, 70.0));
+    let (_, rect, _) = tile("background:linear-gradient(red, blue)");
+    assert_eq!(rect, area(5.0, 5.0, 120.0, 120.0));
+    // Nothing is known about this one yet, but somebody has to load it.
+    assert!(tile("background:url(b)").1.is_empty());
+}
+
+#[test]
+fn paints_the_background_of_the_body_everywhere() {
+    let css = "body{margin:20px; background:linear-gradient(red, blue)}";
+    let found = page("<p>x", css);
+    let shapes = paints(&found);
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].clip, area(0.0, 0.0, 400.0, 300.0));
+}
+
+#[test]
+fn moves_and_turns_boxes() {
+    let css = "div{width:100px; height:40px; transform:translate(50%, 10px)} \
+               a{position:absolute; right:0; top:0; width:10px; height:10px; background:red}";
+    let found = page("<div><a href=x></a></div>", css);
+    // Absolute boxes inside refer to it, and clicks follow.
+    assert_eq!(fills(&found), [area(140.0, 10.0, 10.0, 10.0)]);
+    assert_eq!(found.links[0].0, area(140.0, 10.0, 10.0, 10.0));
+    assert!(!found.items.contains(&Item::Close));
+
+    let css = "div{width:100px; height:40px; transform:scale(2); transform-origin:0 0} \
+               a{display:block; width:10px; height:10px; background:red}";
+    let found = page("<div><a href=x></a></div>", css);
+    assert_eq!(fills(&found), [area(0.0, 0.0, 10.0, 10.0)]);
+    assert_eq!(found.links[0].0, area(0.0, 0.0, 20.0, 20.0));
+    let Item::Open(group) = &found.items[0] else {
+        panic!("no group")
+    };
+    assert_eq!(
+        (group.count, group.outside()),
+        (1, area(0.0, 0.0, 20.0, 20.0))
+    );
+}
+
+#[test]
+fn cuts_what_is_moved_into_view() {
+    // The second picture of a slider is moved to where it can be seen.
+    let css = "div{width:100px; overflow:hidden} ul{margin:0; padding:0; width:200px; \
+               transform:translateX(-100px)} li{float:left; list-style:none; width:100px; \
+               height:10px; background:red} li+li{background:lime}";
+    let found = page("<div><ul><li><li></ul></div>", css);
+    assert_eq!(fills(&found), [area(0.0, 0.0, 100.0, 10.0)]);
+    // Absolute boxes are cut by the box that they refer to.
+    let css = "div{position:relative; width:50px; height:50px; overflow:hidden} \
+               p{position:absolute; left:20px; top:0; width:100px; height:10px; \
+               margin:0; background:red}";
+    let found = page("<div><p></div>", css);
+    assert_eq!(fills(&found), [area(20.0, 0.0, 30.0, 10.0)]);
+}
+
+#[test]
+fn groups_what_is_changed_together() {
+    let count = |html, css| {
+        let found = page(html, css);
+        let opened = found
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Open(_)));
+        let closed = found.items.iter().filter(|item| **item == Item::Close);
+        let opened = opened.count();
+        assert_eq!(opened, closed.count());
+        (opened, found.items.len())
+    };
+    let html = "<div><p>text<b>bold</b></div>";
+    assert_eq!(count(html, "div{opacity:.5}").0, 1);
+    assert_eq!(count(html, "div{opacity:0}"), (0, 0));
+    assert_eq!(count(html, "b{opacity:.5}").0, 0);
+    assert_eq!(count(html, "div{overflow:hidden; border-radius:5px}").0, 1);
+    assert_eq!(count(html, "p{visibility:hidden} div{opacity:.5}"), (0, 0));
+    let all = "*{opacity:.9; overflow:hidden; border-radius:1px; transform:rotate(1deg); \
+               position:relative; z-index:-1}";
+    assert!(count(html, all).0 > 4);
+    count(&"<table><td><button>x<li>".repeat(60), all);
+}
+
+#[test]
+fn fits_pictures_into_their_boxes() {
+    let place = |css: &str| {
+        let css = format!("img{{width:100px; height:100px; {css}}}");
+        let found = page_with_pictures("<img src=a>", &css);
+        found.items.iter().find_map(|item| match item {
+            Item::Image { rect, clip, .. } => Some((*rect, *clip)),
+            _ => None,
+        })
+    };
+    let whole = area(0.0, 0.0, 100.0, 100.0);
+    assert_eq!(place("").unwrap(), (whole, whole));
+    let (rect, clip) = place("object-fit:contain").unwrap();
+    assert_eq!((rect, clip), (area(0.0, 12.5, 100.0, 75.0), whole));
+    let (rect, _) = place("object-fit:cover; object-position:0 0").unwrap();
+    assert_eq!((rect.x, rect.height), (0.0, 100.0));
+    assert_eq!(
+        place("object-fit:none").unwrap().0,
+        area(10.0, 20.0, 80.0, 60.0)
+    );
+}
+
+#[test]
+fn draws_special_lines() {
+    let html = "<p>text";
+    let kinds = |css: &str| {
+        let found = page(html, css);
+        let shapes = paints(&found);
+        let special = |shape: &&&Shape| matches!(shape.paint, Paint::Border { .. });
+        (shapes.iter().filter(special).count(), fills(&found).len())
+    };
+    assert_eq!(kinds("p{border:1px solid red}"), (0, 4));
+    assert_eq!(kinds("p{border:1px dashed red}"), (1, 0));
+    assert_eq!(kinds("p{border:1px solid red; border-radius:4px}"), (1, 0));
+    // Triangles are made of slanted borders.
+    assert_eq!(
+        kinds("p{border:9px solid transparent; border-top-color:red}"),
+        (1, 0)
+    );
+    let css = "p{text-decoration:underline wavy; text-shadow:1px 1px 2px red, 0 0 blue}";
+    let found = page(html, css);
+    let found: Vec<_> = paints(&found).iter().map(|shape| &shape.paint).collect();
+    assert!(matches!(
+        found[0],
+        Paint::Line {
+            kind: LineKind::Wavy,
+            ..
+        }
+    ));
+    // The last shadow is the lowest.
+    assert!(matches!(found[1], Paint::TextShadow { color, .. } if *color == Color::rgb(0xff)));
+    assert_eq!(found.len(), 3);
 }

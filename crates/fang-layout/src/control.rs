@@ -122,8 +122,9 @@ impl<'a> Flow<'a> {
         if self.is_centered(elem) {
             self.lower(elem, placed.from, placed.to, placed.fills, extra / 2.0);
         } else if self.control(elem).is_some()
-            && let Some(Item::Image { rect, clip, .. }) =
-                (self.page.items).get_mut(placed.fills + fill_count(elem.style))
+            && let Some(Item::Image { rect, clip, .. }) = self.page.items[placed.fills..]
+                .iter_mut()
+                .find(|item| matches!(item, Item::Image { .. }))
         {
             rect.height += extra;
             clip.height += extra;

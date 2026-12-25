@@ -1,8 +1,9 @@
 //! Pictures: boxes with a size of their own instead of content.
 
-use crate::Rect;
+use crate::decor::{fit, rounded};
 use crate::flow::{Elem, Flow, across, along, sides};
 use crate::measure::border_box;
+use crate::{Effect, Group, Item, Rect};
 use fang_css::Size;
 
 /// What is known about a picture before it is drawn.
@@ -111,11 +112,32 @@ impl<'a> Flow<'a> {
             height: (border.height - along(sides)).max(0.0),
         };
         if !elem.style.hidden {
-            self.page.items.push(crate::Item::Image {
-                rect,
+            let style = elem.style;
+            let natural = self.images.size(elem.id);
+            let item = Item::Image {
+                rect: fit(style, rect, natural),
                 clip: rect,
                 node: elem.id,
+            };
+            let area = rounded(style, border).shrink(sides);
+            let round = area.is_round().then_some(Effect::Round(area));
+            // Colours can carry the opacity of the elements around, but pictures cannot.
+            let mixed = (style.opacity < 1.0).then(|| Effect::Mix {
+                opacity: style.opacity,
+                matrix: None,
+                filters: [].into(),
+                masks: Vec::new(),
             });
+            let mut ends = 0;
+            for effect in mixed.into_iter().chain(round) {
+                let open = Item::Open(Box::new(Group::new(effect)));
+                self.page.items.push(open);
+                ends += 1;
+            }
+            self.page.items.push(item);
+            self.page
+                .items
+                .extend(std::iter::repeat_n(Item::Close, ends));
         }
         let own = self.is_target(elem).then_some(elem.id);
         if own.is_none() || !elem.style.hidden {
