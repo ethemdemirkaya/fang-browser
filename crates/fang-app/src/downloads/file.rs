@@ -98,7 +98,6 @@ fn mark(path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
 pub fn is_marked(path: &Path) -> bool {
     fs::read_to_string(stream(path)).is_ok_and(|text| text.contains("ZoneId=3"))
 }
@@ -130,6 +129,14 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Gives the complete file its name, or the next free one. Returns where it is now.
 pub fn finish(path: &Path, wanted: &Path) -> io::Result<PathBuf> {
+    finish_with(path, wanted, mark)
+}
+
+fn finish_with(
+    path: &Path,
+    wanted: &Path,
+    mark: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let own = unfinished(path);
     let folder = wanted.parent().unwrap_or(Path::new(""));
     let name = wanted.file_name().unwrap_or_default().to_string_lossy();
@@ -145,7 +152,17 @@ pub fn finish(path: &Path, wanted: &Path) -> io::Result<PathBuf> {
             Err(_) if place.is_dir() => {}
             result => {
                 result?;
-                mark(&place)?;
+                // The mark moves with the file, but maybe not to another disk.
+                if let Err(error) = mark(&place)
+                    && !is_marked(&place)
+                {
+                    // Without it, nobody would be warned. So the file is unfinished again, or
+                    // gone if not even that works.
+                    if move_new(&place, &own).is_err() {
+                        let _ = fs::remove_file(&place);
+                    }
+                    return Err(error);
+                }
                 return Ok(place);
             }
         }
@@ -199,6 +216,36 @@ mod tests {
         assert_eq!(fs::read_to_string(&done).unwrap(), "one");
         assert!(is_marked(&done) && !unfinished(&first).exists());
         assert_eq!(finish(&second, &first).unwrap(), folder.join("a (3).txt"));
+    }
+
+    #[test]
+    fn no_file_gets_its_name_without_the_mark() {
+        let dir = TempDir::new();
+        let (path, mut file) = create(dir.path(), "a.txt").unwrap();
+        file.write_all(b"one").unwrap();
+        drop(file);
+        let own = unfinished(&path);
+        let refuse = |place: &Path| {
+            fs::remove_file(stream(place)).unwrap();
+            Err(io::ErrorKind::PermissionDenied.into())
+        };
+        assert!(finish_with(&path, &path, refuse).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&own).unwrap(), b"one");
+        // Something else took the place of the unfinished file, so there is no way back.
+        let taken = |place: &Path| {
+            fs::write(&own, "other").unwrap();
+            refuse(place)
+        };
+        mark(&own).unwrap();
+        assert!(finish_with(&path, &path, taken).is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&own).unwrap(), b"other");
+        // The mark cannot be written again here, but it came with the file.
+        mark(&own).unwrap();
+        let locked = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(finish_with(&path, &path, locked).unwrap(), path);
+        assert!(is_marked(&path));
     }
 
     #[test]
