@@ -33,7 +33,7 @@ impl App {
         &mut self,
         change: impl FnOnce(&mut Store) -> fang_store::Result<()> + Send + 'static,
     ) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 change(store)?;
                 store.search_engines()
@@ -42,8 +42,11 @@ impl App {
         );
     }
 
-    fn engines_changed(&mut self, engines: Engines) {
-        self.engines = engines;
+    pub fn engines_changed(&mut self, engines: Engines) {
+        self.engines = Engines {
+            in_private: self.private,
+            ..engines
+        };
         self.scroll_by(0.0);
     }
 
@@ -52,6 +55,15 @@ impl App {
             self.engines.chosen = index;
             let id = engine.id.to_string();
             self.change_engines(move |store| store.set_setting(&keys::SEARCH_ENGINE, &id));
+        }
+    }
+
+    /// The same for private windows.
+    pub fn choose_private_engine(&mut self, index: usize) {
+        if let Some(engine) = self.engines.list.get(index) {
+            self.engines.private = index;
+            let id = engine.id.to_string();
+            self.change_engines(move |store| store.set_setting(&keys::PRIVATE_ENGINE, &id));
         }
     }
 
@@ -78,7 +90,7 @@ impl App {
             "" => keyword.clone(),
             name => name.to_owned(),
         };
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| match store.add_search_engine(&name, &keyword, &address) {
                 Ok(_) => Ok(Some(store.search_engines()?)),
                 Err(Error::Invalid(_)) => Ok(None),

@@ -4,6 +4,7 @@ use super::{Action, App, Focus, Overlay};
 use crate::loader::Loader;
 use crate::page::{Problem, Reload};
 use crate::place::Place;
+use arboard::SetExtWindows;
 use fang_net::Url;
 use fang_ui::motion::{KEY_SCROLL, wheel_length};
 use fang_ui::{Hit, Look, Move, field_offset, hit_panel};
@@ -842,6 +843,7 @@ impl App {
             Key::Character(_) if control => match letter.as_str() {
                 "t" if shift => self.act(Action::ReopenTab),
                 "t" => self.act(Action::NewTab),
+                "n" if shift => self.act(Action::NewPrivate),
                 "w" if shift => self.ask_to_quit(),
                 "w" => self.act(Action::CloseTab(active)),
                 "r" if shift => self.act(Action::ReloadTab(active, Reload::Everything)),
@@ -947,6 +949,7 @@ impl App {
 
     /// Returns whether the text changed.
     fn clipboard(&mut self, letter: &str) -> bool {
+        let private = self.private;
         let Some(field) = self.field() else {
             return false;
         };
@@ -960,7 +963,7 @@ impl App {
         };
         match letter {
             "c" | "x" if !field.selected().is_empty() => {
-                let copied = clipboard.set_text(field.selected());
+                let copied = copy_text(&mut clipboard, field.selected(), private);
                 if letter == "x" && copied.is_ok() {
                     field.insert("");
                     return true;
@@ -986,6 +989,20 @@ impl App {
             self.open(url, None, new_tab);
         }
     }
+}
+
+/// Text from a private window stays out of the clipboard history of Windows, which is also kept
+/// in other places if the person is signed in there.
+pub fn copy_text(
+    clipboard: &mut arboard::Clipboard,
+    text: &str,
+    private: bool,
+) -> Result<(), arboard::Error> {
+    if !private {
+        return clipboard.set_text(text);
+    }
+    let set = clipboard.set().exclude_from_monitoring();
+    set.exclude_from_cloud().exclude_from_history().text(text)
 }
 
 #[cfg(test)]

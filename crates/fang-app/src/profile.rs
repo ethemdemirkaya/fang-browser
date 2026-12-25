@@ -3,12 +3,13 @@
 
 use crate::app::{App, Event, SendEvent};
 use crate::filters::Filters;
+use crate::instance::{Kind, lock};
 use fang_shields::{Blocking, Cookies, Https};
 use fang_store::{
     Clear, Cookie, Engines, Error, Key, LastSession, Result, SecureHost, Store, Value, keys, now,
 };
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 
@@ -94,6 +95,8 @@ pub struct Settings {
     pub suggest_sites: bool,
     /// Sends what is typed to the search engine.
     pub suggest_search: bool,
+    /// The same in private windows.
+    pub suggest_private: bool,
     /// When hidden tabs go to sleep. 0 is never.
     pub sleep_minutes: i64,
     /// More RAM than this many MB lets hidden tabs sleep earlier. 0 is no limit.
@@ -101,7 +104,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn read(store: &Store) -> Result<Self> {
+    pub fn read(store: &Store) -> Result<Self> {
         Ok(Self {
             restore: store.setting(&keys::RESTORE_SESSION)?,
             clear_on_exit: store.setting(&keys::CLEAR_ON_EXIT)?,
@@ -136,6 +139,7 @@ impl Settings {
             suggest_tabs: store.setting(&keys::SUGGEST_TABS)?,
             suggest_sites: store.setting(&keys::SUGGEST_SITES)?,
             suggest_search: store.setting(&keys::SEARCH_SUGGESTIONS)?,
+            suggest_private: store.setting(&keys::PRIVATE_SUGGESTIONS)?,
             sleep_minutes: store.setting(&keys::SLEEP_MINUTES)?.clamp(0, 24 * 60),
             ram_limit: store.setting(&keys::RAM_LIMIT_MB)?.clamp(0, 1 << 20),
         })
@@ -251,6 +255,11 @@ impl Settings {
                 old.suggest_search,
                 self.suggest_search,
             ),
+            (
+                &keys::PRIVATE_SUGGESTIONS,
+                old.suggest_private,
+                self.suggest_private,
+            ),
         ];
         for (key, old, new) in switches {
             put(store, key, old, new)?;
@@ -262,6 +271,11 @@ impl Settings {
 /// A profile as it is at the start.
 pub struct Profile {
     pub store: Store,
+    /// For a private window: `store` is in memory only, and bookmarks and settings go to the
+    /// database in `dir`.
+    pub private: bool,
+    /// The folder of the profile, if it can be used.
+    pub dir: Option<PathBuf>,
     pub settings: Settings,
     pub engines: Engines,
     /// Zoom in percent by host, for sites that have their own.
@@ -301,6 +315,7 @@ impl Profile {
             other => other?,
         };
         profile.trouble = moved.then_some(Trouble::MovedAside);
+        profile.dir = Some(dir.to_owned());
         Ok(profile)
     }
 
@@ -309,6 +324,32 @@ impl Profile {
         let store = Store::open(dir)?.store.reset()?.store;
         let mut profile = Self::read(store)?;
         profile.trouble = Some(Trouble::MovedAside);
+        profile.dir = Some(dir.to_owned());
+        Ok(profile)
+    }
+
+    /// What a private window starts with: the settings, search engines and rules per site of the
+    /// profile in `dir`, and nothing else. All of it is in memory.
+    pub fn private(dir: Option<&Path>) -> Result<Self> {
+        let mut store = Store::private()?;
+        let taken = dir.map(|dir| {
+            let (profile, moved) = visit(dir)?;
+            store.adopt(&profile)?;
+            Ok(moved)
+        });
+        let trouble = match taken {
+            Some(Ok(moved)) => moved.then_some(Trouble::MovedAside),
+            Some(Err(Error::NewerVersion(_))) => Some(Trouble::Newer),
+            Some(Err(error)) => Some(Trouble::Unavailable(error.to_string())),
+            None => Some(Trouble::Unavailable("%LOCALAPPDATA%".into())),
+        };
+        let mut profile = Self::read(store)?;
+        profile.private = true;
+        profile.engines.in_private = true;
+        if matches!(trouble, None | Some(Trouble::MovedAside)) {
+            profile.dir = dir.map(Path::to_owned);
+        }
+        profile.trouble = trouble;
         Ok(profile)
     }
 
@@ -342,9 +383,29 @@ impl Profile {
             last,
             crashes_again,
             trouble: None,
+            private: false,
+            dir: None,
             store,
         })
     }
+}
+
+/// Opens the database for a private window, and says whether a damaged one was replaced.
+fn visit(dir: &Path) -> Result<(Store, bool)> {
+    let error = match Store::visit(dir) {
+        Ok(store) => return Ok((store, false)),
+        Err(error) => error,
+    };
+    // Nobody has used this profile yet, or not since an update of Fang. The process that has
+    // the profile takes care of that, so for a moment this one has to be it.
+    if matches!(error, Error::NewerVersion(_)) {
+        return Err(error);
+    }
+    let Some(_lock) = lock(dir, Kind::Normal)? else {
+        return Err(error);
+    };
+    let moved = Store::open(dir)?.moved_aside.is_some();
+    Ok((Store::visit(dir)?, moved))
 }
 
 /// Zoom in percent by host, from the settings of all sites.
@@ -367,10 +428,13 @@ pub struct Worker {
     jobs: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
     send: SendEvent,
+    /// Where a private window keeps what the person wants to keep.
+    kept: Option<PathBuf>,
 }
 
 impl Worker {
-    pub fn new(mut store: Store, send: SendEvent) -> Self {
+    /// `kept` is the folder of the profile for a private window, whose `store` is only in memory.
+    pub fn new(mut store: Store, kept: Option<PathBuf>, send: SendEvent) -> Self {
         let (jobs, waiting) = channel::<Job>();
         let report = send.clone();
         let thread = std::thread::spawn(move || {
@@ -389,6 +453,7 @@ impl Worker {
             jobs: Some(jobs),
             thread: Some(thread),
             send,
+            kept,
         }
     }
 
@@ -397,6 +462,17 @@ impl Worker {
         if let Some(jobs) = &self.jobs {
             // Fails only if the thread gave up, which was reported then.
             let _ = jobs.send(Box::new(job));
+        }
+    }
+
+    /// Changes a setting, in a private window both for itself and for later.
+    pub fn run_setting(&self, job: impl Fn(&mut Store) -> Result<()> + Send + 'static) {
+        match self.kept.clone() {
+            Some(dir) => self.run(move |store| {
+                job(store)?;
+                visited(&dir, job)
+            }),
+            None => self.run(job),
         }
     }
 
@@ -414,6 +490,19 @@ impl Worker {
         });
     }
 
+    /// Like [`Self::ask`], but with the database of the profile, also from a private window. Only
+    /// for bookmarks and settings: everything else must be forgotten.
+    pub fn ask_kept<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+        then: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        match self.kept.clone() {
+            Some(dir) => self.ask(move |_| visited(&dir, work), then),
+            None => self.ask(work, then),
+        }
+    }
+
     /// Finishes all work and closes the database.
     pub fn finish(&mut self) {
         self.jobs = None;
@@ -428,6 +517,17 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// The file is only open for a moment, so the process that has the profile can do with it what
+/// it wants.
+fn visited<T>(dir: &Path, job: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    let result = Store::visit(dir).and_then(|mut store| job(&mut store));
+    // It is not the store of this window that is damaged, so nothing here can repair it.
+    result.map_err(|error| match error.is_corrupt() {
+        true => Error::Invalid("the profile is damaged"),
+        false => error,
+    })
 }
 
 fn recover(store: Store, error: Error) -> (Option<Store>, Trouble) {

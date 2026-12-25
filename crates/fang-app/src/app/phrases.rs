@@ -83,7 +83,12 @@ impl App {
 
     /// Where to ask, and for what. `None` if nothing may be sent.
     fn phrase_question(&self) -> Option<(Url, String)> {
-        if !self.settings.suggest_search || self.private {
+        let wanted = if self.private {
+            self.settings.suggest_private
+        } else {
+            self.settings.suggest_search && !self.temporary
+        };
+        if !wanted {
             return None;
         }
         let typed = self.omnibox.typed().trim();

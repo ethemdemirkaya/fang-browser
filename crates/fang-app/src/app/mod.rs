@@ -15,6 +15,7 @@ mod omnibox;
 mod options;
 mod phrases;
 mod popup;
+mod private;
 mod shields;
 mod site;
 mod sleep;
@@ -58,6 +59,7 @@ use sleep::AwakeDialog;
 use start::{Drawing, StartPage};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -85,6 +87,7 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     NewTab,
+    NewPrivate,
     ReopenTab,
     CloseTab(usize),
     CloseOthers(usize),
@@ -147,6 +150,7 @@ pub enum Action {
     Set(Settings),
     /// Makes a search engine the one for all searches.
     ChooseEngine(usize),
+    ChoosePrivateEngine(usize),
     AddEngine,
     RemoveEngine(usize),
     /// Lets the tabs of a site stay awake, or not any more.
@@ -250,8 +254,12 @@ pub struct App {
     pub bounds: Option<Bounds>,
     send: SendEvent,
     worker: Worker,
-    /// Nothing about this session is kept, and nothing typed is sent anywhere.
+    /// This is a private window: only bookmarks and settings are kept.
     private: bool,
+    /// The profile could not be opened. Nothing is kept, and nothing typed is sent anywhere.
+    temporary: bool,
+    /// The folder of the profile, for the private window.
+    dir: Option<PathBuf>,
     fonts: Fonts,
     tabs: Tabs,
     requests: u64,
@@ -338,6 +346,8 @@ impl App {
     pub fn new(profile: Profile, url: Option<Url>, send: SendEvent) -> Self {
         let Profile {
             store,
+            private,
+            dir,
             settings,
             engines,
             zooms,
@@ -381,8 +391,10 @@ impl App {
             window: None,
             size: (1100.0, 750.0),
             bounds,
-            private: store.is_private(),
-            worker: Worker::new(store, send.clone()),
+            private,
+            temporary: !private && store.is_private(),
+            worker: Worker::new(store, dir.clone().filter(|_| private), send.clone()),
+            dir,
             send,
             fonts: Fonts::new(),
             tabs,
@@ -569,7 +581,7 @@ impl App {
     /// Notes that the open tabs should be saved soon.
     fn changed(&mut self) {
         self.follow_sites();
-        if self.save_at.is_none() {
+        if self.save_at.is_none() && !self.private {
             self.save_at = Some(Instant::now() + SAVE_DELAY);
         }
     }
@@ -618,6 +630,9 @@ impl App {
 
     fn save(&mut self) {
         self.save_at = None;
+        if self.private {
+            return;
+        }
         self.save_blocked();
         let mut windows = vec![self.session(true)];
         windows.extend_from_slice(&self.offer);
@@ -669,6 +684,10 @@ impl App {
 
     /// Saves everything before the program ends.
     pub fn finish(&mut self) {
+        if self.private {
+            // All that is worth keeping was given to the worker at once.
+            return self.worker.finish();
+        }
         self.save_blocked();
         let clear = self.settings.clear_on_exit;
         let window = self.session(self.settings.restore && !clear);
@@ -898,6 +917,9 @@ impl App {
     }
 
     fn add_visit(&mut self, url: Url, title: String, typed: bool) {
+        if self.private {
+            return;
+        }
         let expire = self.expired.elapsed() > EXPIRE_EVERY;
         if expire {
             self.expired = Instant::now();
@@ -1038,7 +1060,11 @@ impl App {
 
     pub fn name_window(&self) {
         if let Some(window) = &self.window {
-            window.set_title(&format!("{} - Fang", self.title(self.tabs.current())));
+            let title = self.title(self.tabs.current());
+            window.set_title(&match self.private {
+                true => format!("{title} - Fang ({})", strings().private),
+                false => format!("{title} - Fang"),
+            });
         }
     }
 
@@ -1186,7 +1212,7 @@ impl App {
             Loader::shared().shields().set_settings(settings.shields());
             self.follow_sites();
         }
-        self.worker.run(move |store| {
+        self.worker.run_setting(move |store| {
             settings.write(old, store)?;
             if settings.history_days != old.history_days {
                 store.expire_history(now())?;
@@ -1214,6 +1240,7 @@ impl App {
                 self.tabs.open(None, false);
                 self.shown_tab_changed();
             }
+            Action::NewPrivate => self.open_private(None),
             Action::ReopenTab => {
                 if self.tabs.reopen() {
                     self.shown_tab_changed();
@@ -1284,6 +1311,8 @@ impl App {
             Action::OpenVisitInTab(id) => self.open_visit(id, true),
             Action::DeleteVisit(id) => self.delete_visit(id),
             Action::MoreFromSite(id) => self.more_from_site(id),
+            // Closing the window does that, and the data of the others is not touched from here.
+            Action::ClearData if self.private => self.notify(strings().private_clear.into()),
             Action::ClearData => {
                 self.overlay = Overlay::Clear(ClearDialog::default());
                 self.focus = Focus::Page;
@@ -1308,6 +1337,7 @@ impl App {
             Action::DeleteSuggestion(index) => self.delete_suggestion(index),
             Action::Set(settings) => self.set(settings),
             Action::ChooseEngine(index) => self.choose_engine(index),
+            Action::ChoosePrivateEngine(index) => self.choose_private_engine(index),
             Action::AddEngine => self.add_engine(),
             Action::RemoveEngine(index) => self.remove_engine(index),
             Action::KeepAwake(index) => self.toggle_awake(index),

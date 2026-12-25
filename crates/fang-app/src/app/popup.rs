@@ -103,7 +103,11 @@ impl App {
             .zoom_reset
             .replace("{}", &self.zoom_percent().to_string());
         let show = Action::Show;
+        let private = Item::new(text.new_private, "Ctrl+Shift+N", Action::NewPrivate);
         let mut items = vec![Some(Item::new(text.new_tab, "Ctrl+T", Action::NewTab))];
+        if !self.private {
+            items.push(Some(private));
+        }
         if self.tabs.can_reopen() {
             let item = Item::new(text.reopen_tab, "Ctrl+Shift+T", Action::ReopenTab);
             items.push(Some(item));
@@ -132,11 +136,12 @@ impl App {
         items.extend([
             Some(Item::new(text.full_screen, "F11", Action::FullScreen)),
             None,
-            Some(Item::new(
-                text.clear_data,
-                "Ctrl+Shift+Del",
-                Action::ClearData,
-            )),
+        ]);
+        if !self.private {
+            let item = Item::new(text.clear_data, "Ctrl+Shift+Del", Action::ClearData);
+            items.push(Some(item));
+        }
+        items.extend([
             Some(Item::new(text.settings, "", show(Place::Settings))),
             Some(Item::new(text.exit, "Alt+F4", Action::Exit)),
         ]);
@@ -269,7 +274,7 @@ impl App {
         } else {
             self.mouse
         };
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| store.bookmarks(folder),
             move |app, marks| app.open_popup(place, mark_items(&marks)),
         );

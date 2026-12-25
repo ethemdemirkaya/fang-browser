@@ -160,6 +160,11 @@ enum Control {
         chosen: bool,
         own: bool,
     },
+    /// The same for private windows.
+    PrivateEngine {
+        index: usize,
+        chosen: bool,
+    },
     /// A site whose tabs stay awake, by its place in the list.
     AwakeSite(usize),
     /// RAM of a tab, by its place in the strip, or of something else.
@@ -179,6 +184,7 @@ impl Row {
     fn heading(&self) -> &'static str {
         match self.control {
             Control::Usage { .. } => strings().memory_used,
+            Control::PrivateEngine { .. } => strings().private_engine,
             _ => self.chapter.name(),
         }
     }
@@ -293,6 +299,11 @@ impl App {
             text.suggest_search,
             text.suggest_search_note
         );
+        switch!(
+            suggest_private,
+            text.suggest_private,
+            text.suggest_private_note
+        );
         let new = Control::Button(text.add, Action::AddEngine);
         add(chapter, text.add_engine, text.engine_hint, new);
 
@@ -335,8 +346,10 @@ impl App {
             text.days_7 => 7, text.days_30 => 30, text.days_90 => 90,
             text.days_365 => 365, text.forever => 0);
         switch!(clear_on_exit, text.clear_on_exit, "");
-        let delete = Control::Button(text.delete, Action::ClearData);
-        add(chapter, text.clear_data, "", delete);
+        if !self.private {
+            let delete = Control::Button(text.delete, Action::ClearData);
+            add(chapter, text.clear_data, "", delete);
+        }
 
         chapter = Chapter::About;
         add(chapter, "Fang", text.about_detail, Control::Name);
@@ -358,6 +371,20 @@ impl App {
                 index,
                 chosen: index == self.engines.chosen,
                 own: engine.is_own(),
+            },
+        });
+        rows.splice(place..place, engines);
+        // At the end of the chapter, as a card of their own.
+        let place = rows.iter().rposition(|row| row.chapter == Chapter::Search);
+        let place = place.map_or(rows.len(), |place| place + 1);
+        let engines = self.engines.list.iter().enumerate();
+        let engines = engines.map(|(index, engine)| Row {
+            chapter: Chapter::Search,
+            label: engine.name.clone(),
+            detail: "".into(),
+            control: Control::PrivateEngine {
+                index,
+                chosen: index == self.engines.private,
             },
         });
         rows.splice(place..place, engines);
@@ -459,6 +486,7 @@ impl App {
                 "{} {} {} {}",
                 match row.control {
                     Control::Engine { .. } => strings().search_engine,
+                    Control::PrivateEngine { .. } => strings().private_engine,
                     Control::Remove(Action::Shields(Do::RemoveSite(_))) => strings().site_rules,
                     _ => "",
                 },
@@ -524,7 +552,10 @@ impl App {
                 ROW + lines as f32 * (PICTURE.1 + PICTURE_GAP) + 8.0
             }
             Control::Name => LOGO + 36.0,
-            Control::Engine { .. } | Control::AwakeSite(_) | Control::Usage { .. } => ENGINE,
+            Control::Engine { .. }
+            | Control::PrivateEngine { .. }
+            | Control::AwakeSite(_)
+            | Control::Usage { .. } => ENGINE,
             _ if !self.choice_width(row, width).1 => ROW + 38.0,
             _ => ROW,
         }
@@ -544,7 +575,17 @@ impl App {
             panel.add(inside, Look::Row, Some(action));
         }
         if let Control::Engine { index, chosen, own } = row.control {
-            return self.engine_row(row, (index, chosen, own), area, panel);
+            let action = Action::ChooseEngine(index);
+            self.engine_row(row, (chosen, action), area, panel);
+            if own {
+                let bin = rect(end - 28.0, area.y + (ENGINE - 28.0) / 2.0, 28.0, 28.0);
+                panel.icon(bin, icons::BIN, 0, Action::RemoveEngine(index));
+            }
+            return;
+        }
+        if let Control::PrivateEngine { index, chosen } = row.control {
+            let action = Action::ChoosePrivateEngine(index);
+            return self.engine_row(row, (chosen, action), area, panel);
         }
         if let Control::AwakeSite(index) = row.control {
             panel.text(
@@ -626,7 +667,10 @@ impl App {
                 let area = rect(end - width, middle - 16.0, width, 32.0);
                 panel.button(area, *name, Button::Plain, *action);
             }
-            Control::Engine { .. } | Control::AwakeSite(_) | Control::Usage { .. } => {}
+            Control::Engine { .. }
+            | Control::PrivateEngine { .. }
+            | Control::AwakeSite(_)
+            | Control::Usage { .. } => {}
             Control::Remove(action) => {
                 let bin = rect(end - 28.0, middle - 14.0, 28.0, 28.0);
                 panel.icon(bin, icons::BIN, 0, *action);
@@ -653,13 +697,13 @@ impl App {
     fn engine_row(
         &self,
         row: &Row,
-        (index, chosen, own): (usize, bool, bool),
+        (chosen, action): (bool, Action),
         area: fang_layout::Rect,
         panel: &mut Panel,
     ) {
         let (left, end) = (area.x + 18.0, area.x + area.width - 18.0);
         let inside = rect(area.x + 4.0, area.y + 2.0, area.width - 8.0, ENGINE - 4.0);
-        panel.add(inside, Look::Row, Some(Action::ChooseEngine(index)));
+        panel.add(inside, Look::Row, Some(action));
         let half = (end - left) * 0.6;
         let look = Look::Choice {
             label: row.label.clone(),
@@ -668,10 +712,6 @@ impl App {
         panel.add(rect(left, area.y, half, ENGINE), look, None);
         let keyword = rect(left + half + 12.0, area.y, half * 0.4, ENGINE);
         panel.dim(keyword, row.detail.clone());
-        if own {
-            let bin = rect(end - 28.0, area.y + (ENGINE - 28.0) / 2.0, 28.0, 28.0);
-            panel.icon(bin, icons::BIN, 0, Action::RemoveEngine(index));
-        }
     }
 
     /// Icon and title of a tab, a bar, and how much RAM it uses.

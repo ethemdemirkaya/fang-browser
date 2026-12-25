@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// A temporary folder that is removed at the end of the test.
 pub struct TempDir(PathBuf);
@@ -151,34 +152,68 @@ impl Asked {
 pub fn serve_all(answer: impl Fn(&Asked) -> (String, String) + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
+    let answer = Arc::new(Mutex::new(answer));
+    // One thread each, as in [`serve`].
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0];
-            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head).into_owned();
-            let mut words = head.split(' ').map(str::to_owned);
-            let mut asked = Asked {
-                method: words.next().unwrap_or_default(),
-                path: words.next().unwrap_or_default(),
-                head,
-                body: String::new(),
-            };
-            let mut body = vec![0; asked.header("content-length").parse().unwrap_or(0)];
-            if stream.read_exact(&mut body).is_err() {
-                continue;
-            }
-            asked.body = String::from_utf8_lossy(&body).into_owned();
-            let (head, body) = answer(&asked);
-            let length = body.len();
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {head}\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
-            );
+            let (mut stream, answer) = (stream.unwrap(), answer.clone());
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let mut words = head.split(' ').map(str::to_owned);
+                let mut asked = Asked {
+                    method: words.next().unwrap_or_default(),
+                    path: words.next().unwrap_or_default(),
+                    head,
+                    body: String::new(),
+                };
+                let mut body = vec![0; asked.header("content-length").parse().unwrap_or(0)];
+                if stream.read_exact(&mut body).is_err() {
+                    return;
+                }
+                asked.body = String::from_utf8_lossy(&body).into_owned();
+                let (head, body) = answer.lock().unwrap()(&asked);
+                let length = body.len();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {head}\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+            });
         }
     });
     address
+}
+
+/// Files in these folders that were changed since `since` and contain one of the words, as UTF-8
+/// or as UTF-16. Folders inside are searched too.
+pub fn traces(folders: &[&Path], since: SystemTime, words: &[&str]) -> Vec<PathBuf> {
+    let wide = |word: &&str| word.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let plain = words.iter().map(|word| word.as_bytes().to_vec());
+    let words: Vec<Vec<u8>> = plain.chain(words.iter().map(wide)).collect();
+    let mut folders: Vec<_> = folders.iter().map(|folder| folder.to_path_buf()).collect();
+    let mut found = Vec::new();
+    while let Some(folder) = folders.pop() {
+        // Other programs delete and lock things in the folder for temporary files.
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(about) = entry.metadata() else {
+                continue;
+            };
+            if about.is_dir() {
+                folders.push(path);
+            } else if about.modified().is_ok_and(|time| time >= since)
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                let has = |word: &Vec<u8>| bytes.windows(word.len()).any(|part| part == word);
+                if words.iter().any(has) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
 }

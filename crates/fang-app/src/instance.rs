@@ -4,12 +4,15 @@
 //! it even after a crash. The file contains the name of a pipe that takes addresses. The name is
 //! random, and the file is as private as the profile, so another user can neither guess the pipe
 //! nor put a false one in its place.
+//!
+//! The private window has a file of its own, `private.lock`, which Windows deletes with the
+//! process. So a private start never ends up in the normal window, nor the other way round.
 
 use fang_net::Url;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
@@ -19,15 +22,30 @@ use windows_sys::Win32::Foundation::{
     ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, FILE_SHARE_WRITE, PIPE_ACCESS_INBOUND,
-    SECURITY_IDENTIFICATION,
+    FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
-const FILE: &str = "fang.lock";
+/// Which window an address is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Normal,
+    Private,
+}
+
+impl Kind {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Normal => "fang.lock",
+            Self::Private => "private.lock",
+        }
+    }
+}
+
 /// Longer addresses are cut, and then refused as invalid or opened short.
 const MAX_ADDRESS: u64 = 64 << 10;
 /// How long to wait for a process that is just closing.
@@ -49,17 +67,17 @@ pub enum Claim {
 }
 
 /// Takes the profile in `dir`, or else gives `address` to the process that has it.
-pub fn claim(dir: &Path, address: &str) -> io::Result<Claim> {
-    claim_within(dir, address, TRIES)
+pub fn claim(dir: &Path, kind: Kind, address: &str) -> io::Result<Claim> {
+    claim_within(dir, kind, address, TRIES)
 }
 
-fn claim_within(dir: &Path, address: &str, tries: u32) -> io::Result<Claim> {
+fn claim_within(dir: &Path, kind: Kind, address: &str, tries: u32) -> io::Result<Claim> {
     fs::create_dir_all(dir)?;
     for _ in 0..tries {
-        if let Some(lock) = lock(dir)? {
+        if let Some(lock) = lock(dir, kind)? {
             return Ok(Claim::Ours(lock));
         }
-        if hand_over(dir, address).is_ok() {
+        if hand_over(dir, kind, address).is_ok() {
             return Ok(Claim::HandedOver);
         }
         std::thread::sleep(PAUSE);
@@ -67,16 +85,22 @@ fn claim_within(dir: &Path, address: &str, tries: u32) -> io::Result<Claim> {
     Ok(Claim::Busy)
 }
 
-fn lock(dir: &Path) -> io::Result<Option<Lock>> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(dir.join(FILE));
+/// `None` if another process has it.
+pub fn lock(dir: &Path, kind: Kind) -> io::Result<Option<Lock>> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    options.share_mode(FILE_SHARE_READ);
+    if kind == Kind::Private {
+        options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    let file = options.open(dir.join(kind.file()));
     let mut file = match file {
         Ok(file) => file,
         Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+            return Ok(None);
+        }
+        // Somebody still reads the file of a private window that is gone.
+        Err(error) if kind == Kind::Private && error.kind() == ErrorKind::PermissionDenied => {
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -88,12 +112,12 @@ fn lock(dir: &Path) -> io::Result<Option<Lock>> {
     Ok(Some(Lock { _file: file, pipe }))
 }
 
-fn hand_over(dir: &Path, address: &str) -> io::Result<()> {
+fn hand_over(dir: &Path, kind: Kind, address: &str) -> io::Result<()> {
     let mut name = String::new();
     OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(dir.join(FILE))?
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(dir.join(kind.file()))?
         .read_to_string(&mut name)?;
     if !name.starts_with(r"\\.\pipe\fang-") {
         return Err(io::Error::other("not a pipe"));
@@ -194,7 +218,7 @@ mod tests {
     #[test]
     fn hands_addresses_to_the_first_process() {
         let dir = TempDir::new();
-        let Claim::Ours(first) = claim(dir.path(), "").unwrap() else {
+        let Claim::Ours(first) = claim(dir.path(), Kind::Normal, "").unwrap() else {
             panic!("the profile is free");
         };
         let (send, received) = mpsc::channel();
@@ -203,7 +227,7 @@ mod tests {
             .unwrap();
         for address in ["https://a.test/ışık", "", "fang://history", "b.test"] {
             assert!(matches!(
-                claim(dir.path(), address).unwrap(),
+                claim(dir.path(), Kind::Normal, address).unwrap(),
                 Claim::HandedOver
             ));
         }
@@ -218,15 +242,46 @@ mod tests {
     #[test]
     fn a_silent_owner_keeps_the_profile() {
         let dir = TempDir::new();
-        let Ok(Claim::Ours(first)) = claim(dir.path(), "") else {
+        let Ok(Claim::Ours(first)) = claim(dir.path(), Kind::Normal, "") else {
             panic!("the profile is free");
         };
         assert!(matches!(
-            claim_within(dir.path(), "", 2).unwrap(),
+            claim_within(dir.path(), Kind::Normal, "", 2).unwrap(),
             Claim::Busy
         ));
         drop(first);
-        assert!(matches!(claim(dir.path(), "").unwrap(), Claim::Ours(_)));
+        assert!(matches!(
+            claim(dir.path(), Kind::Normal, "").unwrap(),
+            Claim::Ours(_)
+        ));
+    }
+
+    #[test]
+    fn a_private_window_is_found_apart_and_leaves_no_file() {
+        let dir = TempDir::new();
+        let file = dir.path().join("private.lock");
+        let Ok(Claim::Ours(normal)) = claim(dir.path(), Kind::Normal, "") else {
+            panic!("the profile is free");
+        };
+        for _ in 0..2 {
+            let Ok(Claim::Ours(private)) = claim(dir.path(), Kind::Private, "") else {
+                panic!("there is no private window yet");
+            };
+            let (send, received) = mpsc::channel();
+            private
+                .listen(move |url| send.send(url.map(String::from)).unwrap())
+                .unwrap();
+            let second = claim(dir.path(), Kind::Private, "secret.test").unwrap();
+            assert!(matches!(second, Claim::HandedOver));
+            let address = received.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(address.as_deref(), Some("https://secret.test/"));
+            assert!(file.exists());
+            // The same happens when the process ends in any other way.
+            drop(private);
+            assert!(!file.exists());
+        }
+        drop(normal);
+        assert!(dir.path().join("fang.lock").exists());
     }
 
     #[test]

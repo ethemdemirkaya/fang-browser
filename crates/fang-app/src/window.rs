@@ -15,6 +15,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::WindowAttributesExtWindows;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon, Window, WindowId};
 
 /// Logical pixels per wheel step, for touchpads that report pixels.
@@ -62,7 +63,7 @@ impl Events {
             next_spin: Instant::now(),
             error: None,
         };
-        shell.app.update_filters(false);
+        shell.app.renew_filters();
         self.0.run_app(&mut shell)?;
         shell.error.map_or(Ok(()), Err)
     }
@@ -100,6 +101,11 @@ impl Shell {
         let context = softbuffer::Context::new(window.clone())?;
         self.surface = Some(Surface::new(&context, window.clone())?);
         window.set_ime_allowed(true);
+        if self.app.is_private()
+            && let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw())
+        {
+            crate::private::mark(handle.hwnd.get() as _);
+        }
         self.app.window = Some(window);
         self.app.read_animations();
         self.app.name_window();
@@ -309,6 +315,7 @@ impl ApplicationHandler<Event> for Shell {
                 app.mouse_moved(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => app.mouse_left(),
+            WindowEvent::Focused(true) => app.focused(),
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => Button::Left,

@@ -218,13 +218,14 @@ fn download(loader: &Loader, address: &str) -> std::result::Result<String, Strin
 
 /// Loads the lists that are old and uses the new rules. Blocks for a long time. A list that
 /// cannot be loaded stays as it was, and the next call tries again. `fresh`: all lists are
-/// loaded again.
-pub fn update(loader: &Loader, filters: &Filters, fresh: bool) {
+/// loaded again. `keep`: lists and rules go to the folder of the profile.
+pub fn update(loader: &Loader, filters: &Filters, fresh: bool, keep: bool) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     // Without a profile, everything is only in memory.
     let mut texts: HashMap<String, String> = HashMap::new();
-    let folder = loader.folder().map(|folder| folder.join("filters"));
+    let folder = loader.folder().filter(|_| keep);
+    let folder = folder.map(|folder| folder.join("filters"));
     let file = |url: &str| Some(folder.as_ref()?.join(format!("{:016x}.txt", hash(url))));
     let sources = filters.sources();
     let mut state = String::new();
@@ -289,7 +290,7 @@ pub fn update(loader: &Loader, filters: &Filters, fresh: bool) {
         });
         match compile(lists.chain([own])) {
             Ok(rules) => {
-                if loader.use_rules(rules)
+                if loader.use_rules(rules, keep)
                     && let Some(note) = &note
                 {
                     let _ = replace_file(note, state.as_bytes());

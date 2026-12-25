@@ -26,29 +26,13 @@ const MAX_RETRIES: usize = 5;
 /// Shared by all tabs.
 static SHARED: LazyLock<Loader> = LazyLock::new(|| {
     let start = std::mem::take(&mut *START.lock().unwrap_or_else(PoisonError::into_inner));
-    let mut config = Config::default();
-    if let Some(folder) = &start.folder {
-        config.cache = CACHE;
-        config.cache_dir = Some(folder.join("cache"));
-    }
-    let loader = Loader {
-        folder: start.folder,
-        ..Loader::with(config)
-    };
-    if let Some(data) = loader.rules().and_then(|file| fs::read(file).ok()) {
-        // Rules of another version are refused and made again.
-        let _ = loader.shields.restore(data);
-    }
-    let hosts = start.secure_hosts.into_iter().filter_map(secure_host);
-    loader.client.hsts().import(hosts);
-    let cookies = start.cookies.into_iter().filter_map(from_saved);
-    loader.client.cookies().import(cookies);
-    loader
+    Loader::start(start)
 });
 
 /// Has to be filled before the first use of the shared loader.
 static START: Mutex<Start> = Mutex::new(Start {
     folder: None,
+    private: false,
     cookies: Vec::new(),
     secure_hosts: Vec::new(),
 });
@@ -57,6 +41,8 @@ static START: Mutex<Start> = Mutex::new(Start {
 pub struct Start {
     /// The folder of the profile. Without it, nothing is read from the disk or written to it.
     pub folder: Option<PathBuf>,
+    /// Only the filter rules are used from the folder, and nothing about sites goes there.
+    pub private: bool,
     pub cookies: Vec<fang_store::Cookie>,
     pub secure_hosts: Vec<fang_store::SecureHost>,
 }
@@ -144,6 +130,29 @@ impl Loader {
         Self::with(Config::default())
     }
 
+    /// Everything is as it was at the end of the last time.
+    fn start(start: Start) -> Self {
+        let mut config = Config::default();
+        // A private window keeps the small cache in memory that is the default.
+        if let Some(folder) = start.folder.as_ref().filter(|_| !start.private) {
+            config.cache = CACHE;
+            config.cache_dir = Some(folder.join("cache"));
+        }
+        let loader = Loader {
+            folder: start.folder,
+            ..Loader::with(config)
+        };
+        if let Some(data) = loader.rules().and_then(|file| fs::read(file).ok()) {
+            // Rules of another version are refused and made again.
+            let _ = loader.shields.restore(data);
+        }
+        let hosts = start.secure_hosts.into_iter().filter_map(secure_host);
+        loader.client.hsts().import(hosts);
+        let cookies = start.cookies.into_iter().filter_map(from_saved);
+        loader.client.cookies().import(cookies);
+        loader
+    }
+
     fn with(config: Config) -> Self {
         let shields = Arc::new(Shields::default());
         let client = Client::new(Config {
@@ -187,9 +196,10 @@ impl Loader {
         self.shields.has_rules()
     }
 
-    /// Uses new filter rules, also after the next start. Returns `false` if they are damaged.
-    pub fn use_rules(&self, rules: Vec<u8>) -> bool {
-        if let Some(file) = self.rules() {
+    /// Uses new filter rules, with `keep` also after the next start. Returns `false` if they are
+    /// damaged.
+    pub fn use_rules(&self, rules: Vec<u8>, keep: bool) -> bool {
+        if let Some(file) = self.rules().filter(|_| keep) {
             // Without the file, the next start makes the rules again.
             let _ = replace_file(&file, &rules);
         }
@@ -395,6 +405,10 @@ impl Loader {
     /// Writes the cookies that outlive the session, and the hosts that only want secure
     /// connections.
     pub fn save(&self, store: &mut fang_store::Store) -> fang_store::Result<()> {
+        if store.is_private() {
+            // They are in memory already.
+            return Ok(());
+        }
         store.save_cookies(self.cookies())?;
         let hosts = self.client.hsts().export().into_iter();
         store.save_secure_hosts(hosts.filter_map(stored_host).collect())
@@ -582,6 +596,70 @@ mod tests {
         loader.client.cookies().import(all);
         loader.forget(20_500);
         assert_eq!(loader.client.cookies().export(), [cookie("old", 10, None)]);
+    }
+
+    #[test]
+    fn a_private_window_takes_only_the_rules_from_the_folder() {
+        use crate::test::{TempDir, serve_all, traces};
+        let since = std::time::SystemTime::now() - Duration::from_secs(2);
+        let dir = TempDir::new();
+        let blocks = |loader: &Loader| {
+            let url = Url::parse("https://ad.test/x").unwrap();
+            let top = Url::parse("https://a.test/").unwrap();
+            let request = Request::resource(Kind::Image, url, &top);
+            ShieldGuard(loader.shields.clone()).check(&request) == Verdict::Block
+        };
+        let rules = |text: &str| fang_shields::compile([text.to_owned()]).unwrap();
+        Loader::in_folder(dir.path()).use_rules(rules("||ad.test^"), true);
+        let start = |private| {
+            Loader::start(Start {
+                folder: Some(dir.path().to_owned()),
+                private,
+                ..Start::default()
+            })
+        };
+        let hits = Arc::new(Mutex::new(0));
+        let count = hits.clone();
+        let site = serve_all(move |_| {
+            *count.lock().unwrap() += 1;
+            let head = "200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: kurabiye-84=deger-84; \
+                        Max-Age=9999";
+            (head.into(), "govde-84".into())
+        });
+        let loads = Arc::new(Mutex::new(0));
+        let count = loads.clone();
+        let files = crate::test::serve(move |_| {
+            *count.lock().unwrap() += 1;
+            "!<title>baslik-84</title>".into()
+        });
+        for private in [true, false] {
+            let loader = start(private);
+            assert!(blocks(&loader));
+            open(&loader, &format!("{site}/adres-84")).unwrap();
+            assert_eq!(loader.cookies().len(), 1);
+            let page = Url::parse(&format!("{files}/dosya-84")).unwrap();
+            for _ in 0..2 {
+                let log = loader.shields.start_page();
+                let visit = Visit {
+                    url: &page,
+                    from: None,
+                    post: None,
+                    cache: CacheMode::Default,
+                    cancel: &Cancel::default(),
+                    log: &log,
+                };
+                loader.page(visit, &mut |_| {}).unwrap();
+            }
+            // The other window writes the file to its cache, this one keeps it in memory.
+            let found = traces(&[dir.path()], since, &["-84"]);
+            assert_eq!(found.is_empty(), private, "{found:?}");
+        }
+        assert_eq!(*hits.lock().unwrap(), 2);
+        assert_eq!(*loads.lock().unwrap(), 2, "each has its own files");
+        // Without `keep`, a private window has rules of its own.
+        let loader = start(true);
+        assert!(loader.use_rules(rules("||other.test^"), false));
+        assert!(!blocks(&loader) && blocks(&start(true)));
     }
 
     fn open(loader: &Loader, address: &str) -> Result<Response, Error> {

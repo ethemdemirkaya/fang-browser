@@ -134,7 +134,8 @@ impl App {
             return;
         }
         let side = self.icons.side;
-        self.worker.ask(
+        // Only bookmarks have icons there that a private window can show.
+        self.worker.ask_kept(
             move |store| read(store, missing, side),
             |app, found| app.add_icons(found),
         );

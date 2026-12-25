@@ -310,7 +310,7 @@ impl App {
     fn change_filters(&mut self, change: impl FnOnce(&mut Filters)) {
         change(&mut self.filters);
         let filters = self.filters.clone();
-        self.worker.run(move |store| filters.write(store));
+        self.worker.run_setting(move |store| filters.write(store));
         self.update_filters(false);
     }
 
@@ -333,13 +333,30 @@ impl App {
         }
     }
 
-    /// Loads filter lists that are old, or all of them, and uses the new rules. All of that
-    /// happens in the background.
-    pub fn update_filters(&mut self, fresh: bool) {
-        self.lists_at = Some(Instant::now() + LISTS_EVERY);
+    /// Loads filter lists that are old. A private window leaves that to the others. If there are
+    /// no rules at all yet, it makes some in its memory.
+    pub fn renew_filters(&mut self) {
+        if !self.private {
+            self.lists_at = Some(Instant::now() + LISTS_EVERY);
+            self.load_filters(false, true);
+        } else if !Loader::shared().has_rules() {
+            self.load_filters(false, false);
+        }
+    }
+
+    /// The person changed the lists, or wants all of them again.
+    fn update_filters(&mut self, fresh: bool) {
+        if !self.private {
+            self.lists_at = Some(Instant::now() + LISTS_EVERY);
+        }
+        self.load_filters(fresh, true);
+    }
+
+    /// Uses the new rules when they are ready. All of that happens in the background.
+    fn load_filters(&mut self, fresh: bool, keep: bool) {
         let (filters, send) = (self.filters.clone(), self.send.clone());
         std::thread::spawn(move || {
-            filters::update(Loader::shared(), &filters, fresh);
+            filters::update(Loader::shared(), &filters, fresh, keep);
             // The settings show when that was.
             send(super::Event::Answer(Box::new(|_| {})));
         });
@@ -405,7 +422,7 @@ impl App {
     pub fn tick_shields(&mut self) {
         let due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
         if due(self.lists_at) {
-            self.update_filters(false);
+            self.renew_filters();
         }
         if due(self.leaving.at) {
             self.forget_closed();

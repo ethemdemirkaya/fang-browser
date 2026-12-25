@@ -221,7 +221,10 @@ impl App {
         }
         if page.ready && page.visits.is_empty() {
             let note = if page.search.text().trim().is_empty() {
-                text.no_history
+                match self.private {
+                    true => text.private_history,
+                    false => text.no_history,
+                }
             } else {
                 text.nothing_found
             };
@@ -231,7 +234,9 @@ impl App {
         self.inner_header(text.history, HEADER - 6.0, panel);
         let button = self.button_width(text.clear_data);
         let area = rect(x + width - button, 20.0, button, 32.0);
-        panel.button(area, text.clear_data, Button::Plain, Action::ClearData);
+        if !self.private {
+            panel.button(area, text.clear_data, Button::Plain, Action::ClearData);
+        }
         let left = x + text_width(&self.fonts, Type::Title, text.history) + 24.0;
         let area = rect(left, 20.0, area.x - left - 12.0, 32.0);
         panel.field(

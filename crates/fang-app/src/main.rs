@@ -3,6 +3,7 @@
 //!
 //! `fang [address]` opens a window, `fang --screenshot file.png address` saves an image
 //! of its start, in another size with `width height` behind the address.
+//! `fang --private [address]` opens a private window, which forgets everything at the end.
 //! `--profile-dir folder` in front of them keeps bookmarks, history and settings there, and
 //! `--no-sandbox` before that turns the protection off, for developers.
 //!
@@ -25,6 +26,7 @@ mod page;
 mod pictures;
 mod place;
 mod post;
+mod private;
 mod profile;
 mod renderer;
 mod strings;
@@ -37,7 +39,7 @@ use fang_net::{Url, parse_address};
 use fang_paint::Canvas;
 use fang_sandbox::message::{Look, MAX_SIDE};
 use fang_text::Fonts;
-use instance::{Claim, claim};
+use instance::{Claim, Kind, claim};
 use loader::{Loader, Start};
 use page::{Event, Order, Problem, Reload};
 use profile::{Profile, Trouble};
@@ -48,7 +50,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: fang [--no-sandbox] [--profile-dir <folder>] [address]
+const USAGE: &str = "usage: fang [--no-sandbox] [--profile-dir <folder>] [--private] [address]
        fang [--no-sandbox] [--profile-dir <folder>] --screenshot <file.png> <address> [width height]";
 
 /// A page that is not ready after this time is saved as it is.
@@ -75,6 +77,7 @@ fn main() -> ExitCode {
         ["--screenshot", file, address, size @ ..] => parse_address(address)
             .map_err(Into::into)
             .and_then(|url| screenshot(dir, url, file, size)),
+        ["--private", rest @ ..] => open_private(dir, rest),
         rest => open(dir, rest),
     };
     match result {
@@ -86,23 +89,64 @@ fn main() -> ExitCode {
     }
 }
 
+fn wanted_address(address: &str) -> Result<Option<Url>, Box<dyn Error>> {
+    Ok(match address {
+        "" => None,
+        address => Some(instance::web_address(address).ok_or("not a web address")?),
+    })
+}
+
+/// A second browser process next to the one that has the profile, see `private`.
+fn open_private(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    private::avoid_crash_reports();
+    let address = match args {
+        [] => String::new(),
+        [private::HIDDEN] => private::hidden_address()?,
+        [address] if !address.starts_with('-') => (*address).to_owned(),
+        _ => return Err(USAGE.into()),
+    };
+    let url = wanted_address(&address)?;
+    let events = window::Events::new()?;
+    // Held until the window is closed, so that the next private start finds this one.
+    let mut found = None;
+    if let Some(dir) = &dir {
+        // Any problem here only means that a second private window opens, apart from the first.
+        match claim(dir, Kind::Private, &address) {
+            Ok(Claim::HandedOver) => return Ok(()),
+            Ok(Claim::Ours(lock)) => {
+                let send = events.sender();
+                let _ = lock.listen(move |url| send(app::Event::Open(url)));
+                found = Some(lock);
+            }
+            Ok(Claim::Busy) | Err(_) => {}
+        }
+    }
+    let profile = Profile::private(dir.as_deref())?;
+    Start {
+        folder: profile.dir.clone(),
+        private: true,
+        ..Start::default()
+    }
+    .set();
+    events.run(profile, url)?;
+    drop(found);
+    Ok(())
+}
+
 fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
     let address = match args {
         [] => "",
         [address] if !address.starts_with('-') => address,
         _ => return Err(USAGE.into()),
     };
-    let url = match address {
-        "" => None,
-        address => Some(instance::web_address(address).ok_or("not a web address")?),
-    };
+    let url = wanted_address(address)?;
     let events = window::Events::new()?;
     let Some(dir) = dir else {
         let trouble = Trouble::Unavailable("%LOCALAPPDATA%".into());
         return events.run(Profile::temporary(trouble)?, url);
     };
     // The lock is held until the window is closed and everything is saved.
-    match claim(&dir, address) {
+    match claim(&dir, Kind::Normal, address) {
         Ok(Claim::HandedOver) => Ok(()),
         Ok(Claim::Ours(lock)) => {
             let send = events.sender();
@@ -113,6 +157,7 @@ fn open(dir: Option<PathBuf>, args: &[&str]) -> Result<(), Box<dyn Error>> {
             if matches!(profile.trouble, None | Some(Trouble::MovedAside)) {
                 Start {
                     folder: Some(dir),
+                    private: false,
                     cookies: std::mem::take(&mut profile.cookies),
                     secure_hosts: std::mem::take(&mut profile.secure_hosts),
                 }

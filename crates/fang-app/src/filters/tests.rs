@@ -99,7 +99,7 @@ fn downloads_keeps_and_forgets_lists() {
     let lists = [format!("{site}/a.txt"), format!("{site}/b.txt")];
     let loader = Loader::in_folder(dir.path());
     let filters = only(&lists, &["||own.test^"]);
-    update(&loader, &filters, false);
+    update(&loader, &filters, false, true);
     for host in ["a", "b", "own"] {
         assert!(blocks(&loader, &format!("https://{host}.test/x")), "{host}");
     }
@@ -108,21 +108,21 @@ fn downloads_keeps_and_forgets_lists() {
 
     // Nothing is loaded or read again.
     let written = fs::metadata(dir.path().join("filters.dat")).unwrap();
-    update(&loader, &filters, false);
+    update(&loader, &filters, false, true);
     assert_eq!(asked.load(Ordering::Relaxed), 2);
     let after = fs::metadata(dir.path().join("filters.dat")).unwrap();
     assert_eq!(written.modified().unwrap(), after.modified().unwrap());
 
     // Without the second list, the first one does not come again.
-    update(&loader, &only(&lists[..1], &[]), false);
+    update(&loader, &only(&lists[..1], &[]), false, true);
     assert!(blocks(&loader, "https://a.test/x"));
     assert!(!blocks(&loader, "https://b.test/x") && !blocks(&loader, "https://own.test/x"));
     assert_eq!(asked.load(Ordering::Relaxed), 2);
 
     grow_old(dir.path(), 20);
-    update(&loader, &only(&lists[..1], &[]), false);
+    update(&loader, &only(&lists[..1], &[]), false, true);
     assert_eq!(asked.load(Ordering::Relaxed), 3);
-    update(&loader, &only(&lists[..1], &[]), true);
+    update(&loader, &only(&lists[..1], &[]), true, true);
     assert_eq!(asked.load(Ordering::Relaxed), 4);
 }
 
@@ -140,7 +140,7 @@ fn keeps_the_old_list_when_the_new_one_is_broken() {
     let lists = [format!("{site}/a.txt")];
     let loader = Loader::in_folder(dir.path());
     let filters = only(&lists, &[]);
-    update(&loader, &filters, false);
+    update(&loader, &filters, false, true);
     assert!(blocks(&loader, "https://a7.test/x"));
     for bad in [
         "<!DOCTYPE html><title>Sign in to the network</title>".to_owned(),
@@ -149,7 +149,7 @@ fn keeps_the_old_list_when_the_new_one_is_broken() {
         ">http://lists.test/moved.txt".to_owned(),
     ] {
         *answer.lock().unwrap() = bad.clone();
-        update(&loader, &filters, true);
+        update(&loader, &filters, true, true);
         assert!(blocks(&loader, "https://a7.test/x"), "{bad}");
         assert!(
             matches!(status(&lists[0]), Some(Status::Failed(_))),
@@ -159,7 +159,7 @@ fn keeps_the_old_list_when_the_new_one_is_broken() {
     // After a long time, the list is really shorter.
     grow_old(dir.path(), 40);
     *answer.lock().unwrap() = list("||a1.test^\n");
-    update(&loader, &filters, false);
+    update(&loader, &filters, false, true);
     assert!(!blocks(&loader, "https://a7.test/x"));
     assert!(blocks(&loader, "https://a1.test/x"));
 }
@@ -168,6 +168,6 @@ fn keeps_the_old_list_when_the_new_one_is_broken() {
 fn works_without_a_profile() {
     let site = serve(|_| list("||a.test^\n"));
     let loader = Loader::new();
-    update(&loader, &only(&[format!("{site}/a.txt")], &[]), false);
+    update(&loader, &only(&[format!("{site}/a.txt")], &[]), false, true);
     assert!(blocks(&loader, "https://a.test/x"));
 }

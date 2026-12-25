@@ -351,17 +351,21 @@ impl App {
         let text = self.omnibox.typed().trim().to_owned();
         let completes = self.omnibox.completes;
         let sites = self.settings.suggest_sites;
-        self.worker.ask(
+        let private = self.private;
+        self.worker.ask_kept(
             move |store| {
                 if latest.load(Relaxed) != number {
                     return Ok(None);
                 }
+                // A private window has no history, and does not show that of the others.
                 let pages = match text.as_str() {
+                    "" if private => Vec::new(),
+                    text if private => store.suggest_bookmarks(text, now(), ROWS)?,
                     "" if sites => top_pages(store)?,
                     "" => Vec::new(),
                     text => store.suggest(text, now(), ROWS)?,
                 };
-                let best = match completes {
+                let best = match completes && !private {
                     true => store.complete(&text, now())?,
                     false => None,
                 };

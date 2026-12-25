@@ -184,6 +184,7 @@ impl App {
             editing: self.focus == Focus::Address,
             engine: self.omnibox.engine_name(),
             placeholder: text.placeholder,
+            private: self.private.then_some(text.private),
             not_secure: text.not_secure,
             security: match url.map(Url::scheme) {
                 _ if failed => Security::Internal,
@@ -341,6 +342,7 @@ impl App {
             Some(Inner::History(page)) => page.height(),
             Some(Inner::Bookmarks(page)) => page.height(),
             Some(Inner::Settings(page)) => self.settings_height(page),
+            Some(Inner::Start(_)) if self.private => self.private_height(),
             // Always fits, and leaves out what does not.
             Some(Inner::Start(_)) | None => 0.0,
         }

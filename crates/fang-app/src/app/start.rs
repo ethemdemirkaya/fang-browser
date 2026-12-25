@@ -100,6 +100,9 @@ fn tile_color(host: &str) -> Color {
 
 impl App {
     pub fn read_start(&mut self) {
+        if self.private {
+            return;
+        }
         let sites = self.settings.sites;
         let side = self.large_icon_side();
         self.worker.ask(
@@ -129,6 +132,7 @@ impl App {
         let window = self.window.as_ref()?;
         let shown = matches!(self.inner, Some(Inner::Start(_)))
             && self.settings.clock
+            && !self.private
             && window.is_minimized() != Some(true);
         let left = MINUTE - now().rem_euclid(MINUTE);
         shown.then(|| Instant::now() + Duration::from_millis(left as u64))
@@ -165,6 +169,10 @@ impl App {
     /// The search field, if there is room for it, and where the next things can start.
     fn start_field(&self, page: &StartPage) -> (Option<Rect>, f32) {
         let view = self.viewport();
+        if self.private {
+            let field = self.private_field();
+            return (Some(field), field.y + field.height);
+        }
         let numbers = self.settings.numbers && view.width > 800.0;
         let clock = self.settings.clock && page.offset.is_some();
         let top: f32 = if numbers || clock { 92.0 } else { 24.0 };
@@ -188,6 +196,9 @@ impl App {
     }
 
     pub fn start_panel<'a>(&'a self, page: &'a StartPage, panel: &mut Panel<'a>) {
+        if self.private {
+            return self.private_panel(page, panel);
+        }
         let view = self.viewport();
         if self.settings.numbers && view.width > 800.0 {
             self.numbers(panel);
@@ -309,6 +320,12 @@ impl App {
 
     /// Fills the page with the background. Returns whether there is a drawing.
     pub fn draw_backdrop(&self, canvas: &mut Canvas) -> bool {
+        if self.private {
+            canvas
+                .pixels
+                .fill(super::view::pixel(super::private::GROUND));
+            return true;
+        }
         let number = match self.settings.backdrop {
             Backdrop::Plain => return false,
             Backdrop::One(number) => number,

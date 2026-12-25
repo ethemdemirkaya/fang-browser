@@ -78,7 +78,7 @@ impl App {
             return;
         };
         self.marked = (Some(url.clone()), None);
-        self.worker.ask(
+        self.worker.ask_kept(
             {
                 let url = url.clone();
                 move |store| store.find_bookmark(url.as_str())
@@ -96,7 +96,7 @@ impl App {
     pub fn marks_changed(&mut self) {
         self.marked = (None, None);
         self.find_mark();
-        self.worker.ask(
+        self.worker.ask_kept(
             |store| {
                 Ok((
                     store.bookmarks(TOOLBAR)?,
@@ -116,7 +116,7 @@ impl App {
 
     /// Opens a bookmark. The database knows its address, so that nothing else has to.
     pub fn open_mark(&mut self, id: i64, new_tab: bool) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| store.bookmark(id),
             move |app, found| {
                 if let Some(url) = found.and_then(|(mark, _)| mark.url) {
@@ -133,7 +133,7 @@ impl App {
             return;
         };
         let (url, title) = (url.to_string(), tab.title().unwrap_or_default().to_owned());
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 let old = store.find_bookmark(&url)?;
                 let id = match old {
@@ -150,7 +150,7 @@ impl App {
     }
 
     pub fn edit_mark(&mut self, id: i64) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| Ok((store.bookmark(id)?, store.folders()?)),
             |app, (found, folders)| app.edit_found(found, folders, false, true),
         );
@@ -287,7 +287,7 @@ impl App {
             typed.unwrap_or(old)
         });
         let title = editor.name.text().trim().to_owned();
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 // It may be gone, for example after a click on "delete" elsewhere.
                 if store.bookmark(editor.id)?.is_some() {
@@ -307,7 +307,7 @@ impl App {
         if matches!(self.overlay, Overlay::Editor(_)) {
             self.close_overlay();
         }
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| Ok(store.bookmarks(id)?.len()),
             move |app, count| {
                 if count > 0 {
@@ -322,7 +322,7 @@ impl App {
 
     /// Without asking, even if it is a folder with something in it.
     pub fn delete_mark_now(&mut self, id: i64) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| erased(store.remove_bookmark(id)),
             |app, erased| {
                 app.warn_unless(erased);
@@ -339,7 +339,7 @@ impl App {
     }
 
     pub fn move_mark(&mut self, id: i64, up: bool) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 let Some((_, folder)) = store.bookmark(id)? else {
                     return Ok(());
@@ -431,7 +431,7 @@ impl App {
         };
         let (folder, search) = (page.folder, page.search.text().to_owned());
         let wanted = search.clone();
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 if !search.trim().is_empty() {
                     return Ok((
@@ -503,7 +503,7 @@ impl App {
         } else {
             page.folder
         };
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| store.add_bookmark(folder, strings().new_folder, None, now()),
             |app, id| {
                 app.marks_changed();
@@ -618,7 +618,7 @@ impl App {
 
     /// Adds the bookmarks of an exported file.
     pub fn import_from(&mut self, path: std::path::PathBuf) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 Ok(match read_limited(&path) {
                     Ok(text) => Ok(store.import_bookmarks(&text)?),
@@ -641,7 +641,7 @@ impl App {
     }
 
     pub fn export_to(&mut self, path: std::path::PathBuf) {
-        self.worker.ask(
+        self.worker.ask_kept(
             move |store| {
                 let html = store.export_bookmarks()?;
                 Ok(std::fs::write(path, html).map_err(|error| error.to_string()))

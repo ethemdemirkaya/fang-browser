@@ -3,6 +3,7 @@
 
 mod address_bar;
 mod forms;
+mod private;
 mod shields;
 mod sleep;
 
@@ -31,13 +32,21 @@ struct Browser {
 
 impl Browser {
     fn start(dir: &Path, address: Option<&str>) -> Self {
+        Self::with(Profile::open(dir).unwrap(), address)
+    }
+
+    fn start_private(dir: &Path) -> Self {
+        Self::with(Profile::private(Some(dir)).unwrap(), None)
+    }
+
+    fn with(profile: Profile, address: Option<&str>) -> Self {
         let (sender, events) = channel();
         let sender = Mutex::new(sender);
         let send: SendEvent = Arc::new(move |event| {
             let _ = sender.lock().unwrap().send(event);
         });
         let url = address.map(|address| Url::parse(address).unwrap());
-        let app = App::new(Profile::open(dir).unwrap(), url, send);
+        let app = App::new(profile, url, send);
         let mut browser = Self { app, events };
         browser.settle();
         browser

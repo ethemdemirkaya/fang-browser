@@ -241,7 +241,7 @@ impl App {
             && take_fresh(&mut self.grants.copying)
             && let Ok(mut clipboard) = arboard::Clipboard::new()
         {
-            let _ = clipboard.set_text(text);
+            let _ = super::input::copy_text(&mut clipboard, &text, self.private);
         }
         if let Some(pick) = wishes.pick
             && self.grants.picking.is_none()
