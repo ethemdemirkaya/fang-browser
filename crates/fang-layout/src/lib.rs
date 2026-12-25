@@ -5,6 +5,7 @@
 //! example to center it in a table cell, its finished items are shifted.
 
 mod control;
+mod decor;
 mod direction;
 mod flex;
 mod float;
@@ -12,6 +13,7 @@ mod flow;
 mod grid;
 mod image;
 mod inline;
+mod item;
 mod measure;
 mod order;
 mod position;
@@ -22,8 +24,9 @@ mod tests;
 pub use control::{Control, line};
 use fang_css::{Color, Style, Styles, Viewport};
 use fang_dom::{Document, NodeId};
-use fang_text::{Font, Fonts};
+use fang_text::Fonts;
 pub use flow::font;
+pub use item::{Effect, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -52,28 +55,6 @@ impl Rect {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Item {
-    Fill {
-        rect: Rect,
-        color: Color,
-    },
-    Text {
-        x: f32,
-        baseline: f32,
-        text: Box<str>,
-        font: Font,
-        color: Color,
-    },
-    /// A picture, stretched to `rect`, or a control. Only the part inside `clip` is visible.
-    Image {
-        rect: Rect,
-        clip: Rect,
-        /// The `<img>`, `<input>` or similar.
-        node: NodeId,
-    },
-}
-
 #[derive(Debug)]
 pub struct Page {
     pub height: f32,
@@ -87,6 +68,12 @@ pub struct Page {
 pub trait Images {
     /// Width and height in CSS pixels, or `None` while the picture is not available.
     fn size(&self, node: NodeId) -> Option<(f32, f32)>;
+
+    /// The same for a picture behind a box.
+    fn background(&self, url: &str) -> Option<(f32, f32)> {
+        let _ = url;
+        None
+    }
 
     /// The content of an `<input>`, `<textarea>` or `<select>`. `None` if it is no control
     /// with a size of its own.

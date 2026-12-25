@@ -1,9 +1,10 @@
 //! Boxes that are placed by `position` instead of the normal flow.
 
 use crate::Rect;
-use crate::flow::{Context, Elem, Flow, Waiting, across, along, margins};
+use crate::decor::{close_count, groups, holds_absolute, matrix, moved};
+use crate::flow::{Context, Elem, Flow, Mark, Waiting, across, along, fill_count, margins};
 use crate::order::Layer;
-use fang_css::{Edges, Float, Position, Size, Style};
+use fang_css::{Edges, Float, Overflow, Position, Size, Style};
 
 /// Position of a box in the stack. Normal content is below 0, and floats are at 0.
 fn level(style: &Style) -> Option<i32> {
@@ -11,7 +12,11 @@ fn level(style: &Style) -> Option<i32> {
         let z = style.rare().z_index.unwrap_or(0);
         return Some(if z < 0 { z } else { z.saturating_add(1) });
     }
-    (style.float != Float::None).then_some(0)
+    let (mixed, round) = groups(style);
+    if mixed || !style.decor().transform.is_empty() {
+        return Some(style.rare().z_index.unwrap_or(0).max(0).saturating_add(1));
+    }
+    (round || style.float != Float::None).then_some(0)
 }
 
 impl<'a> Flow<'a> {
@@ -56,9 +61,10 @@ impl<'a> Flow<'a> {
 
     /// Last step for a box whose size is known: places the absolute boxes inside it,
     /// moves it if it is relative, and puts it above its neighbours if needed.
-    pub fn finish_box(&mut self, elem: Elem<'a>, from: crate::flow::Mark, rect: Rect) {
+    pub fn finish_box(&mut self, elem: Elem<'a>, from: Mark, fills: usize, rect: Rect) {
         let style = elem.style;
-        if style.is_positioned() && self.waiting.len() > from.waiting {
+        let moves = !style.decor().transform.is_empty();
+        if holds_absolute(style) && self.waiting.len() > from.waiting {
             let border = style.border;
             let area = Rect {
                 x: rect.x + border.left,
@@ -66,10 +72,20 @@ impl<'a> Flow<'a> {
                 width: (rect.width - across(border)).max(0.0),
                 height: (rect.height - along(border)).max(0.0),
             };
-            self.place_waiting(from.waiting, area, false);
+            // Fixed boxes move together with a box that is transformed.
+            self.place_waiting(from.waiting, area, moves);
         }
-        let (dx, dy) = self.offset(style);
-        self.shift(from, self.mark(), dx, dy);
+        if elem.overflow() == Overflow::Hidden {
+            self.clip(style, fills, from.links, rect);
+        }
+        self.close(style);
+        if let Some(matrix) = matrix(style, rect) {
+            for (area, _) in &mut self.page.links[from.links..] {
+                *area = matrix.bounds(*area);
+            }
+        }
+        let ((dx, dy), moved) = (self.offset(style), moved(style, rect));
+        self.shift(from, self.mark(), dx + moved.0, dy + moved.1);
         let end = self.page.items.len();
         if let Some(level) = level(style)
             && end > from.items
@@ -77,7 +93,8 @@ impl<'a> Flow<'a> {
             self.layers.push(Layer {
                 start: from.items,
                 end,
-                head: crate::flow::fill_count(style),
+                head: fill_count(style),
+                tail: close_count(style),
                 level,
             });
         }

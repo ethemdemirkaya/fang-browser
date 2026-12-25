@@ -1,8 +1,9 @@
 //! Lines of text and of boxes that sit between words.
 
-use crate::flow::{Elem, Flow, Mark, across, align, ends, fade, font, margins, sides};
-use crate::{Item, Rect};
-use fang_css::{Display, Edges, Overflow, OverflowWrap, Style, VerticalAlign};
+use crate::decor::close_count;
+use crate::flow::{Elem, Flow, Mark, across, align, ends, fade, fill_count, font, margins, sides};
+use crate::{Item, Paint, Rect, Shape};
+use fang_css::{Color, Display, LineKind, Overflow, OverflowWrap, Style, VerticalAlign};
 use fang_dom::NodeId;
 use fang_text::{Font, bidi, lines};
 
@@ -150,7 +151,8 @@ impl<'a> Flow<'a> {
         let start = self.cx.line.width;
         let (margin, sides) = (ends(margin, style.rtl), ends(sides, style.rtl));
         self.gap(margin.0, true, style);
-        let decorated = style.background.a > 0 || style.border != Edges::all(0.0);
+        // Boxes that are nested too deeply come here as well, but nothing closes their groups.
+        let decorated = fill_count(style) > 0 && close_count(style) == 0;
         if decorated {
             self.flush_space();
             let fills = Some(self.reserve(style));
@@ -711,21 +713,31 @@ impl<'a> Flow<'a> {
         self.add_link(area, chunk.link);
         let baseline = baseline - chunk.raise;
         if !style.hidden && area.width > 0.0 && !chunk.text.is_empty() {
-            let thickness = (style.font_size / 16.0).max(1.0);
+            let look = style.text();
+            let thickness = look.line_width.unwrap_or(style.font_size / 16.0).max(1.0);
+            let below = look.line_offset.unwrap_or(thickness);
             let ascent = self.fonts.metrics(font(style)).ascent;
             for (wanted, y) in [
-                (style.underline, baseline + thickness),
+                (style.underline, baseline + below),
                 (style.overline, baseline - ascent),
                 (style.line_through, baseline - style.font_size * 0.3),
             ] {
                 if wanted {
-                    self.page.items.push(Item::Fill {
-                        rect: Rect {
-                            y,
-                            height: thickness,
-                            ..area
-                        },
-                        color: fade(style.line_color, style.opacity),
+                    let color = fade(style.line_color, style.opacity);
+                    let rect = Rect {
+                        y,
+                        height: thickness,
+                        ..area
+                    };
+                    self.page.items.push(match look.line_kind {
+                        LineKind::Solid => Item::Fill { rect, color },
+                        kind => Item::Shape(Box::new(Shape {
+                            clip: Rect {
+                                height: 3.0 * thickness,
+                                ..rect
+                            },
+                            paint: Paint::Line { rect, color, kind },
+                        })),
                     });
                 }
             }
@@ -757,12 +769,38 @@ impl<'a> Flow<'a> {
 
     fn put_text(&mut self, x: f32, baseline: f32, text: String, font: Font, style: &Style) {
         if !style.hidden && !text.trim().is_empty() {
+            let look = style.text();
+            for shadow in look.shadows.iter().rev() {
+                let mut item = Item::Text {
+                    x: x + shadow.x,
+                    baseline: baseline + shadow.y,
+                    text: text.as_str().into(),
+                    font,
+                    color: Color::BLACK,
+                };
+                let clip = item.bounds().grow(1.5 * shadow.blur);
+                if let Item::Text {
+                    x, baseline, text, ..
+                } = item
+                {
+                    let paint = Paint::TextShadow {
+                        x,
+                        baseline,
+                        text,
+                        font,
+                        color: fade(shadow.color, style.opacity),
+                        blur: shadow.blur,
+                    };
+                    item = Item::Shape(Box::new(Shape { clip, paint }));
+                }
+                self.page.items.push(item);
+            }
             self.page.items.push(Item::Text {
                 x,
                 baseline,
                 text: text.into(),
                 font,
-                color: fade(style.color, style.opacity),
+                color: fade(look.fill.unwrap_or(style.color), style.opacity),
             });
         }
     }

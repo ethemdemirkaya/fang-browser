@@ -12,3 +12,6 @@ fang-dom.workspace = true
 fang-image.workspace = true
 fang-layout.workspace = true
 fang-text.workspace = true
+
+[dev-dependencies]
+fang-html.workspace = true

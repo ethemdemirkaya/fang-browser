@@ -1,12 +1,14 @@
 //! Block layout, and the state that all kinds of layout share.
 
 use crate::control::Control;
+pub(crate) use crate::decor::fill_count;
+use crate::decor::moved;
 use crate::direction::{Levels, Texts, transform};
 use crate::float::{Floats, LateFloats};
 use crate::inline::{Line, Marker};
 use crate::measure::Widths;
-use crate::order::{Layer, crop, sort_items};
-use crate::{Images, Item, Page, Rect};
+use crate::order::{Layer, crop_all, sort_items};
+use crate::{Images, Item, Page, Paint, Rect};
 use fang_css::{
     Align, Color, Display, Edges, Float, ListStyle, Overflow, Size, Style, Styles, Viewport,
 };
@@ -193,7 +195,9 @@ pub(crate) fn run(
         window,
         page: Page {
             height: 0.0,
-            background: canvas(doc, styles),
+            background: styles
+                .canvas()
+                .map_or(Color::WHITE, |style| style.background),
             items: Vec::new(),
             links: Vec::new(),
         },
@@ -217,9 +221,20 @@ pub(crate) fn run(
     flow.commit();
     let height = flow.cx.y.max(flow.cx.floats.bottom());
     flow.place_waiting(0, window, true);
+    let layers = std::mem::take(&mut flow.layers);
+    sort_items(&mut flow.page.items, layers);
+    let root = Rect { height, ..window };
+    let height = bottom(&flow.page.items).max(height);
+    if let Some(style) = styles.canvas().filter(|style| style.is_decorated()) {
+        let whole = Rect {
+            height: height.max(window.height),
+            ..window
+        };
+        let items = flow.canvas_items(style, whole, root);
+        flow.page.items.splice(0..0, items);
+    }
     let mut page = flow.page;
-    sort_items(&mut page.items, flow.layers);
-    page.height = bottom(&page.items).max(height);
+    page.height = height;
     page.links
         .retain(|(area, _)| area.width > 0.0 && area.height > 0.0);
     page.links.shrink_to_fit();
@@ -232,20 +247,19 @@ fn bottom(items: &[Item]) -> f32 {
     items
         .iter()
         .map(|item| match item {
-            Item::Fill { rect, .. } | Item::Image { rect, .. } => rect.y + rect.height,
+            Item::Fill { rect, .. } => rect.y + rect.height,
+            Item::Image { rect, clip, .. } => (rect.y + rect.height).min(clip.y + clip.height),
             Item::Text { baseline, .. } => *baseline,
+            // Shadows do not make a page higher.
+            Item::Shape(shape) => match &shape.paint {
+                Paint::Fill { .. } | Paint::Picture { .. } | Paint::Border { .. } => {
+                    shape.clip.y + shape.clip.height
+                }
+                _ => 0.0,
+            },
+            Item::Open(_) | Item::Close => 0.0,
         })
         .fold(0.0, f32::max)
-}
-
-/// The background of `<html>`, or else of `<body>`, covers the whole window.
-fn canvas(doc: &Document, styles: &Styles) -> Color {
-    ["html", "body"]
-        .into_iter()
-        .filter_map(|name| doc.find(name))
-        .map(|id| styles.get(id).background)
-        .find(|color| color.a > 0)
-        .unwrap_or(Color::WHITE)
 }
 
 /// The font that a style asks for.
@@ -421,25 +435,11 @@ impl<'a> Flow<'a> {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let shift = |rect: &mut Rect| {
-            rect.x += dx;
-            rect.y += dy;
-        };
         for item in &mut self.page.items[from.items..to.items] {
-            match item {
-                Item::Fill { rect, .. } => shift(rect),
-                Item::Image { rect, clip, .. } => {
-                    shift(rect);
-                    shift(clip);
-                }
-                Item::Text { x, baseline, .. } => {
-                    *x += dx;
-                    *baseline += dy;
-                }
-            }
+            item.shift(dx, dy);
         }
         for (rect, _) in &mut self.page.links[from.links..to.links] {
-            shift(rect);
+            rect.shift(dx, dy);
         }
         for waiting in &mut self.waiting[from.waiting..to.waiting] {
             waiting.x += dx;
@@ -456,13 +456,15 @@ impl<'a> Flow<'a> {
     /// Redraws the background and borders of a box with a new size. The content stays.
     pub fn stretch(&mut self, placed: &mut Placed<'a>, rect: Rect) {
         let extra = rect.height - placed.rect.height;
+        let style = placed.elem.style;
+        let (old, new) = (moved(style, placed.rect), moved(style, rect));
         placed.rect = rect;
         self.grow_control(placed, extra);
-        let style = placed.elem.style;
+        self.shift(placed.from, placed.to, new.0 - old.0, new.1 - old.1);
         let (dx, dy) = self.offset(style);
         let rect = Rect {
-            x: rect.x + dx,
-            y: rect.y + dy,
+            x: rect.x + dx + new.0,
+            y: rect.y + dy + new.1,
             ..rect
         };
         self.fill_boxes(placed.fills, style, rect);
@@ -660,7 +662,7 @@ impl<'a> Flow<'a> {
         };
         self.fill_boxes(fills, style, rect);
         self.set_area(area, rect);
-        self.finish_box(elem, from, rect);
+        self.finish_box(elem, from, fills, rect);
     }
 
     /// Applies `height`, `min-height` and `max-height` to the block that is about to end.
@@ -732,7 +734,7 @@ impl<'a> Flow<'a> {
             };
             self.put_picture(elem, rect);
             self.fill_boxes(fills, style, rect);
-            self.finish_box(elem, from, rect);
+            self.finish_box(elem, from, fills, rect);
             let sides = sides(style, self.cx.width);
             let baseline = self.control_baseline(elem, sides.top, rect.height - along(sides));
             return Placed {
@@ -807,11 +809,8 @@ impl<'a> Flow<'a> {
             self.lower(elem, from, self.mark(), fills, down);
         }
         self.set_area(area, rect);
-        if elem.overflow() == Overflow::Hidden {
-            self.clip(elem.style, fills, from.links, rect);
-        }
         self.fill_boxes(fills, style, rect);
-        self.finish_box(elem, from, rect);
+        self.finish_box(elem, from, fills, rect);
         Placed {
             elem,
             rect,
@@ -840,7 +839,7 @@ impl<'a> Flow<'a> {
     }
 
     /// Cuts everything outside the padding box, for `overflow: hidden`.
-    fn clip(&mut self, style: &Style, fills: usize, links: usize, rect: Rect) {
+    pub fn clip(&mut self, style: &Style, fills: usize, links: usize, rect: Rect) {
         let border = style.border;
         let area = Rect {
             x: rect.x + border.left,
@@ -849,70 +848,9 @@ impl<'a> Flow<'a> {
             height: (rect.height - along(border)).max(0.0),
         };
         let own = fill_count(style);
-        for item in &mut self.page.items[fills + own..] {
-            crop(item, &area, self.fonts);
-        }
+        crop_all(&mut self.page.items[fills + own..], &area, self.fonts);
         for (rect, _) in &mut self.page.links[links..] {
             *rect = rect.intersect(&area);
-        }
-    }
-
-    /// Adds empty items for the background and borders, to keep them below the content.
-    pub fn reserve(&mut self, style: &Style) -> usize {
-        let first = self.page.items.len();
-        let empty = Item::Fill {
-            rect: Rect::default(),
-            color: Color::TRANSPARENT,
-        };
-        let count = fill_count(style);
-        self.page.items.extend(std::iter::repeat_n(empty, count));
-        first
-    }
-
-    /// Fills the items that `reserve` added at `at`.
-    pub fn fill_boxes(&mut self, mut at: usize, style: &Style, rect: Rect) {
-        if fill_count(style) == 0 {
-            return;
-        }
-        let mut put = |rect, color| {
-            self.page.items[at] = Item::Fill {
-                rect,
-                color: fade(color, style.opacity),
-            };
-            at += 1;
-        };
-        if style.background.a > 0 {
-            put(rect, style.background);
-        }
-        let (border, color) = (style.border, style.border_color);
-        let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
-        let top = Rect {
-            height: border.top,
-            ..rect
-        };
-        let right = Rect {
-            x: right - border.right,
-            width: border.right,
-            ..rect
-        };
-        let bottom = Rect {
-            y: bottom - border.bottom,
-            height: border.bottom,
-            ..rect
-        };
-        let left = Rect {
-            width: border.left,
-            ..rect
-        };
-        for (width, line, color) in [
-            (border.top, top, color.top),
-            (border.right, right, color.right),
-            (border.bottom, bottom, color.bottom),
-            (border.left, left, color.left),
-        ] {
-            if width > 0.0 {
-                put(line, color.unwrap_or(style.color));
-            }
         }
     }
 
@@ -956,16 +894,6 @@ impl<'a> Flow<'a> {
             x: self.cx.left + if rtl { self.cx.width } else { 0.0 },
         });
     }
-}
-
-/// Number of items that the background and borders of a box need.
-pub(crate) fn fill_count(style: &Style) -> usize {
-    if style.hidden {
-        return 0;
-    }
-    let border = style.border;
-    let borders = [border.top, border.right, border.bottom, border.left];
-    usize::from(style.background.a > 0) + borders.iter().filter(|width| **width > 0.0).count()
 }
 
 /// 1 is a, 26 is z, 27 is aa.

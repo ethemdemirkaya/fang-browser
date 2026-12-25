@@ -394,7 +394,7 @@ impl<'a> Flow<'a> {
         self.fill_boxes(fills, style, rect);
         let end = self.captions(&grid, true, x, bottom, width);
         self.cx = outer;
-        self.finish_box(table, from, rect);
+        self.finish_box(table, from, fills, rect);
         Placed {
             elem: table,
             rect: Rect {

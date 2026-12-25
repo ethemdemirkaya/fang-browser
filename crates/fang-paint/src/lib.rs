@@ -1,13 +1,20 @@
 //! Draws a laid out page into a buffer of `0x00RRGGBB` pixels.
 
+mod blur;
 mod flat;
+mod gradient;
+mod painter;
+mod shape;
+#[cfg(test)]
+mod tests;
 
 use fang_css::Color;
 use fang_dom::NodeId;
 use fang_image::Image;
-use fang_layout::{Item, Page, Rect};
+use fang_layout::{Page, Rect};
 use fang_text::{Font, Fonts, Pixels, bidi};
 pub use flat::Flat;
+use painter::{Painter, View};
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -22,6 +29,12 @@ pub struct Canvas<'a> {
 pub trait Pictures {
     /// The pixels for drawing at about this size in device pixels, if they are available.
     fn get(&self, node: NodeId, size: (u32, u32)) -> Option<Arc<Image>>;
+
+    /// The same for a picture behind a box.
+    fn background(&self, url: &str, size: (u32, u32)) -> Option<Arc<Image>> {
+        let _ = (url, size);
+        None
+    }
 
     /// Draws the inside of a control, if this is one. Returns whether it is. The places are in
     /// device pixels, with `scale` of them per CSS pixel.
@@ -60,7 +73,8 @@ fn nearest(at: f32) -> f32 {
 }
 
 /// Paints the part of `page` that starts at `scroll`. `scale` is pixels per CSS pixel. A part
-/// of the rows gets the same pixels as in the whole picture.
+/// of the rows gets the same pixels as in the whole picture, unless the page has pictures that
+/// stay in the window, see [`Page::has_fixed_pictures`].
 pub fn paint(
     page: &Page,
     fonts: &Fonts,
@@ -79,61 +93,13 @@ pub fn paint(
         },
         page.background,
     );
-    let first = first_row(scroll, scale);
-    // One row more on both sides, because places are rounded.
-    let (above, below) = (
-        (first - 1.0) / scale,
-        (first + canvas.height as f32 + 1.0) / scale,
-    );
-    for item in &page.items {
-        match item {
-            Item::Fill { rect, color } => {
-                if rect.y < below && rect.y + rect.height > above {
-                    let rect = Rect {
-                        x: rect.x * scale,
-                        y: rect.y * scale - first,
-                        width: rect.width * scale,
-                        height: rect.height * scale,
-                    };
-                    canvas.fill(rect, *color);
-                }
-            }
-            Item::Image { rect, clip, node } => {
-                if clip.y < below && clip.y + clip.height > above {
-                    let scaled = |rect: &Rect| Rect {
-                        x: rect.x * scale,
-                        y: rect.y * scale - first,
-                        width: rect.width * scale,
-                        height: rect.height * scale,
-                    };
-                    let (rect, clip) = (scaled(rect), scaled(clip));
-                    if pictures.draw(*node, Place { rect, clip, scale }, canvas) {
-                        continue;
-                    }
-                    let size = (rect.width.ceil() as u32, rect.height.ceil() as u32);
-                    if size.0 > 0
-                        && size.1 > 0
-                        && let Some(image) = pictures.get(*node, size)
-                    {
-                        canvas.picture(rect, clip, &image);
-                    }
-                }
-            }
-            Item::Text {
-                x,
-                baseline,
-                text,
-                font,
-                color,
-            } => {
-                if *baseline > above - font.size && *baseline < below + 2.0 * font.size {
-                    let place = (x * scale, baseline * scale - first);
-                    let font = font.scaled(scale);
-                    canvas.run(fonts, place, text, font, *color, canvas.columns());
-                }
-            }
-        }
-    }
+    let view = View {
+        scale,
+        shift: (0.0, 0.0),
+        corner: (0.0, first_row(scroll, scale)),
+        window: first_row(scroll, scale),
+    };
+    Painter::new(fonts, pictures, canvas).items(&page.items, view, canvas, 0);
 }
 
 fn blend(pixel: &mut u32, color: Color, coverage: u8) {
@@ -501,247 +467,4 @@ fn contrast(color: Color) -> [u8; 256] {
         let alpha = alpha + alpha * (1.0 - alpha) * bend;
         (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use fang_css::Family;
-
-    fn page(items: Vec<Item>) -> Page {
-        Page {
-            height: 100.0,
-            background: Color::WHITE,
-            items,
-            links: Vec::new(),
-        }
-    }
-
-    fn render(page: &Page, scroll: f32) -> Vec<u32> {
-        let mut pixels = vec![0; 40 * 20];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 40,
-            height: 20,
-        };
-        paint(page, &Fonts::new(), &NoPictures, scroll, 1.0, &mut canvas);
-        pixels
-    }
-
-    fn fill(x: f32, y: f32, width: f32, height: f32, color: Color) -> Item {
-        Item::Fill {
-            rect: Rect {
-                x,
-                y,
-                width,
-                height,
-            },
-            color,
-        }
-    }
-
-    #[test]
-    fn fills_blends_and_scrolls() {
-        let red = Color::rgb(0xff0000);
-        let found = render(&page(vec![fill(1.0, 12.0, 2.0, 1.0, red)]), 10.0);
-        assert_eq!(&found[80..84], [0xffffff, 0xff0000, 0xff0000, 0xffffff]);
-        assert_eq!(found.iter().filter(|pixel| **pixel != 0xffffff).count(), 2);
-        let half = Color {
-            a: 128,
-            ..Color::BLACK
-        };
-        assert_eq!(
-            render(&page(vec![fill(0.0, 0.0, 1.0, 1.0, half)]), 0.0)[0],
-            0x7f7f7f
-        );
-    }
-
-    #[test]
-    fn draws_smooth_shapes() {
-        let mut pixels = vec![0; 400];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 20,
-            height: 20,
-        };
-        let square = Rect {
-            x: 2.0,
-            y: 2.0,
-            width: 10.0,
-            height: 10.0,
-        };
-        canvas.rounded(square, 4.0, Color::WHITE);
-        canvas.line((-5.0, 15.0), (50.0, 15.0), 1.0, Color::WHITE);
-        canvas.ring((10.0, 10.0), 50.0, 1.0, Some((0.0, 1.0)), Color::WHITE);
-        assert_eq!((pixels[2 * 20 + 2], pixels[7 * 20 + 7]), (0, 0xffffff));
-        assert_eq!((pixels[7 * 20 + 2], pixels[7 * 20 + 1]), (0xffffff, 0));
-    }
-
-    #[test]
-    fn draws_only_inside() {
-        let mut pixels = vec![0; 100];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 10,
-            height: 10,
-        };
-        let clip = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let all = clip(-100.0, -100.0, 200.0, 200.0);
-        canvas.inside(clip(2.0, -3.0, 3.0, 5.0), |canvas, corner| {
-            assert_eq!((canvas.width, canvas.height, corner), (3, 2, (2.0, 0.0)));
-            canvas.fill(all, Color::WHITE);
-        });
-        for area in [clip(20.0, 0.0, 5.0, 5.0), clip(f32::NAN, 0.0, -5.0, 5.0)] {
-            canvas.inside(area, |_, _| panic!("nothing to draw"));
-        }
-        assert_eq!(pixels.iter().filter(|pixel| **pixel != 0).count(), 6);
-        assert_eq!((pixels[2], pixels[14], pixels[15]), (0xffffff, 0xffffff, 0));
-    }
-
-    #[test]
-    fn fades_from_what_was_there() {
-        let mut pixels = [0xff_8040, 0, 0x10_2030, 0xffffff];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 1,
-            height: 4,
-        };
-        let old = [0xffffff, 0x10_2030, 0];
-        canvas.fade_from(&old, 1, 0.0);
-        assert_eq!(canvas.pixels, [0xff_8040, 0xffffff, 0x10_2030, 0]);
-        canvas.fade_from(&[0xffffff; 3], 1, 1.0);
-        assert_eq!(canvas.pixels, [0xff_8040, 0xffffff, 0x10_2030, 0]);
-        canvas.fade_from(&[0, 0, 0xff_0080], 1, 0.5);
-        assert_eq!(canvas.pixels, [0xff_8040, 0x7f_7f7f, 0x08_1018, 0x7f_0040]);
-    }
-
-    #[test]
-    fn draws_a_part_of_a_ring() {
-        let ring = |part| {
-            let mut pixels = vec![0; 21 * 21];
-            let mut canvas = Canvas {
-                pixels: &mut pixels,
-                width: 21,
-                height: 21,
-            };
-            canvas.ring((10.5, 10.5), 8.0, 3.0, part, Color::WHITE);
-            // Right, bottom, left, top.
-            [(18, 10), (10, 18), (2, 10), (10, 2)].map(|(x, y)| pixels[y * 21 + x] != 0)
-        };
-        use std::f32::consts::PI;
-        assert_eq!(ring(None), [true; 4]);
-        // Three quarters, each time starting after another one.
-        assert_eq!(ring(Some((PI * 0.25, PI * 1.5))), [false, true, true, true]);
-        assert_eq!(ring(Some((PI * 0.75, PI * 1.5))), [true, false, true, true]);
-        assert_eq!(ring(Some((PI * 1.25, PI * 1.5))), [true, true, false, true]);
-    }
-
-    #[test]
-    fn draws_pictures() {
-        let rect = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let draw = |place: Rect, clip: Rect, pixels: &[u8]| {
-            let mut out = vec![0xffffff; 16];
-            let image = Image {
-                width: 2,
-                height: 1,
-                pixels: pixels.into(),
-                complete: true,
-            };
-            let mut canvas = Canvas {
-                pixels: &mut out,
-                width: 8,
-                height: 2,
-            };
-            canvas.picture(place, clip, &image);
-            out
-        };
-        // Red, and half transparent black.
-        let pixels = [255, 0, 0, 255, 0, 0, 0, 128];
-        let place = rect(1.0, 0.0, 2.0, 1.0);
-        assert_eq!(
-            draw(place, place, &pixels)[..4],
-            [0xffffff, 0xff0000, 0x7f7f7f, 0xffffff]
-        );
-        // Stretched pictures get smooth, and the clip cuts them.
-        let place = rect(-2.0, 0.0, 8.0, 5.0);
-        let found = draw(
-            place,
-            rect(0.0, 1.0, 4.0, 1.0),
-            &[0, 0, 0, 255, 255, 255, 255, 255],
-        );
-        assert_eq!(found[..8], [0xffffff; 8]);
-        assert!(found[8] < found[9] && found[9] < found[10] && found[10] < found[11]);
-        assert_eq!(found[12], 0xffffff);
-        let huge = rect(-1e30, -1e30, 3e30, 3e30);
-        draw(huge, huge, &pixels);
-    }
-
-    #[test]
-    fn fills_outlines_with_holes() {
-        let mut pixels = vec![0; 400];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 20,
-            height: 20,
-        };
-        let outside: &[_] = &[(-60, -60), (60, -60), (60, 60), (-60, 60)];
-        let hole: &[_] = &[(-20, -20), (-20, 20), (20, 20), (20, -20)];
-        canvas.outlines(&[outside, hole], (10.0, 10.0), 0.1, Color::WHITE);
-        let at = |x: usize, y: usize| pixels[y * 20 + x];
-        assert_eq!((at(3, 10), at(4, 10), at(7, 10)), (0, 0xffffff, 0xffffff));
-        assert_eq!((at(8, 10), at(11, 10), at(12, 10)), (0, 0, 0xffffff));
-        assert_eq!((at(10, 3), at(10, 4), at(15, 15)), (0, 0xffffff, 0xffffff));
-
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 20,
-            height: 20,
-        };
-        canvas.outlines(&[outside], (10.25, 10.0), 0.1, Color::WHITE);
-        assert_eq!(pixels[10 * 20 + 16], 0x404040);
-    }
-
-    #[test]
-    fn clips_everything_outside() {
-        let mut pixels = vec![0; 400];
-        let mut canvas = Canvas {
-            pixels: &mut pixels,
-            width: 20,
-            height: 20,
-        };
-        let square: &[_] = &[(-100, -100), (100, -100), (100, 100), (-100, 100)];
-        for center in [(-50.0, 5.0), (0.0, 0.0), (20.0, 20.0), (90.0, 90.0)] {
-            canvas.outlines(&[square], center, 0.2, Color::WHITE);
-        }
-        assert_eq!((pixels[0], pixels[399]), (0xffffff, 0xffffff));
-
-        let text = |x, baseline| Item::Text {
-            x,
-            baseline,
-            text: "Wğ".into(),
-            font: Font::new(Family::Sans, 30.0),
-            color: Color::BLACK,
-        };
-        let huge = 1e30;
-        render(
-            &page(vec![
-                fill(-huge, -huge, 3.0 * huge, 3.0 * huge, Color::BLACK),
-                fill(f32::NAN, 0.0, f32::INFINITY, 5.0, Color::BLACK),
-                fill(50.0, 0.0, 5.0, 5.0, Color::BLACK),
-                text(-10.0, 5.0),
-                text(35.0, 25.0),
-            ]),
-            0.0,
-        );
-    }
 }
