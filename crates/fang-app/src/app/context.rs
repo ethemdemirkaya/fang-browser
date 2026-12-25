@@ -25,6 +25,7 @@ pub enum Choice {
     Forward,
     SavePage,
     OpenLink,
+    OpenPrivate,
     SaveLink,
     CopyLink,
     OpenPicture,
@@ -129,7 +130,11 @@ impl App {
         let link = web(target.link.as_ref());
         let picture = web(target.picture.as_ref());
         if link.is_some() {
-            groups.push(vec![row(text.open_link_in_tab, "", Choice::OpenLink)]);
+            let mut group = vec![row(text.open_link_in_tab, "", Choice::OpenLink)];
+            if !self.private {
+                group.push(row(text.open_link_private, "", Choice::OpenPrivate));
+            }
+            groups.push(group);
             groups.push(vec![
                 row(text.save_link, "", Choice::SaveLink),
                 row(text.copy_link, "", Choice::CopyLink),
@@ -288,6 +293,11 @@ impl App {
             Choice::OpenLink => {
                 if let Some(url) = link {
                     self.open(url, page, true);
+                }
+            }
+            Choice::OpenPrivate => {
+                if link.is_some() {
+                    self.open_private(link);
                 }
             }
             Choice::SaveLink => {

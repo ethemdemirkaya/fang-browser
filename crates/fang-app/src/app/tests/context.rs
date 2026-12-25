@@ -352,3 +352,57 @@ fn the_address_bar_has_a_menu() {
     browser.click_on(text.paste_and_go);
     assert_eq!(browser.address(), format!("{site}/next"));
 }
+
+#[test]
+fn copies_from_private_windows_are_marked() {
+    let _guard = SHARED.lock();
+    let (dir, text) = (TempDir::new(), strings());
+    let (site, _) = site();
+    for private in [false, true] {
+        let mut browser = match private {
+            true => Browser::start_private(dir.path()),
+            false => Browser::start(dir.path(), None),
+        };
+        browser.go(&site);
+        let copies = |wanted: &str| assert_eq!(COPIED.take(), (wanted.to_owned(), private));
+        // From the text of the page, its fields, a menu and the address bar.
+        browser.press(CTRL, "a");
+        browser.press(CTRL, "c");
+        let (all, hidden) = COPIED.take();
+        assert!(all.starts_with("Birinci satır") && hidden == private);
+        browser.click(browser.on_line(40.0, 6), Button::Left);
+        browser.press(CTRL, "a");
+        browser.press(CTRL, "c");
+        copies("yazı");
+        browser.right_click(12.0, 2);
+        browser.click_on(text.copy_link);
+        copies(&format!("{site}/next"));
+        browser.press(CTRL, "l");
+        browser.press(CTRL, "c");
+        copies(&format!("{site}/"));
+        browser.close();
+    }
+}
+
+#[test]
+fn opens_links_in_a_private_window() {
+    let _guard = SHARED.lock();
+    let (dir, text) = (TempDir::new(), strings());
+    let (mut browser, site, asked) = start(&dir);
+    browser.right_click(12.0, 2);
+    browser.picture("menu-link-private.png");
+    browser.click_on(text.open_link_private);
+    // Tests cannot start the program, so there is a notice instead. This window loads nothing.
+    assert_eq!(browser.notices(), 1);
+    assert_eq!(browser.addresses(), [format!("{site}/")]);
+    assert!(!asked.lock().unwrap().contains(&"/next".to_owned()));
+    // On a page without a link, and in a private window, the row makes no sense.
+    browser.right_click(300.0, 0);
+    assert!(browser.find(text.open_link_private).is_none());
+    browser.close();
+    let mut browser = Browser::start_private(dir.path());
+    browser.go(&site);
+    browser.right_click(12.0, 2);
+    assert!(browser.find(text.open_link_in_tab).is_some());
+    assert!(browser.find(text.open_link_private).is_none());
+}
