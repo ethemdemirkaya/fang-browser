@@ -344,7 +344,6 @@ pub struct Strings {
     pub redo: &'static str,
     pub back: &'static str,
     pub forward: &'static str,
-    pub copy_address: &'static str,
     pub save_page: &'static str,
     /// Between whole numbers and their parts.
     pub decimal: &'static str,
@@ -714,7 +713,6 @@ const ENGLISH: Strings = Strings {
     redo: "Redo",
     back: "Back",
     forward: "Forward",
-    copy_address: "Copy address",
     save_page: "Save page as…",
     decimal: ".",
     weekdays: [
@@ -1080,7 +1078,6 @@ const TURKISH: Strings = Strings {
     redo: "Yinele",
     back: "Geri",
     forward: "İleri",
-    copy_address: "Adresi kopyala",
     save_page: "Sayfayı farklı kaydet…",
     decimal: ",",
     weekdays: [

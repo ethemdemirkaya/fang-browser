@@ -154,7 +154,7 @@ impl App {
             let mut group = vec![row(text.copy, "Ctrl+C", Choice::Copy)];
             match typed_address(selected).filter(is_web) {
                 Some(url) => {
-                    let label = text.go_to.replace("{}", &short(&shown_address(&url)));
+                    let label = text.go_to.replace("{}", &short(shown_address(&url)));
                     group.push(row(label, "", Choice::GoTo));
                 }
                 None => {

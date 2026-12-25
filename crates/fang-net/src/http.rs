@@ -61,7 +61,7 @@ pub(crate) fn words<'a>(
 pub fn strong_validator(headers: &[(String, String)]) -> Option<&str> {
     if let Some(tag) = header(headers, "etag") {
         let whole = tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"');
-        return Some(tag).filter(|_| whole);
+        return whole.then_some(tag);
     }
     let changed = header(headers, "last-modified")?;
     let sent = date::parse(header(headers, "date")?)?;
