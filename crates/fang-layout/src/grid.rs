@@ -256,10 +256,10 @@ fn size_tracks(
         });
         grow(&mut sizes, demand.max, &|track| wants_max(track.min));
         grow(&mut limits, demand.min, &|track| {
-            fixed(track.max).is_none() && share(track).is_none()
+            !flexible && fixed(track.max).is_none()
         });
         grow(&mut limits, demand.max, &|track| {
-            is_auto(track.max) || wants_max(track.max)
+            !flexible && (is_auto(track.max) || wants_max(track.max))
         });
     }
     for (limit, size) in limits.iter_mut().zip(&sizes) {

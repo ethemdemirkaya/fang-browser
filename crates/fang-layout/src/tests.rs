@@ -897,6 +897,15 @@ fn places_grid_items_by_the_names_of_lines() {
 }
 
 #[test]
+fn high_items_only_stretch_flexible_grid_rows() {
+    let css = "main{display:grid;grid-template:min-content 1fr / 50px 50px}\
+               div{background:red;height:10px} aside{grid-row:1/3;height:90px}";
+    let found = page("<main><aside></aside><div></div><div></div></main>", css);
+    let tops: Vec<_> = fills(&found).iter().map(|rect| rect.y).collect();
+    assert_eq!(tops, [0.0, 10.0]);
+}
+
+#[test]
 fn repeats_and_aligns_grid_tracks() {
     let html = "<b></b><b></b><b></b>";
     let grid = "display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr))";
