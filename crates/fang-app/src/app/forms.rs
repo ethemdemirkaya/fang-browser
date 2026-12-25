@@ -5,6 +5,7 @@
 use super::view::{Panel, rect};
 use super::{App, Event, Focus, Overlay};
 use crate::notice::{font, wrap};
+use crate::page::{Going, Reload};
 use crate::post::{Post, endings};
 use crate::strings::strings;
 use crate::tabs::is_web;
@@ -44,6 +45,19 @@ pub struct Grants {
     picking: Option<u64>,
     /// When a dialog about a form opened.
     asked: Option<Instant>,
+}
+
+/// How a script leaves its page.
+enum Move {
+    /// To an address, and whether the person has just used the page.
+    Script(Going, bool),
+    /// With a form, or a link that it clicked, without the person.
+    Form(Submission),
+}
+
+/// Only addresses of the web can be opened by a page.
+fn web_address(text: &str) -> Option<Url> {
+    Url::parse(text).ok().filter(is_web)
 }
 
 pub fn take_fresh(at: &mut Option<Instant>) -> bool {
@@ -171,11 +185,10 @@ impl App {
             }
             _ => {
                 let text = text.filter(|text| !text.contains(char::is_control));
-                let used = text.filter(|_| typing || arrows);
-                if let Some(text) = used {
+                if let Some(text) = text.filter(|_| typing || arrows || status.keys) {
                     self.send_text(text);
                 }
-                return used.is_some();
+                return text.is_some() && (typing || arrows);
             }
         };
         let (key, wanted) = match named {
@@ -199,7 +212,8 @@ impl App {
             NamedKey::Delete => (PageKey::Delete, typing),
             _ => return false,
         };
-        if wanted {
+        // Scripts hear of the others too, but the browser still uses them.
+        if wanted || status.keys {
             self.send_key(key, control);
         }
         wanted
@@ -243,6 +257,7 @@ impl App {
         let Some(loaded) = &mut self.tabs.current_mut().loaded else {
             return;
         };
+        let has_scripts = loaded.scripts;
         let wishes = loaded.take_wishes();
         let shown = self.tabs.current().shown;
         if let Some((y, height)) = wishes.reveal {
@@ -272,12 +287,119 @@ impl App {
             self.grants.picking = Some(page);
             self.ask_for_files(&pick);
         }
-        if let Some(submission) = wishes.submit
-            && matches!(self.overlay, Overlay::None)
-            && take_fresh(&mut self.grants.touched)
-        {
-            self.submit(submission);
+        if let Some(y) = wishes.scroll {
+            self.scroll_to(y);
         }
+        let touched = self.grants.touched;
+        if let Some(submission) = wishes.submit {
+            if matches!(self.overlay, Overlay::None) && take_fresh(&mut self.grants.touched) {
+                return self.submit(submission);
+            } else if has_scripts {
+                return self.move_on(self.tabs.active(), Move::Form(submission));
+            }
+        }
+        if let Some(going) = wishes.going {
+            if !going.new_tab {
+                let touched = touched.is_some_and(|at| at.elapsed() < GRANT);
+                self.move_on(self.tabs.active(), Move::Script(going, touched));
+            } else if matches!(self.overlay, Overlay::None)
+                && take_fresh(&mut self.grants.touched)
+                && let Some(url) = web_address(&going.url)
+            {
+                let from = self.tabs.current().url().cloned();
+                self.open(url, from, true);
+            }
+        }
+    }
+
+    /// Scripts of a tab in the background may only go to another page in it.
+    pub fn follow_hidden(&mut self, index: usize) {
+        let tab = self.tabs.get_mut(index);
+        let Some(loaded) = tab.and_then(|tab| tab.loaded.as_mut()) else {
+            return;
+        };
+        let has_scripts = loaded.scripts;
+        let wishes = loaded.take_wishes();
+        if let Some(submission) = wishes.submit
+            && has_scripts
+        {
+            self.move_on(index, Move::Form(submission));
+        } else if let Some(going) = wishes.going
+            && !going.new_tab
+        {
+            self.move_on(index, Move::Script(going, false));
+        }
+    }
+
+    /// A script takes its own tab to another page. Without the person this only works a few
+    /// times in a row, opens no window and leaves no step in the history, so that the way back
+    /// is not blocked.
+    fn move_on(&mut self, index: usize, to: Move) {
+        let is_active = index == self.tabs.active();
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(loaded) = tab
+            .loaded
+            .as_ref()
+            .filter(|loaded| loaded.problem.is_none())
+        else {
+            return;
+        };
+        let from = loaded.url.clone();
+        let mut replace = false;
+        let (url, post, secret, touched) = match to {
+            Move::Script(going, touched) => {
+                let Some(url) = web_address(&going.url) else {
+                    return;
+                };
+                replace = going.replace;
+                (url, None, false, touched)
+            }
+            Move::Form(submission) => {
+                let Some(mut url) = web_address(&submission.url) else {
+                    return;
+                };
+                // The person is only asked about forms that they sent.
+                let insecure = from.scheme() == "https" && url.scheme() == "http";
+                let has_entries = submission.entries.is_some();
+                if submission.new_tab || insecure && has_entries {
+                    return;
+                }
+                let mut post = None;
+                if let Some(entries) = submission.entries {
+                    if submission.post {
+                        let (encoding, secret) = (submission.encoding, submission.secret);
+                        post = Some(Post::new(encoding, &entries, &loaded.files, secret));
+                    } else {
+                        url.set_query(Some(&query(&entries)));
+                    }
+                }
+                (url, post, submission.secret, false)
+            }
+        };
+        if !touched && !tab.may_move() {
+            return;
+        }
+        let reload = if post.is_none() && url == from {
+            Reload::Page
+        } else {
+            Reload::Nothing
+        };
+        if !touched {
+            tab.limit_files(is_active);
+        }
+        let step = tab.step();
+        tab.from = Some(from);
+        tab.submit(url, post, secret);
+        if replace || !touched {
+            tab.forget_step(step);
+        }
+        if is_active {
+            self.end_find();
+        }
+        self.load(index, Some(false), reload);
+        self.changed();
     }
 
     fn submit(&mut self, submission: Submission) {

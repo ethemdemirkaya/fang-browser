@@ -24,6 +24,18 @@ const TYPING: Duration = Duration::from_secs(1);
 /// Space between the edge of the window and what is scrolled into it.
 const MARGIN: f32 = 20.0;
 
+/// What the person did, if scripts have to hear of it before it has an effect, or after.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deed {
+    /// Clicked with the keyboard. The second one asks for a new tab.
+    Click(NodeId, bool),
+    Submit(NodeId),
+    /// Pressed Enter in a field.
+    Enter,
+    /// Changed a control, by typing this text. The last one: the change is complete.
+    Edited(NodeId, Option<String>, bool),
+}
+
 /// A page that is being used, with everything that this needs.
 pub struct Desk<'a> {
     pub doc: &'a mut Document,
@@ -41,6 +53,9 @@ pub struct Desk<'a> {
     /// Messages for the browser process.
     pub out: Vec<FromPage>,
     pub change: Change,
+    /// Scripts hear of everything first. Then this only notes what would happen.
+    pub scripted: bool,
+    pub deeds: Vec<Deed>,
 }
 
 impl Desk<'_> {
@@ -51,6 +66,7 @@ impl Desk<'_> {
             fonts: self.fonts,
             forms: self.forms,
             pictures: self.pictures,
+            boxes: false,
         }
     }
 
@@ -112,7 +128,7 @@ impl Desk<'_> {
 
     // The focus.
 
-    pub(super) fn can_focus(&self, id: NodeId) -> bool {
+    pub fn can_focus(&self, id: NodeId) -> bool {
         let Some(element) = self.doc.element(id) else {
             return false;
         };
@@ -121,7 +137,7 @@ impl Desk<'_> {
             None => match &*element.name {
                 "a" => element.attr("href").is_some(),
                 "summary" => true,
-                _ => false,
+                _ => self.scripted && element.attr("tabindex").is_some(),
             },
         }
     }
@@ -203,7 +219,7 @@ impl Desk<'_> {
     }
 
     /// Asks for this element to be scrolled into the window.
-    fn reveal(&mut self, id: NodeId) {
+    pub fn reveal(&mut self, id: NodeId) {
         let Some(area) = areas(self.layout, id).next() else {
             return;
         };
@@ -260,7 +276,7 @@ impl Desk<'_> {
     }
 
     /// The row of the open list at this place. `Some(None)` is its edge.
-    fn over_popup(&self, x: f32, y: f32) -> Option<Option<usize>> {
+    pub fn over_popup(&self, x: f32, y: f32) -> Option<Option<usize>> {
         let place = self
             .popup_place()
             .filter(|place| place.area.contains(x, y))?;
@@ -352,6 +368,9 @@ impl Desk<'_> {
         self.forms.selection.mouse = None;
         let pressed = self.forms.active;
         self.set_active(None);
+        if self.scripted {
+            return;
+        }
         let found = hit(self.layout, x, y + self.look.scroll);
         let Some(id) = pressed.filter(|_| pressed == found) else {
             return;
@@ -369,6 +388,9 @@ impl Desk<'_> {
 
     /// What a click does, with the mouse or the keyboard. `at` is the place in the element.
     fn click(&mut self, id: NodeId, at: (i32, i32), new_tab: bool) {
+        if self.scripted {
+            return self.deeds.push(Deed::Click(id, new_tab));
+        }
         if named(self.doc, id, "label") {
             let Some(target) = labelled(self.doc, id).filter(|id| self.can_focus(*id)) else {
                 return;
@@ -402,6 +424,13 @@ impl Desk<'_> {
                     self.change.add(Change::STYLES);
                 }
             }
+            _ => self.activate(id, new_tab),
+        }
+    }
+
+    /// Does what clicks on elements mean that are not only about a control.
+    pub fn activate(&mut self, id: NodeId, new_tab: bool) {
+        match kind(self.doc, id) {
             Some(Kind::File) => {
                 self.forms.picking = Some(id);
                 let accept = self.doc.element(id).and_then(|field| field.attr("accept"));
@@ -422,7 +451,6 @@ impl Desk<'_> {
         if let Some(details) = details.filter(|id| named(self.doc, *id, "details")) {
             let open = !has(self.doc, details, "open");
             toggle(self.doc, summary, open);
-            self.forms.toggled.insert(summary, open);
             self.change.add(Change::STYLES);
         }
     }
@@ -516,6 +544,8 @@ impl Desk<'_> {
 
     /// Changes what a control holds, and finds the styles again if that matters to them.
     fn edited(&mut self, id: NodeId, change: impl FnOnce(&mut Self)) {
+        let done = !kind(self.doc, id).is_some_and(Kind::is_text);
+        self.deeds.push(Deed::Edited(id, None, done));
         let ids = [Some(id), form_of(self.doc, id)];
         let ids = ids.into_iter().flatten();
         let watched: Vec<_> = [State::PlaceholderShown, State::Valid, State::Invalid]
@@ -566,6 +596,9 @@ impl Desk<'_> {
                     }
                 }
                 self.change_text(id, |editor| editor.insert(&text));
+                if let Some(Deed::Edited(_, new, _)) = self.deeds.last_mut() {
+                    *new = Some(text);
+                }
             }
             _ => {}
         }
@@ -957,11 +990,22 @@ impl Desk<'_> {
         if let Some(form) = form_of(self.doc, field)
             && let Some(button) = Plan::implicit(self.doc, form)
         {
-            self.submit(form, button, (0, 0), false);
+            match button {
+                _ if !self.scripted => self.submit(form, button, (0, 0), false),
+                Some(button) => self.deeds.extend([Deed::Enter, Deed::Click(button, false)]),
+                None => self.deeds.extend([Deed::Enter, Deed::Submit(form)]),
+            }
         }
     }
 
     fn submit(&mut self, form: NodeId, button: Option<NodeId>, at: (i32, i32), new_tab: bool) {
+        if self.check_form(form, button) {
+            self.send_form(form, button, at, new_tab);
+        }
+    }
+
+    /// Whether everything that was entered is right. If not, the person sees what is wrong.
+    pub fn check_form(&mut self, form: NodeId, button: Option<NodeId>) -> bool {
         if Plan::is_checked(self.doc, form, button)
             && let Some((field, fault)) = self.forms.controls.first_fault(self.doc, form)
             // Nobody can correct what is not visible. Then the server has to complain.
@@ -970,8 +1014,19 @@ impl Desk<'_> {
             self.focus(Some(field), true);
             self.forms.bubble = Some((field, message(&fault)));
             self.change.add(Change::PAINT);
-            return self.reveal(field);
+            self.reveal(field);
+            return false;
         }
+        true
+    }
+
+    pub fn send_form(
+        &mut self,
+        form: NodeId,
+        button: Option<NodeId>,
+        at: (i32, i32),
+        new_tab: bool,
+    ) {
         let plan = Plan::new(
             self.doc,
             &self.forms.controls,

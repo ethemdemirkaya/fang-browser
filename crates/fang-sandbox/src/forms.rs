@@ -142,6 +142,10 @@ pub struct Status {
     pub down: bool,
     /// The person entered something that would be lost with the page.
     pub filled: bool,
+    /// Scripts may handle clicks on links, so the page opens them itself.
+    pub clicks: bool,
+    /// Scripts listen to all keys.
+    pub keys: bool,
 }
 
 /// A form that wants to be sent. The browser process builds the request itself, so a page
@@ -320,7 +324,15 @@ impl Status {
             Wants::Arrows => 2,
             Wants::Text => 3,
         });
-        for flag in [self.open, self.text, self.up, self.down, self.filled] {
+        for flag in [
+            self.open,
+            self.text,
+            self.up,
+            self.down,
+            self.filled,
+            self.clicks,
+            self.keys,
+        ] {
             out.u8(flag.into());
         }
     }
@@ -339,6 +351,8 @@ impl Status {
             up: from.bool()?,
             down: from.bool()?,
             filled: from.bool()?,
+            clicks: from.bool()?,
+            keys: from.bool()?,
         })
     }
 }

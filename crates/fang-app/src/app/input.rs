@@ -391,13 +391,20 @@ impl App {
                     return self.press_notice_button(button);
                 }
                 self.look_under_mouse();
+                let loaded = self.tabs.current().loaded.as_ref();
+                // Scripts of the page hear of the click first, and may prevent it.
+                let clicks = loaded.is_some_and(|loaded| loaded.status.clicks);
                 self.drag = match self.link() {
                     Some(url) => {
                         // The click is only complete when the button goes up. Until then there
                         // is time to connect.
                         let from = self.tabs.current().loaded.as_ref().map(|page| &page.url);
                         Loader::shared().preconnect(url, from);
-                        Drag::Link(url.clone())
+                        if clicks {
+                            Drag::Page
+                        } else {
+                            Drag::Link(url.clone())
+                        }
                     }
                     None => Drag::Page,
                 };

@@ -522,6 +522,7 @@ dependencies = [
  "fang-net",
  "fang-paint",
  "fang-sandbox",
+ "fang-script",
  "fang-shields",
  "fang-store",
  "fang-text",

@@ -14,6 +14,7 @@ mod app;
 mod backdrop;
 mod compile;
 mod content;
+mod decode;
 mod downloads;
 mod filters;
 mod find;
@@ -31,11 +32,13 @@ mod private;
 mod profile;
 mod renderer;
 mod select;
+mod stage;
 mod strings;
 mod tabs;
 #[cfg(test)]
 mod test;
 mod window;
+mod zone;
 
 use fang_net::{Url, parse_address};
 use fang_paint::Canvas;

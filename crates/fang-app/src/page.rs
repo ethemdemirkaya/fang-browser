@@ -15,7 +15,7 @@ use crate::strings::strings;
 use crate::tabs::is_web;
 use fang_forms::File;
 use fang_image::Format;
-use fang_net::{CacheMode, Cancel, Error, Kind, Partial, Receiver, Response, Url};
+use fang_net::{CacheMode, Cancel, Error, Kind, Partial, Receiver, Request, Response, Url};
 use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
 use fang_sandbox::message::{
     Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
@@ -32,18 +32,26 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-/// A page process may not ask for more. Honest ones stop earlier.
-const MAX_FILES: usize = MAX_PICTURES + MAX_DOWNLOADS + 100;
+/// A page process may not ask for more. Honest ones stop there, which is a lot for pictures,
+/// scripts, style sheets and fonts together.
+pub const MAX_FILES: usize = MAX_PICTURES + MAX_DOWNLOADS + 2000;
 const MAX_NAMES: usize = 64;
 const DOWNLOADS: usize = 6;
-/// A page that does not answer for so long probably never will.
-const HUNG: Duration = Duration::from_secs(5);
+/// A page that does not answer for so long probably never will. Longer than a script may run
+/// at a time, because such a page goes on when the script was stopped.
+const HUNG: Duration = Duration::from_secs(8);
 
 static MODE: OnceLock<Mode> = OnceLock::new();
 
 /// Runs pages with all rights. For developers only, and the window says so.
 pub fn turn_sandbox_off() {
     let _ = MODE.set(Mode::Open);
+}
+
+/// Whether lines that scripts write for developers are printed.
+fn has_console() -> bool {
+    static CONSOLE: OnceLock<bool> = OnceLock::new();
+    *CONSOLE.get_or_init(|| std::env::var_os("FANG_CONSOLE").is_some())
 }
 
 pub fn is_sandboxed() -> bool {
@@ -192,6 +200,18 @@ pub struct Wishes {
     pub target: Option<(u32, Target)>,
     /// A part of the page that should be visible: top and height.
     pub reveal: Option<(f32, f32)>,
+    /// A script goes to another address.
+    pub going: Option<Going>,
+    /// A script scrolls to this height.
+    pub scroll: Option<f32>,
+}
+
+/// Where a script wants to go.
+pub struct Going {
+    pub url: String,
+    /// Without a way back to this page.
+    pub replace: bool,
+    pub new_tab: bool,
 }
 
 /// What the page process has told so far. The threads write it, the window reads it.
@@ -216,6 +236,8 @@ struct State {
     wishes: Wishes,
     /// The shown address was asked with POST.
     posted: bool,
+    /// The page may run scripts.
+    scripts: bool,
     problem: Option<Problem>,
     /// [`Event::Page`] was sent. It is sent only once.
     reported: bool,
@@ -367,6 +389,7 @@ fn load_with(
             status: Status::default(),
             wishes: Wishes::default(),
             posted: order.post.is_some(),
+            scripts: false,
             problem: None,
             reported: false,
             notified: false,
@@ -399,6 +422,7 @@ fn load_with(
         let mut feed = Feed {
             link: &link,
             send,
+            from: order.from.clone(),
             look: order.look,
             sent: None,
             posted: false,
@@ -431,6 +455,7 @@ fn kind_of(headers: &[(String, String)]) -> &str {
 /// Decides whether an answer is shown or saved.
 struct Reader<'a, 'b> {
     feed: &'a mut Feed<'b>,
+    loader: &'a Loader,
     order: &'a Order,
     cancel: &'a Cancel,
     file: Option<Turned>,
@@ -470,7 +495,7 @@ impl Receiver for Reader<'_, '_> {
         let kind = kind_of(answer.headers);
         self.feed.posted = answer.method == "POST";
         if is_supported(kind) {
-            self.feed.add(answer.url, kind, answer.body);
+            self.feed.add(self.loader, answer.url, kind, answer.body);
         }
     }
 }
@@ -504,6 +529,7 @@ fn picture_page(url: &Url) -> String {
 struct Feed<'a> {
     link: &'a Link,
     send: Sender<ToPage>,
+    from: Option<Url>,
     look: Look,
     /// The address, and how much of the body the page process has.
     sent: Option<(Url, usize)>,
@@ -536,6 +562,7 @@ impl Feed<'_> {
         };
         let mut reader = Reader {
             feed: self,
+            loader,
             order,
             cancel,
             file: None,
@@ -550,11 +577,12 @@ impl Feed<'_> {
                 let kind = kind_of(&response.headers);
                 self.posted = response.method == "POST";
                 if is_supported(kind) {
-                    self.add(&response.url, kind, &response.body);
+                    self.add(loader, &response.url, kind, &response.body);
                     let _ = self.send.send(ToPage::End);
                 } else if is_picture(kind) {
                     let page = picture_page(&response.url);
-                    self.add(&response.url, "text/html; charset=utf-8", page.as_bytes());
+                    let kind = "text/html; charset=utf-8";
+                    self.add(loader, &response.url, kind, page.as_bytes());
                     let _ = self.send.send(ToPage::End);
                 } else {
                     self.link.change(|state| {
@@ -587,7 +615,7 @@ impl Feed<'_> {
         }
     }
 
-    fn add(&mut self, url: &Url, kind: &str, body: &[u8]) {
+    fn add(&mut self, loader: &Loader, url: &Url, kind: &str, body: &[u8]) {
         let same = self
             .sent
             .take()
@@ -599,14 +627,25 @@ impl Feed<'_> {
                 return self.link.fail(Problem::Load(detail));
             }
             None => {
+                // Before anything of the page can run.
+                let scripts = !loader.shields().rules_on(url).no_scripts;
                 self.link.change(|state| {
                     state.url = url.clone();
                     state.posted = self.posted;
+                    state.scripts = scripts;
                 });
+                // Another site only learns as much as its server did.
+                let from = self.from.as_ref();
+                let from = from.and_then(|from| Request::link(url.clone(), from).referer());
                 let _ = self.send.send(ToPage::Open {
                     url: url.as_str().to_owned(),
                     kind: short(kind),
                     look: self.look,
+                    from: from
+                        .filter(|from| from.len() <= MAX_URL)
+                        .unwrap_or_default(),
+                    scripts,
+                    log: has_console(),
                 });
                 0
             }
@@ -801,6 +840,38 @@ impl Files {
                 self.link
                     .change(|state| state.wishes.target = Some((number, target)));
             }
+            FromPage::Cookies => {
+                let text = self.loader.script_cookies(&self.page_with_scripts()?);
+                write(&self.to, &ToPage::Cookies(text)).ok()?;
+            }
+            FromPage::SetCookie(text) => {
+                self.loader
+                    .set_script_cookie(&self.page_with_scripts()?, &text);
+            }
+            FromPage::Navigate {
+                url,
+                replace,
+                new_tab,
+            } => {
+                self.page_with_scripts()?;
+                let going = Going {
+                    url,
+                    replace,
+                    new_tab,
+                };
+                self.link.change(|state| state.wishes.going = Some(going));
+            }
+            FromPage::Scroll(y) => {
+                self.link.change(|state| state.wishes.scroll = Some(y));
+            }
+            FromPage::Log(text) => {
+                if !has_console() {
+                    return None;
+                }
+                // Escape sequences could do something to the terminal.
+                let text = text.replace(|c: char| c.is_control() && c != '\n', " ");
+                let _ = writeln!(io::stderr(), "page {}: {text}", self.link.id);
+            }
             FromPage::Found { number, found } => {
                 self.link.change(|state| state.found = (number, found));
             }
@@ -824,6 +895,12 @@ impl Files {
             }
         }
         Some(())
+    }
+
+    /// The address of the page, which only this side decides. `None` if it runs no scripts.
+    fn page_with_scripts(&self) -> Option<Url> {
+        let state = self.link.state();
+        state.scripts.then(|| state.url.clone())
     }
 
     fn load(&self, id: u32, kind: Wanted, url: Url) {
@@ -870,9 +947,11 @@ fn fetch(
         Wanted::Image => loader.resource(Kind::Image, url, top, cancel, cache),
         Wanted::Icon => loader.icon(url, top, cancel, cache),
         Wanted::Font => loader.resource(Kind::Font, url, top, cancel, cache),
+        Wanted::Script => loader.resource(Kind::Script, url, top, cancel, cache),
+        Wanted::Module => loader.module(url, top, cancel, cache),
     };
     let response = response.ok()?;
-    may_have(kind, &response).then(|| {
+    may_have(kind, &response, top.0).then(|| {
         let kind = response.header("content-type").unwrap_or("").to_owned();
         (kind, response.body)
     })
@@ -880,8 +959,9 @@ fn fetch(
 
 /// A page can name any address, and cookies go along with the request. Without this check, a
 /// page process that was taken over could read the mail of the person as a "picture".
-fn may_have(kind: Wanted, response: &Response) -> bool {
+fn may_have(kind: Wanted, response: &Response, page: &Url) -> bool {
     let mime = response.header("content-type").map(mime);
+    let is_own = response.url.origin() == page.origin();
     response.status == 200
         && match kind {
             Wanted::Style => mime.is_none_or(|mime| mime == "text/css"),
@@ -891,7 +971,45 @@ fn may_have(kind: Wanted, response: &Response) -> bool {
                 format => format.is_some(),
             },
             Wanted::Font => fang_text::is_font(&response.body),
+            Wanted::Script => match mime {
+                Some(mime) if is_script(&mime) => true,
+                _ if is_strict(response) => false,
+                Some(mime) if is_own => {
+                    let other = ["image/", "audio/", "video/", "text/csv"];
+                    !other.iter().any(|kind| mime.starts_with(kind))
+                }
+                Some(mime) if mime != "text/plain" && mime != "application/octet-stream" => false,
+                _ => is_own || !looks_like_data(&response.body),
+            },
+            Wanted::Module => {
+                mime.is_some_and(|mime| is_script(&mime))
+                    && (is_own || response.is_shared_with(page))
+            }
         }
+}
+
+/// The types that servers use for JavaScript.
+fn is_script(mime: &str) -> bool {
+    let Some((group, name)) = mime.split_once('/') else {
+        return false;
+    };
+    let name = name.strip_prefix("x-").unwrap_or(name);
+    matches!(group, "text" | "application") && matches!(name, "javascript" | "ecmascript")
+        || group == "text" && (name.starts_with("javascript1.") || name == "jscript")
+}
+
+/// The server says that its types are right.
+fn is_strict(response: &Response) -> bool {
+    let options = response.header("x-content-type-options");
+    options.is_some_and(|options| options.trim().eq_ignore_ascii_case("nosniff"))
+}
+
+/// Whether this may be a page or data of another site, and no script.
+fn looks_like_data(body: &[u8]) -> bool {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let first = body.trim_ascii_start().first();
+    // Without a byte order mark, a zero is also a sign of UTF-16.
+    first.is_none_or(|first| matches!(first, b'<' | b'{' | b'[' | b')' | 0 | 0xfe | 0xff))
 }
 
 /// A page of a tab, as the window sees it.
@@ -917,6 +1035,8 @@ pub struct Loaded {
     /// Which keys the page wants, and what is under the mouse.
     pub status: Status,
     pub posted: bool,
+    /// The page may run scripts, which can do some things without the person.
+    pub scripts: bool,
     wishes: Wishes,
     /// The page knows that keys go to it.
     active: bool,
@@ -1015,6 +1135,7 @@ impl Loaded {
             jump: None,
             status: Status::default(),
             posted: state.posted,
+            scripts: state.scripts,
             wishes: Wishes::default(),
             active: true,
             used: None,
@@ -1043,6 +1164,7 @@ impl Loaded {
             jump: None,
             status: Status::default(),
             posted: true,
+            scripts: false,
             wishes: Wishes::default(),
             active: true,
             used: None,
@@ -1122,6 +1244,7 @@ impl Loaded {
         self.save.clone_from(&state.save);
         self.status = state.status;
         self.posted = state.posted;
+        self.scripts = state.scripts;
         let new = std::mem::take(&mut state.wishes);
         let own = &mut self.wishes;
         own.submit = new.submit.or(own.submit.take());
@@ -1129,6 +1252,8 @@ impl Loaded {
         own.copy = new.copy.or(own.copy.take());
         own.target = new.target.or(own.target.take());
         own.reveal = new.reveal.or(own.reveal);
+        own.going = new.going.or(own.going.take());
+        own.scroll = new.scroll.or(own.scroll);
         self.waiting = state.waiting;
         if let Some(icon) = state.icon.take() {
             self.icon = Some(icon);

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -28,6 +28,9 @@ pub const MAX_COPY: usize = 16 << 20;
 pub const MAX_FIND: usize = 4 << 10;
 /// Name of an installed font.
 pub const MAX_FONT_NAME: usize = 256;
+/// What a script can write into `document.cookie` at once, and lines for developers.
+pub const MAX_COOKIE: usize = 8 << 10;
+pub const MAX_LOG: usize = 8 << 10;
 /// Larger windows than any screen are refused. This also limits the shared memory.
 pub const MAX_SIDE: u32 = 16_384;
 
@@ -79,6 +82,9 @@ pub enum Wanted {
     /// The small picture of the site.
     Icon,
     Font,
+    Script,
+    /// A script of the newer kind. Another site has to allow it, and gets no cookies.
+    Module,
 }
 
 /// The picture of a site as pixels: red, green, blue, alpha, premultiplied.
@@ -116,6 +122,12 @@ pub enum ToPage {
         /// The `Content-Type`.
         kind: String,
         look: Look,
+        /// The page with the link that led here, for scripts. Empty if there was none.
+        from: String,
+        /// Scripts may run.
+        scripts: bool,
+        /// Somebody reads [`FromPage::Log`].
+        log: bool,
     },
     /// The next piece of the document.
     Body(Vec<u8>),
@@ -148,6 +160,8 @@ pub enum ToPage {
     },
     /// The answer to [`FromPage::Font`]. `None` if there is no such font.
     Font(Option<FontHandle>),
+    /// The answer to [`FromPage::Cookies`].
+    Cookies(String),
     /// The person does something with the page.
     Input(Input),
 }
@@ -221,6 +235,22 @@ pub enum FromPage {
         number: u32,
         target: Target,
     },
+    /// Asks for the cookies that scripts of the page may see. The browser process knows which
+    /// page this is. The page waits for the answer.
+    Cookies,
+    /// A script wrote this into `document.cookie`.
+    SetCookie(String),
+    /// A script wants to go to another address. The browser process decides about it.
+    Navigate {
+        url: String,
+        /// This page does not stay in the history.
+        replace: bool,
+        new_tab: bool,
+    },
+    /// A script scrolls the page to this height.
+    Scroll(f32),
+    /// A line for developers.
+    Log(String),
 }
 
 impl Look {
@@ -283,11 +313,21 @@ impl ToPage {
         let mut out = Writer::default();
         let mut rest: &[u8] = &[];
         match self {
-            Self::Open { url, kind, look } => {
+            Self::Open {
+                url,
+                kind,
+                look,
+                from,
+                scripts,
+                log,
+            } => {
                 out.u8(0);
                 out.text(url);
                 out.text(kind);
                 look.write(&mut out);
+                out.text(from);
+                out.u8((*scripts).into());
+                out.u8((*log).into());
             }
             Self::Body(bytes) => {
                 out.u8(5);
@@ -352,6 +392,10 @@ impl ToPage {
                     out.u32(font.number);
                 }
             }
+            Self::Cookies(text) => {
+                out.u8(10);
+                rest = text.as_bytes();
+            }
             Self::Input(input) => {
                 out.u8(9);
                 input.write(&mut out);
@@ -371,6 +415,9 @@ impl ToPage {
                 url: from.text(MAX_URL)?,
                 kind: from.text(MAX_KIND)?,
                 look: Look::read(&mut from)?,
+                from: from.text(MAX_URL)?,
+                scripts: from.bool()?,
+                log: from.bool()?,
             },
             1 => Self::File {
                 id: from.u32()?,
@@ -420,6 +467,10 @@ impl ToPage {
                 None
             }),
             9 => Self::Input(Input::read(&mut from)?),
+            10 => {
+                let text = std::mem::take(&mut from.0).to_vec();
+                Self::Cookies(String::from_utf8(text).map_err(|_| Broken::Value)?)
+            }
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -503,6 +554,8 @@ impl FromPage {
                     Wanted::Image => 1,
                     Wanted::Icon => 2,
                     Wanted::Font => 3,
+                    Wanted::Script => 4,
+                    Wanted::Module => 5,
                 });
                 out.text(url);
             }
@@ -594,6 +647,29 @@ impl FromPage {
                 out.u32(*number);
                 target.write(&mut out);
             }
+            Self::Cookies => out.u8(14),
+            Self::SetCookie(text) => {
+                out.u8(15);
+                out.text(text);
+            }
+            Self::Navigate {
+                url,
+                replace,
+                new_tab,
+            } => {
+                out.u8(16);
+                out.text(url);
+                out.u8((*replace).into());
+                out.u8((*new_tab).into());
+            }
+            Self::Scroll(y) => {
+                out.u8(17);
+                out.f32(*y);
+            }
+            Self::Log(text) => {
+                out.u8(18);
+                out.text(text);
+            }
         }
         send(to, out, &[])
     }
@@ -620,6 +696,8 @@ impl FromPage {
                     1 => Wanted::Image,
                     2 => Wanted::Icon,
                     3 => Wanted::Font,
+                    4 => Wanted::Script,
+                    5 => Wanted::Module,
                     _ => return Err(Broken::Value),
                 },
                 url: from.text(MAX_URL)?,
@@ -680,6 +758,15 @@ impl FromPage {
                     None
                 },
             },
+            14 => Self::Cookies,
+            15 => Self::SetCookie(from.text(MAX_COOKIE)?),
+            16 => Self::Navigate {
+                url: from.text(MAX_URL)?,
+                replace: from.bool()?,
+                new_tab: from.bool()?,
+            },
+            17 => Self::Scroll(read_height(&mut from)?),
+            18 => Self::Log(from.text(MAX_LOG)?),
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -708,7 +795,11 @@ mod tests {
                 url: "https://a.test/ı".into(),
                 kind: "text/html".into(),
                 look: LOOK,
+                from: "https://b.test/".into(),
+                scripts: true,
+                log: false,
             },
+            ToPage::Cookies("a=ı; b=".into()),
             ToPage::Body(b"<p>\xff\0".into()),
             ToPage::End,
             ToPage::File {
@@ -902,6 +993,20 @@ mod tests {
                 name: "arial bold".into(),
                 style: None,
             },
+            FromPage::Ask {
+                id: 4,
+                kind: Wanted::Module,
+                url: "https://a.test/x.mjs".into(),
+            },
+            FromPage::Cookies,
+            FromPage::SetCookie("a=ı; Path=/".into()),
+            FromPage::Navigate {
+                url: "https://b.test/".into(),
+                replace: true,
+                new_tab: false,
+            },
+            FromPage::Scroll(12.5),
+            FromPage::Log("Uncaught ı".into()),
         ]
     }
 

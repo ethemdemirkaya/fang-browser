@@ -633,8 +633,203 @@ fn gives_a_page_only_files_that_it_can_use() {
         (Wanted::Font, Some("font/ttf"), 200, b"true secret", false),
         (Wanted::Font, Some("font/woff2"), 200, secret, false),
         (Wanted::Font, Some("font/woff2"), 403, woff, false),
+        (Wanted::Script, Some("text/javascript"), 200, b"x()", true),
+        (
+            Wanted::Script,
+            Some("application/x-javascript"),
+            200,
+            b"[]",
+            true,
+        ),
+        (Wanted::Script, Some("text/javascript"), 404, b"x()", false),
+        (Wanted::Script, None, 200, b"x()", true),
+        (Wanted::Script, Some("text/plain"), 200, b"x()", true),
+        (
+            Wanted::Script,
+            Some("text/plain"),
+            200,
+            b" [\"mail\"]",
+            false,
+        ),
+        (Wanted::Script, None, 200, b"{}", false),
+        (Wanted::Script, None, 200, secret, false),
+        (Wanted::Script, Some("text/html"), 200, b"x()", false),
+        (Wanted::Script, Some("application/json"), 200, b"x()", false),
+        // The server does not share it.
+        (Wanted::Module, Some("text/javascript"), 200, b"x()", false),
     ] {
-        let found = may_have(wanted, &response(kind, status, body));
+        let page = Url::parse("https://page.test/").unwrap();
+        let found = may_have(wanted, &response(kind, status, body), &page);
         assert_eq!(found, may, "{wanted:?} {kind:?} {status}");
     }
+}
+
+#[test]
+fn shares_scripts_as_their_servers_want() {
+    let page = Url::parse("https://page.test/x").unwrap();
+    let may = |url: &str, wanted, headers: &[(&str, &str)]| {
+        let headers = headers.iter();
+        let response = Response {
+            url: Url::parse(url).unwrap(),
+            method: "GET".into(),
+            status: 200,
+            headers: headers
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+            body: b"x()".to_vec(),
+        };
+        may_have(wanted, &response, &page)
+    };
+    let (own, other) = ("https://page.test/a.js", "https://cdn.test/a.js");
+    let (js, allow) = (
+        ("Content-Type", "text/javascript"),
+        "Access-Control-Allow-Origin",
+    );
+    assert!(may(own, Wanted::Module, &[js]));
+    assert!(!may(own, Wanted::Module, &[("Content-Type", "text/plain")]));
+    assert!(may(other, Wanted::Module, &[js, (allow, "*")]));
+    assert!(may(
+        other,
+        Wanted::Module,
+        &[js, (allow, "https://page.test")]
+    ));
+    assert!(!may(
+        other,
+        Wanted::Module,
+        &[js, (allow, "https://cdn.test")]
+    ));
+    // An old server that does not know the type of its scripts.
+    assert!(may(own, Wanted::Script, &[("Content-Type", "text/html")]));
+    let strict = ("X-Content-Type-Options", "nosniff");
+    assert!(!may(
+        own,
+        Wanted::Script,
+        &[("Content-Type", "text/html"), strict]
+    ));
+    assert!(!may(other, Wanted::Script, &[strict]));
+}
+
+/// The page asks for its files one after the other here.
+fn served(files: &[(&str, &str)]) -> Url {
+    let (_, never) = mpsc::channel();
+    let files = files.iter();
+    let answers = files.map(|(kind, body)| vec![answer(kind, body.len(), body.as_bytes())]);
+    serve_pieces(answers.collect(), never)
+}
+
+fn title(test: &mut Test, title: &str) {
+    test.until(|page| page.title == title);
+}
+
+#[test]
+fn runs_scripts_in_their_order() {
+    let page = "<title>a</title><script>document.title += 'b'</script>\
+                <script src=1.js></script><script>document.title += 'd'</script>\
+                <noscript><p style=height:5000px></noscript>";
+    let mut test = Test::new(
+        thread,
+        served(&[
+            ("text/html", page),
+            ("text/javascript", "document.title += 'c'"),
+        ]),
+    );
+    title(&mut test, "abcd");
+    assert!(test.complete().height < 1000.0);
+}
+
+#[test]
+fn shows_what_scripts_change_later() {
+    let mut test = html(
+        "<body style=margin:0><p>x<script>setTimeout(() => {\
+         document.body.style.background = '#00ff00'; document.title = 'late' }, 300)</script>",
+    );
+    let first = pixels(test.complete(), LOOK)[60_000 - 1];
+    assert_eq!(first, 0xffffff);
+    title(&mut test, "late");
+    loop {
+        let page = test.page.as_mut().unwrap();
+        if pixels(page, LOOK)[60_000 - 1] == 0x00ff00 {
+            break;
+        }
+        test.events.recv_timeout(LONG).expect("no news");
+    }
+}
+
+#[test]
+fn scripts_hear_of_clicks_and_keys() {
+    let mut test = html(
+        "<body style=margin:0><div id=a style=height:50px></div>\
+         <a href=/b style='display:block;height:50px' onclick='return false'>b</a>\
+         <a href=/c style='display:block;height:50px'>c</a>\
+         <script>document.getElementById('a').onclick = e => document.title = 'at ' + e.clientX + ' ' + e.clientY;\
+         addEventListener('keydown', e => document.title = e.key + e.code)</script>",
+    );
+    let page = test.complete();
+    pixels(page, LOOK);
+    assert!(page.status.clicks && page.status.keys);
+    let click = |test: &mut Test, y| {
+        let page = test.page.as_mut().unwrap();
+        page.input(Input::Press {
+            x: 7.0,
+            y,
+            clicks: 1,
+            shift: false,
+        });
+        page.input(Input::Release {
+            x: 7.0,
+            y,
+            control: false,
+        });
+        pixels(page, LOOK);
+        page.update();
+    };
+    click(&mut test, 20.0);
+    title(&mut test, "at 7 20");
+    click(&mut test, 70.0);
+    let page = test.page.as_mut().unwrap();
+    assert!(page.take_wishes().submit.is_none());
+    click(&mut test, 120.0);
+    let page = test.page.as_mut().unwrap();
+    let wish = page.take_wishes().submit.expect("no wish");
+    assert!(wish.url.ends_with("/c") && wish.entries.is_none());
+    page.input(Input::Key {
+        key: fang_sandbox::forms::Key::Escape,
+        shift: false,
+        control: false,
+    });
+    title(&mut test, "EscapeEscape");
+}
+
+#[test]
+fn scripts_see_only_the_cookies_that_they_may() {
+    let page = "<title>-</title><script>document.cookie = 'c=3';\
+                document.cookie = 'd=4; HttpOnly'; document.title = document.cookie</script>";
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1\r\n\
+         Set-Cookie: b=2; HttpOnly\r\nContent-Length: {}\r\n\r\n{page}",
+        page.len()
+    );
+    let (_, never) = mpsc::channel();
+    let mut test = Test::new(thread, serve_pieces(vec![vec![head.into_bytes()]], never));
+    title(&mut test, "a=1; c=3");
+}
+
+#[test]
+fn goes_on_after_an_endless_script() {
+    let mut test = html(
+        "<title>a</title><p>text<script>for (;;) {}</script><script>document.title = 'b'</script>",
+    );
+    let start = Instant::now();
+    title(&mut test, "b");
+    assert_eq!(test.complete().problem, None);
+    // The notice about a page that does not answer comes later than this.
+    assert!(start.elapsed() < HUNG);
+}
+
+#[test]
+fn a_page_without_scripts_asks_for_no_rights_of_them() {
+    let mut test = html("<p>text");
+    let page = test.complete();
+    pixels(page, LOOK);
+    assert!(!page.status.clicks && !page.status.keys);
 }

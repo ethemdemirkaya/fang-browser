@@ -377,6 +377,38 @@ impl Loader {
         })
     }
 
+    /// Loads a module for the page `top`. Other origins get no cookies, and have to allow it.
+    pub fn module(
+        &self,
+        url: Url,
+        (top, page): (&Url, &Log),
+        cancel: &Cancel,
+        cache: CacheMode,
+    ) -> Result<Response, Error> {
+        self.client.send(&Request {
+            page: page.id(),
+            credentials: url.origin() == top.origin(),
+            cache,
+            cancel: cancel.clone(),
+            ..Request::resource(Kind::Script, url, top)
+        })
+    }
+
+    /// `document.cookie` of a page. Cookies that only the server may see are never in it.
+    pub fn script_cookies(&self, page: &Url) -> String {
+        if self.shields.rules_on(page).cookies == Cookies::BlockAll {
+            return String::new();
+        }
+        self.client.cookies().read_script(page, page)
+    }
+
+    /// A script of a page wrote this into `document.cookie`.
+    pub fn set_script_cookie(&self, page: &Url, text: &str) {
+        if self.shields.rules_on(page).cookies != Cookies::BlockAll {
+            self.client.cookies().write_script(page, page, text);
+        }
+    }
+
     /// Loads the icon of the page `top`. If another site has it, that one learns no more than
     /// from any other picture on the page, and gets no cookies.
     pub fn icon(

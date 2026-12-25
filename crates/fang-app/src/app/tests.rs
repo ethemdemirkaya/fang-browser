@@ -6,6 +6,7 @@ mod context;
 mod downloads;
 mod forms;
 mod private;
+mod scripts;
 mod shields;
 mod sleep;
 

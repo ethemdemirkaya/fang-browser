@@ -35,7 +35,7 @@ use crate::page::{self, Order, Reload};
 use crate::place::Place;
 use crate::profile::{BarMode, Profile, Settings, Trouble, Worker, clear_on_exit, erased};
 use crate::strings::strings;
-use crate::tabs::{Tab, Tabs, is_web, shown_address, typed_address, zoom_step};
+use crate::tabs::{Files, Tab, Tabs, is_web, shown_address, typed_address, zoom_step};
 use clear::{ClearDialog, CloseDialog, Closing};
 use context::{Choice, Context};
 use downloads::{Act, Downloads, DownloadsPage};
@@ -859,13 +859,15 @@ impl App {
         let request = self.requests;
         let url = self.tabs.list().get(index).and_then(Tab::url).cloned();
         let look = self.look(url.as_ref());
-        let starter = self.starter();
+        let mut starter = self.starter();
         if index == self.tabs.active() {
             self.forget_wishes();
         }
         let (Some(url), Some(tab)) = (url, self.tabs.get_mut(index)) else {
             return;
         };
+        let files = std::mem::take(&mut tab.files);
+        starter.ask |= files == Files::Ask;
         if tab.must_ask() {
             tab.start(None, None);
             tab.show_question(url);
@@ -886,7 +888,7 @@ impl App {
                 reload,
                 look,
                 icon: tab.icon.as_ref().and_then(TabIcon::source),
-                starter: Some(starter),
+                starter: (files != Files::Refuse).then_some(starter),
             };
             let notify = Arc::new(move |event| send(Event::Page(event)));
             tab.start(Some(page::load(request, order, notify)), visit);
@@ -940,7 +942,10 @@ impl App {
         if index == self.tabs.active() {
             self.follow_page();
             self.update_cursor();
-        } else if let Some(loaded) = self.tabs.get_mut(index).and_then(|tab| tab.loaded.as_mut())
+            return;
+        }
+        self.follow_hidden(index);
+        if let Some(loaded) = self.tabs.get_mut(index).and_then(|tab| tab.loaded.as_mut())
             && loaded.take_changed()
         {
             // It does not need its layout yet.

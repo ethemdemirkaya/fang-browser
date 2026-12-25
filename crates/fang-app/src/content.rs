@@ -1,28 +1,34 @@
-//! From the bytes of a page to something that can be painted. Runs in the page process, so
-//! everything that it needs from outside is asked for with messages.
+//! The document of a page process with everything that belongs to it: style sheets, pictures,
+//! fonts and forms. What it needs from outside is asked for with messages.
 
+use crate::decode::{Reader, decode};
 use crate::fonts::{MAX_DOWNLOADS, faces, take_wanted};
-use crate::forms::{Change, Desk, Forms, View};
+use crate::forms::{Change, Deed, Desk, Forms, View};
 use crate::pictures::Pictures;
 use crate::select::Selection;
-use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
-use fang_css::{Styles, Stylesheet, Viewport};
-use fang_dom::{Document, NodeId};
+use data_url::DataUrl;
+use encoding_rs::{Encoding, UTF_8};
+use fang_css::{Styles, Stylesheet, Viewport, media_matches};
+use fang_dom::{Document, Element, NodeId};
 use fang_layout::Page;
 use fang_net::Url;
 use fang_paint::Canvas;
-use fang_sandbox::forms::{Input, Status};
-use fang_sandbox::message::{FromPage, ICON_SIDE, Look};
+#[cfg(test)]
+use fang_sandbox::forms::Input;
+use fang_sandbox::forms::Status;
+use fang_sandbox::message::{FromPage, ICON_SIDE, Look, Wanted};
+use fang_script::{Rules, Touch};
 use fang_text::{Fonts, WebFonts};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Longer addresses with the icon inside are ignored.
 const MAX_ICON_URL: usize = 256 << 10;
-const MAX_STYLESHEETS: usize = 32;
-/// A growing page is not laid out more often, because that takes most of the time.
-const BETWEEN_PARTS: Duration = Duration::from_millis(500);
+/// Style sheets that a page uses at a time, and files for them in all.
+const MAX_STYLESHEETS: usize = 64;
+const MAX_SHEET_FILES: usize = 200;
 
 /// Styles only follow the mouse on pages that need less time for that.
 const HOVER_EFFORT: Duration = Duration::from_millis(50);
@@ -34,28 +40,39 @@ pub type Link = (Url, Option<String>);
 pub struct Used<T> {
     /// Messages for the browser process.
     pub out: Vec<FromPage>,
-    pub change: Change,
-    answer: T,
+    pub deeds: Vec<Deed>,
+    pub answer: T,
 }
 
-/// A page, or the part of it that has arrived. It is kept so that it can be laid out again
-/// after a resize.
+/// A page, or the part of it that has arrived.
 pub struct Content {
-    pub title: String,
-    /// `false` while more of the page is arriving.
-    pub complete: bool,
-    /// Where the picture of the site is. `None` while more of the page is arriving.
-    pub icon: Option<Url>,
-    url: Url,
-    base: Url,
-    charset: &'static Encoding,
+    pub url: Url,
+    pub base: Url,
+    pub charset: &'static Encoding,
+    reader: Reader,
+    is_html: bool,
+    /// Some text went to the parser.
+    is_started: bool,
+    viewport: Viewport,
     pub doc: Document,
-    /// Style sheets and their addresses.
-    css: Vec<(String, Url)>,
+    /// The style sheets in their order, and all files for them.
+    sheets: Vec<Sheet>,
+    files: HashMap<Url, File>,
+    /// What each `<link>` has loaded, and whether it is in use or only loaded in advance.
+    links: HashMap<NodeId, (Url, bool)>,
+    /// The sheets for this size. Only kept while scripts may change the page.
+    parsed: Option<(Viewport, Vec<Stylesheet>)>,
+    /// The style sheet that hides empty ad places.
+    hiding: String,
+    /// What scripts have made of `<style>` elements.
+    pub rules: Rules,
+    /// Names in the document that were sent, as hashes, and whether there may be more.
+    named: HashSet<u64>,
+    has_names: bool,
     pub forms: Forms,
     pub pictures: Pictures,
     /// Fonts that the page brings along.
-    pub web_fonts: Arc<WebFonts>,
+    web_fonts: Arc<WebFonts>,
     /// Fonts that the layout needs and nobody has asked for yet.
     pub missing_fonts: Vec<Url>,
     /// How many more fonts may be downloaded.
@@ -63,154 +80,30 @@ pub struct Content {
     /// Kept while pictures arrive, because finding the styles is the slowest part.
     styles: Option<(Viewport, Styles)>,
     /// How long it took to find the styles and lay out the page.
-    effort: Duration,
+    pub effort: Duration,
+    /// More of the page is being read. Style sheets in it are waited for.
+    pub is_parsing: bool,
+    /// Scripts run here, and may ask for anything at any time.
+    pub scripted: bool,
+    /// There are attributes such as `onclick`.
+    pub has_handlers: bool,
+    /// The document changed, so that sheets and pictures have to be found again.
+    is_new: bool,
+    /// The styles and the layout are older than the document.
+    pub is_old: bool,
+    /// Counts everything that may look different.
+    pub changes: u64,
+    /// Files to ask for.
+    pub wanted: Vec<(Wanted, Url)>,
+    /// Elements whose file arrived, or did not.
+    pub arrived: Vec<(NodeId, bool)>,
 }
 
-/// Style sheet files. `None` while a file is loading, `Some(None)` if that failed.
-type Files = HashMap<Url, Option<Option<String>>>;
-
-/// Puts the page together from what arrives.
-pub struct Assembly {
-    url: Url,
-    kind: String,
-    body: Vec<u8>,
-    ended: bool,
-    /// Length of the body when it was last parsed.
-    parsed: usize,
-    /// The newest part of the page that is waiting for style sheets.
-    draft: Option<Draft>,
-    files: Files,
-    /// When the last part was given out.
-    shown: Option<Instant>,
-    /// Whether the names of this draft were sent, and the answers that are still missing.
-    named: bool,
-    unanswered: usize,
-    hiding: String,
-}
-
-/// What [`Assembly::next`] needs before it can go on.
-pub enum Step {
-    /// Style sheets to load.
-    Load(Vec<Url>),
-    /// A message for the browser process.
-    Ask(FromPage),
-    Show(Box<Content>),
-    /// Nothing before the next message, or before this time.
-    Wait(Option<Instant>),
-}
-
-impl Assembly {
-    pub fn new(url: Url, kind: String) -> Self {
-        Self {
-            url,
-            kind,
-            body: Vec::new(),
-            ended: false,
-            parsed: 0,
-            draft: None,
-            files: HashMap::new(),
-            shown: None,
-            named: false,
-            unanswered: 0,
-            hiding: String::new(),
-        }
-    }
-
-    /// Starts again, because the download did.
-    pub fn restart(&mut self, url: Url, kind: String) {
-        (self.url, self.kind) = (url, kind);
-        self.body.clear();
-        self.parsed = 0;
-        self.draft = None;
-        self.named = false;
-    }
-
-    pub fn add(&mut self, bytes: &[u8]) {
-        self.body.extend(bytes);
-    }
-
-    pub fn end(&mut self) {
-        let body = std::mem::take(&mut self.body);
-        let (mut text, charset) = decode(&body, &self.kind);
-        if !is_html(&self.kind) {
-            text = format!("<pre>{}</pre>", escape(&text));
-        }
-        self.set_draft(Draft::new(&self.url, &text, charset, true));
-        self.ended = true;
-    }
-
-    pub fn sheet(&mut self, url: Url, file: Option<(Vec<u8>, String)>) {
-        let css = file.map(|(bytes, kind)| decode(&bytes, &kind).0);
-        self.files.insert(url, Some(css));
-    }
-
-    pub fn hide(&mut self, css: String) {
-        self.unanswered = self.unanswered.saturating_sub(1);
-        self.hiding = css;
-    }
-
-    fn set_draft(&mut self, draft: Draft) {
-        self.draft = Some(draft);
-        self.named = false;
-    }
-
-    /// Goes on as far as possible. Call it again after everything but [`Step::Wait`].
-    pub fn next(&mut self) -> Step {
-        // Reading the start again is quick, but not for every piece of a long page.
-        if !self.ended
-            && is_html(&self.kind)
-            && self.body.len() >= self.parsed + (self.parsed / 2).max(1)
-            && let Some(end) = self.body.iter().rposition(|byte| *byte == b'>')
-        {
-            self.parsed = self.body.len();
-            // Ends after a tag, so neither tags nor characters are cut apart.
-            let (text, charset) = decode(&self.body[..=end], &self.kind);
-            self.set_draft(Draft::new(&self.url, &text, charset, false));
-        }
-        let Some(draft) = &self.draft else {
-            return Step::Wait(None);
-        };
-        let mut missing = Vec::new();
-        let mut ready = true;
-        for sheet in &draft.sheets {
-            if let Source::Link(url) = &sheet.source {
-                let file = self.files.entry(url.clone()).or_insert_with(|| {
-                    missing.push(url.clone());
-                    None
-                });
-                ready &= file.is_some();
-            }
-        }
-        if !missing.is_empty() {
-            return Step::Load(missing);
-        }
-        if !ready || !(draft.complete || draft.has_content()) {
-            return Step::Wait(None);
-        }
-        if let Some(time) = self.shown.map(|time| time + BETWEEN_PARTS)
-            && !draft.complete
-            && time > Instant::now()
-        {
-            return Step::Wait(Some(time));
-        }
-        if !self.named {
-            self.named = true;
-            self.unanswered += 1;
-            return Step::Ask(draft.names());
-        }
-        if self.unanswered > 0 {
-            return Step::Wait(None);
-        }
-        match self.draft.take() {
-            Some(draft) => Step::Show(Box::new(draft.finish(&self.files, self.hiding.clone()))),
-            None => Step::Wait(None),
-        }
-    }
-
-    /// The part was laid out. The time for that does not count as a pause.
-    pub fn shown(&mut self) {
-        self.shown = Some(Instant::now());
-    }
+struct File {
+    /// `None` while it is loading, `Some(None)` if that failed.
+    text: Option<Option<String>>,
+    /// Nothing is shown before it is there.
+    blocks: bool,
 }
 
 pub fn is_html(kind: &str) -> bool {
@@ -225,97 +118,10 @@ pub fn mime(kind: &str) -> String {
     mime.to_ascii_lowercase()
 }
 
-/// A page, or the start of one, that may still wait for style sheets.
-struct Draft {
-    url: Url,
-    base: Url,
-    charset: &'static Encoding,
-    doc: Document,
-    sheets: Vec<Sheet>,
-    icon: Option<Url>,
-    complete: bool,
-}
-
-impl Draft {
-    fn new(url: &Url, html: &str, charset: &'static Encoding, complete: bool) -> Self {
-        let doc = fang_html::parse(html);
-        let base = base(&doc, url);
-        let sheets = doc
-            .ids()
-            .filter_map(|id| stylesheet(&doc, &base, id))
-            .take(MAX_STYLESHEETS)
-            .collect();
-        let icon = icon(&doc, &base, url).filter(|_| complete);
-        Self {
-            icon,
-            url: url.clone(),
-            base,
-            charset,
-            doc,
-            sheets,
-            complete,
-        }
-    }
-
-    /// Whether there is anything to see yet.
-    fn has_content(&self) -> bool {
-        let names = [
-            "p", "h1", "h2", "h3", "a", "img", "li", "td", "pre", "span", "button", "input",
-        ];
-        self.doc
-            .ids()
-            .filter_map(|id| self.doc.element(id))
-            .any(|element| names.contains(&&*element.name))
-    }
-
-    /// The names that ad blocking rules can refer to.
-    fn names(&self) -> FromPage {
-        let (mut classes, mut ids) = (HashSet::new(), HashSet::new());
-        for element in self.doc.ids().filter_map(|id| self.doc.element(id)) {
-            classes.extend(element.attr("class").unwrap_or("").split_ascii_whitespace());
-            ids.extend(element.attr("id"));
-        }
-        let owned = |names: HashSet<&str>| names.into_iter().map(str::to_owned).collect();
-        FromPage::Names {
-            classes: owned(classes),
-            ids: owned(ids),
-        }
-    }
-
-    fn finish(self, files: &Files, hiding: String) -> Content {
-        let mut css: Vec<_> = self
-            .sheets
-            .iter()
-            .filter_map(|sheet| sheet.css(files, &self.base))
-            .collect();
-        css.push((hiding, self.base.clone()));
-        let title = self.doc.find("title").map(|id| self.doc.text(id));
-        let title = title.unwrap_or_default();
-        Content {
-            title: title.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
-            complete: self.complete,
-            icon: self.icon,
-            pictures: Pictures::find(&self.doc, &self.base),
-            web_fonts: Arc::new(WebFonts::new(Vec::new())),
-            missing_fonts: Vec::new(),
-            font_downloads: MAX_DOWNLOADS,
-            url: self.url,
-            base: self.base,
-            charset: self.charset,
-            doc: self.doc,
-            css,
-            forms: Forms::default(),
-            styles: None,
-            effort: Duration::ZERO,
-        }
-    }
-}
-
-fn base(doc: &Document, url: &Url) -> Url {
-    doc.find("base")
-        .and_then(|id| doc.element(id)?.attr("href"))
-        .and_then(|href| url.join(href).ok())
-        .unwrap_or_else(|| url.clone())
+fn hash(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The icon that a page names, or else the usual place for one.
@@ -349,111 +155,417 @@ fn escape(text: &str) -> String {
 }
 
 /// A style sheet and the media it is for.
+#[derive(PartialEq)]
 struct Sheet {
     source: Source,
     media: String,
 }
 
-impl Sheet {
-    /// The text, and the address that others in it are relative to.
-    fn css(&self, files: &Files, base: &Url) -> Option<(String, Url)> {
-        let (css, base) = match &self.source {
-            Source::Text(text) => (text, base),
-            Source::Link(url) => (files.get(url)?.as_ref()?.as_ref()?, url),
-        };
-        let css = if self.media.is_empty() {
-            css.clone()
-        } else {
-            format!("@media {} {{\n{css}\n}}", self.media)
-        };
-        Some((css, base.clone()))
-    }
-}
-
+#[derive(PartialEq)]
 enum Source {
-    Text(String),
+    /// A `<style>`, with a hash of its text.
+    Element(NodeId, u64),
     Link(Url),
 }
 
-fn stylesheet(doc: &Document, base: &Url, id: NodeId) -> Option<Sheet> {
-    let element = doc.element(id)?;
-    let media = element.attr("media").unwrap_or("").trim().to_owned();
-    if media.contains(['{', '}', ';']) {
-        return None;
-    }
-    if &*element.name == "style" {
-        return Some(Sheet {
-            source: Source::Text(doc.text(id)),
-            media,
-        });
-    }
-    let rel = element.attr("rel")?.to_ascii_lowercase();
-    let mut rel = rel.split_ascii_whitespace();
-    if &*element.name != "link" || !rel.clone().any(|word| word == "stylesheet") {
-        return None;
-    }
-    if rel.any(|word| word == "alternate") {
-        return None;
-    }
-    let url = base.join(element.attr("href")?).ok()?;
-    Some(Sheet {
-        source: Source::Link(url),
-        media,
-    })
+/// The media of an element. `None` if that would break out of its rule.
+fn media(element: &Element) -> Option<String> {
+    let media = element.attr("media").unwrap_or("").trim();
+    (!media.contains(['{', '}', ';'])).then(|| media.to_owned())
 }
 
-/// Decodes text using, in order: byte order mark, HTTP header, `<meta>`, a guess. Also returns
-/// which encoding it was.
-fn decode(bytes: &[u8], content_type: &str) -> (String, &'static Encoding) {
-    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]);
-    let encoding = charset(content_type)
-        .or_else(|| charset(&head))
-        .unwrap_or_else(|| {
-            if std::str::from_utf8(bytes).is_ok() {
-                UTF_8
-            } else {
-                WINDOWS_1252
-            }
-        });
-    let (text, encoding, _) = encoding.decode(bytes);
-    (text.into_owned(), encoding)
+/// The style sheet of a `<link>`, and whether it is in use.
+fn linked(element: &Element, base: &Url) -> Option<(Url, bool)> {
+    let is = |name: &str| {
+        let words = element.attr("rel").unwrap_or("");
+        let mut words = words.split_ascii_whitespace();
+        words.any(|word| word.eq_ignore_ascii_case(name))
+    };
+    let of_style = || (element.attr("as")).is_some_and(|kind| kind.eq_ignore_ascii_case("style"));
+    let used = is("stylesheet") && !is("alternate") && element.attr("disabled").is_none();
+    if !used && !((is("preload") || is("prefetch")) && of_style()) {
+        return None;
+    }
+    let href = element
+        .attr("href")
+        .filter(|href| !href.trim().is_empty())?;
+    let url = base.join(href.trim()).ok()?;
+    matches!(url.scheme(), "http" | "https" | "data").then_some((url, used))
 }
 
-fn charset(text: &str) -> Option<&'static Encoding> {
-    let lower = text.to_ascii_lowercase();
-    let at = lower.find("charset=")? + "charset=".len();
-    let name = lower[at..].trim_start_matches(['"', '\'']);
-    let end = name
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')))
-        .unwrap_or(name.len());
-    Encoding::for_label(&name.as_bytes()[..end])
+fn data(url: &Url) -> Option<String> {
+    let file = DataUrl::process(url.as_str()).ok()?;
+    Some(decode(&file.decode_to_vec().ok()?.0, ""))
 }
 
 impl Content {
+    pub fn new(url: Url, kind: String, viewport: Viewport) -> Self {
+        Self {
+            base: url.clone(),
+            url,
+            charset: UTF_8,
+            is_html: is_html(&kind),
+            is_started: false,
+            viewport,
+            reader: Reader::new(kind),
+            doc: Document::new(),
+            sheets: Vec::new(),
+            files: HashMap::new(),
+            links: HashMap::new(),
+            parsed: None,
+            hiding: String::new(),
+            rules: Rules::new(),
+            named: HashSet::new(),
+            has_names: false,
+            forms: Forms::default(),
+            pictures: Pictures::none(),
+            web_fonts: Arc::new(WebFonts::new(Vec::new())),
+            missing_fonts: Vec::new(),
+            font_downloads: MAX_DOWNLOADS,
+            styles: None,
+            effort: Duration::ZERO,
+            is_parsing: true,
+            scripted: false,
+            has_handlers: false,
+            is_new: false,
+            is_old: true,
+            changes: 1,
+            wanted: Vec::new(),
+            arrived: Vec::new(),
+        }
+    }
+
+    /// The next bytes of the page as text for the parser.
+    pub fn read(&mut self, bytes: &[u8], last: bool) -> String {
+        let text = self.reader.read(bytes, last);
+        self.charset = self.reader.encoding();
+        if self.is_html {
+            return text;
+        }
+        // Everything else is shown as it is.
+        let start = match std::mem::replace(&mut self.is_started, true) {
+            false => "<pre>\n",
+            true => "",
+        };
+        format!("{start}{}", escape(&text))
+    }
+
+    // Changes.
+
+    fn restyle(&mut self) {
+        self.is_old = true;
+        self.changes += 1;
+    }
+
+    fn is_on_page(&self, id: NodeId) -> bool {
+        let mut around = std::iter::successors(Some(id), |id| self.doc.parent(*id));
+        around.any(|id| id == self.doc.root())
+    }
+
+    /// The parser or a script has changed the document.
+    pub fn touch(&mut self, touch: &Touch) {
+        let (Touch::Tree(id) | Touch::Attribute(id, _) | Touch::Text(id) | Touch::State(id)) =
+            *touch;
+        if !self.doc.contains(id) {
+            return;
+        }
+        let named = |id: NodeId, names: &[&str]| {
+            let element = self.doc.element(id);
+            element.is_some_and(|element| names.contains(&&*element.name))
+        };
+        let is_on_page = self.is_on_page(id);
+        match touch {
+            Touch::Tree(_) => (self.is_new, self.has_names) = (is_on_page || self.is_new, true),
+            Touch::Attribute(_, name) => {
+                let is_source = matches!(&**name, "src" | "srcset");
+                if is_source && !is_on_page && named(id, &["img"]) {
+                    let (wanted, here) = self.pictures.load(&self.doc, &self.base, id);
+                    self.wanted.extend(wanted.map(|url| (Wanted::Image, url)));
+                    self.arrived.extend(here.map(|worked| (id, worked)));
+                }
+                if name.starts_with("on") {
+                    self.has_handlers = true;
+                    return;
+                }
+                self.is_new |= is_source || named(id, &["link", "base", "style"]);
+                self.has_names |= matches!(&**name, "class" | "id");
+            }
+            Touch::Text(_) => {
+                let parent = self.doc.parent(id);
+                self.is_new |= parent.is_some_and(|id| named(id, &["style"]));
+            }
+            Touch::State(_) => self.is_new |= named(id, &["style"]),
+        }
+        if is_on_page {
+            self.restyle();
+        }
+        // The next script may have to wait for a style sheet that was just read.
+        if self.is_parsing && id == self.doc.root() {
+            self.refresh();
+        }
+    }
+
+    /// Finds what belongs to the page, after it changed.
+    pub fn refresh(&mut self) {
+        if !std::mem::take(&mut self.is_new) {
+            return;
+        }
+        let base = self.doc.find("base");
+        let base = base.and_then(|id| self.doc.element(id)?.attr("href"));
+        let base = base.and_then(|href| self.url.join(href.trim()).ok());
+        self.base = base.unwrap_or_else(|| self.url.clone());
+        let (mut sheets, mut links) = (Vec::new(), Vec::new());
+        for id in self.doc.ids() {
+            let Some(element) = self.doc.element(id) else {
+                continue;
+            };
+            let is_handler = |(name, _): &fang_dom::Attribute| name.starts_with("on");
+            self.has_handlers |= element.attrs.iter().any(is_handler);
+            match &*element.name {
+                "a" => {
+                    let href = element.attr("href").map(str::trim_start).unwrap_or("");
+                    let start = href.get(.."javascript:".len()).unwrap_or("");
+                    self.has_handlers |= start.eq_ignore_ascii_case("javascript:");
+                }
+                "style" => {
+                    let kind = element.attr("type").unwrap_or("").trim();
+                    let is_css = kind.is_empty() || kind.eq_ignore_ascii_case("text/css");
+                    if is_css && let Some(media) = media(element) {
+                        let text = match self.rules.get(&id) {
+                            Some(rules) => hash(rules),
+                            None => hash(self.doc.text(id)),
+                        };
+                        let source = Source::Element(id, text);
+                        sheets.push(Sheet { source, media });
+                    }
+                }
+                "link" => {
+                    if let Some((url, used)) = linked(element, &self.base) {
+                        let media = media(element);
+                        links.push((id, url.clone(), used, media.clone()));
+                        if let Some(media) = media.filter(|_| used) {
+                            let source = Source::Link(url);
+                            sheets.push(Sheet { source, media });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        sheets.truncate(MAX_STYLESHEETS);
+        if sheets != self.sheets {
+            self.sheets = sheets;
+            self.parsed = None;
+            self.restyle();
+        }
+        let old = std::mem::take(&mut self.links);
+        for (id, url, used, media) in links {
+            if old.get(&id) != Some(&(url.clone(), used)) {
+                self.load_sheet(id, &url, used, &media.unwrap_or_default());
+            }
+            self.links.insert(id, (url, used));
+        }
+        let here = self.pictures.search(&self.doc, &self.base);
+        self.arrived.extend(here);
+    }
+
+    fn load_sheet(&mut self, id: NodeId, url: &Url, used: bool, media: &str) {
+        // Pages load styles for other media, such as print, to change the media later.
+        let applies = media.is_empty() || media_matches(media, self.viewport);
+        let blocks = used && self.is_parsing && applies;
+        if let Some(file) = self.files.get_mut(url) {
+            file.blocks |= blocks;
+            if let Some(text) = &file.text {
+                self.arrived.push((id, text.is_some()));
+            }
+            return;
+        }
+        let mut text = None;
+        if self.files.len() >= MAX_SHEET_FILES {
+            return self.arrived.push((id, false));
+        } else if url.scheme() == "data" {
+            text = Some(data(url));
+            self.arrived.push((id, true));
+        } else {
+            self.wanted.push((Wanted::Style, url.clone()));
+        }
+        self.files.insert(url.clone(), File { text, blocks });
+    }
+
+    /// The file of a style sheet arrived, with its type, or failed.
+    pub fn sheet(&mut self, url: &Url, file: Option<(&[u8], &str)>) {
+        let text = file.map(|(bytes, kind)| decode(bytes, kind));
+        let worked = text.is_some();
+        if let Some(file) = self.files.get_mut(url) {
+            file.text = Some(text);
+        }
+        let waiting = self.links.iter().filter(|(_, (own, _))| own == url);
+        self.arrived.extend(waiting.map(|(id, _)| (*id, worked)));
+        if self
+            .sheets
+            .iter()
+            .any(|sheet| sheet.source == Source::Link(url.clone()))
+        {
+            self.parsed = None;
+            self.restyle();
+        }
+    }
+
+    /// Whether all style sheets are there that the page must not be shown without.
+    pub fn is_ready(&self) -> bool {
+        !(self.files.values()).any(|file| file.blocks && file.text.is_none())
+    }
+
+    /// Whether files are on their way.
+    pub fn is_loading(&self) -> bool {
+        self.files.values().any(|file| file.text.is_none()) || self.pictures.is_waiting()
+    }
+
+    /// Whether there is anything to see yet.
+    pub fn has_content(&self) -> bool {
+        let names = [
+            "p", "h1", "h2", "h3", "a", "img", "li", "td", "pre", "span", "button", "input",
+        ];
+        let mut elements = self.doc.subtree(self.doc.root());
+        elements.any(|id| {
+            let element = self.doc.element(id);
+            element.is_some_and(|element| names.contains(&&*element.name))
+        })
+    }
+
+    /// The names that ad blocking rules can refer to, if there are new ones.
+    pub fn names(&mut self) -> Option<FromPage> {
+        if !std::mem::take(&mut self.has_names) {
+            return None;
+        }
+        let (mut classes, mut ids) = (HashSet::new(), HashSet::new());
+        for element in self.doc.ids().filter_map(|id| self.doc.element(id)) {
+            classes.extend(element.attr("class").unwrap_or("").split_ascii_whitespace());
+            ids.extend(element.attr("id"));
+        }
+        let count = self.named.len();
+        self.named.extend(classes.iter().map(hash));
+        self.named.extend(ids.iter().map(|id| hash(("id", id))));
+        // Rules without names have to be asked for once too.
+        if self.named.len() == count && count > 0 {
+            return None;
+        }
+        let owned = |names: HashSet<&str>| names.into_iter().map(str::to_owned).collect();
+        Some(FromPage::Names {
+            classes: owned(classes),
+            ids: owned(ids),
+        })
+    }
+
+    /// The answer to the names.
+    pub fn hide(&mut self, css: String) {
+        if self.hiding != css {
+            self.hiding = css;
+            self.parsed = None;
+            self.restyle();
+        }
+    }
+
+    pub fn title(&self) -> String {
+        let title = self.doc.find("title").map(|id| self.doc.text(id));
+        let title = title.unwrap_or_default();
+        title.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Where the picture of the site is.
+    pub fn icon(&self) -> Option<Url> {
+        icon(&self.doc, &self.base, &self.url)
+    }
+
+    /// Pictures arrived, or did not.
+    pub fn add_pictures(&mut self, files: Vec<(Url, Option<Vec<u8>>)>) {
+        let told = self.pictures.add(files);
+        self.arrived.extend(told);
+        self.changes += 1;
+    }
+
+    pub fn add_font(&mut self, url: &Url, font: Option<Vec<u8>>) {
+        self.web_fonts.add(url.as_str(), font);
+        self.changes += 1;
+    }
+
+    /// The installed fonts and those of the page.
+    pub fn fonts(&self, fonts: &Fonts) -> Fonts {
+        fonts.with(&self.web_fonts)
+    }
+
+    /// Nodes that must stay, although they may not be on the page.
+    pub fn holds(&self) -> Vec<NodeId> {
+        self.forms.holds().chain(self.pictures.holds()).collect()
+    }
+
+    /// Nodes do not exist any more.
+    pub fn prune(&mut self) {
+        self.forms.prune(&self.doc);
+        self.pictures.prune(&self.doc);
+        self.rules.retain(|id, _| self.doc.contains(*id));
+        self.links.retain(|id, _| self.doc.contains(*id));
+        self.arrived.retain(|(id, _)| self.doc.contains(*id));
+    }
+
+    // Layout.
+
+    /// The text of a style sheet, and the address that others in it are relative to.
+    fn css<'a>(&'a self, sheet: &'a Sheet) -> Option<(String, &'a Url)> {
+        let (css, base) = match &sheet.source {
+            Source::Element(id, _) => match self.rules.get(id) {
+                Some(rules) => (rules.join("\n"), &self.base),
+                None => (self.doc.text(*id), &self.base),
+            },
+            Source::Link(url) => (self.files.get(url)?.text.clone()??, url),
+        };
+        if sheet.media.is_empty() {
+            return Some((css, base));
+        }
+        Some((format!("@media {} {{\n{css}\n}}", sheet.media), base))
+    }
+
+    fn parse_sheets(&mut self, viewport: Viewport) -> Vec<Stylesheet> {
+        if let Some((_, sheets)) = self.parsed.take_if(|(view, _)| *view == viewport) {
+            return sheets;
+        }
+        let (mut sheets, mut rules) = (Vec::new(), Vec::new());
+        for (css, base) in self.sheets.iter().filter_map(|sheet| self.css(sheet)) {
+            let join = |url: &str| Some(base.join(url).ok()?.into());
+            let sheet = Stylesheet::parse_from(&css, viewport, &join);
+            rules.extend(faces(&sheet, base));
+            sheets.push(sheet);
+        }
+        sheets.push(Stylesheet::parse(&self.hiding, viewport));
+        if self.web_fonts.rules() != rules {
+            self.web_fonts = Arc::new(self.web_fonts.update(rules));
+        }
+        sheets
+    }
+
     pub fn layout(&mut self, fonts: &Fonts, viewport: Viewport) -> Page {
+        self.viewport = viewport;
+        self.refresh();
         let start = Instant::now();
-        let known = self.styles.take().filter(|(size, _)| *size == viewport);
+        let is_old = std::mem::take(&mut self.is_old);
+        let known = (self.styles.take()).filter(|(size, _)| *size == viewport && !is_old);
         let is_new = known.is_none();
-        let (_, styles) = self.styles.insert(known.unwrap_or_else(|| {
-            let (mut sheets, mut rules) = (Vec::new(), Vec::new());
-            for (css, base) in &self.css {
-                let join = |url: &str| Some(base.join(url).ok()?.into());
-                let sheet = Stylesheet::parse_from(css, viewport, &join);
-                rules.extend(faces(&sheet, base));
-                sheets.push(sheet);
-            }
-            if self.web_fonts.rules() != rules {
-                self.web_fonts = Arc::new(self.web_fonts.update(rules));
-            }
+        if is_new {
+            let sheets = self.parse_sheets(viewport);
             let styles = fang_css::compute_with(&self.doc, &sheets, viewport, &self.forms);
-            (viewport, styles)
-        }));
+            self.styles = Some((viewport, styles));
+            self.parsed = self.scripted.then_some((viewport, sheets));
+        } else {
+            self.styles = known;
+        }
+        let (_, styles) = self.styles.as_ref().expect("they were just made");
         let view = View {
             doc: &self.doc,
             styles,
             fonts: &fonts.with(&self.web_fonts),
             forms: &self.forms,
             pictures: &self.pictures,
+            boxes: self.scripted,
         };
         let page = loop {
             let (doc, fonts) = (view.doc, view.fonts);
@@ -467,6 +579,10 @@ impl Content {
             self.effort = start.elapsed();
         }
         page
+    }
+
+    pub fn styles(&self) -> Option<&Styles> {
+        self.styles.as_ref().map(|(_, styles)| styles)
     }
 
     /// Paints the visible part of a page that was laid out before.
@@ -487,6 +603,7 @@ impl Content {
             fonts: &fonts.with(&self.web_fonts),
             forms: &self.forms,
             pictures: &self.pictures,
+            boxes: false,
         };
         fang_paint::paint(layout, view.fonts, &view, scroll, scale, canvas);
     }
@@ -512,6 +629,7 @@ impl Content {
                 fonts: &fonts.with(&self.web_fonts),
                 forms: &self.forms,
                 pictures: &self.pictures,
+                boxes: false,
             };
             view.draw_above(layout, scroll, scale, canvas);
         }
@@ -519,7 +637,7 @@ impl Content {
 
     /// Lets the person do something with the page, or only finds out about it. `None` before the
     /// page was laid out.
-    fn use_page<T>(
+    pub fn use_page<T>(
         &mut self,
         layout: &Page,
         fonts: &Fonts,
@@ -544,19 +662,21 @@ impl Content {
             charset: self.charset,
             out: Vec::new(),
             change: Change::default(),
+            scripted: self.scripted,
+            deeds: Vec::new(),
         };
         let answer = run(&mut desk);
-        let (out, change) = (desk.out, desk.change);
-        if change.styles {
-            self.styles = None;
+        let Desk {
+            out, change, deeds, ..
+        } = desk;
+        self.is_old |= change.styles;
+        if change != Change::default() {
+            self.changes += 1;
         }
-        Some(Used {
-            out,
-            change,
-            answer,
-        })
+        Some(Used { out, deeds, answer })
     }
 
+    #[cfg(test)]
     pub fn input(
         &mut self,
         layout: &Page,
@@ -567,17 +687,9 @@ impl Content {
         self.use_page(layout, fonts, look, |desk| desk.input(input))
     }
 
-    /// Notes what is under the mouse. Styles may ask for that.
-    pub fn hover(&mut self, layout: &Page, fonts: &Fonts, look: Look) -> Option<Used<()>> {
-        let quick = self.effort < HOVER_EFFORT;
-        self.use_page(layout, fonts, look, |desk| {
-            desk.follow_mouse();
-            desk.hover(look.pointer, quick);
-        })
-    }
-
-    pub fn autofocus(&mut self, layout: &Page, fonts: &Fonts, look: Look) -> Option<Used<()>> {
-        self.use_page(layout, fonts, look, |desk| desk.autofocus())
+    /// Whether finding the styles again takes no time, so that they can follow the mouse.
+    pub fn is_quick(&self) -> bool {
+        self.effort < HOVER_EFFORT
     }
 
     /// The link under the mouse, and what else the browser process has to know.
@@ -596,19 +708,10 @@ impl Content {
         Some((link, status))
     }
 
-    /// Takes over pictures, fonts and what was entered from an earlier part of the same page.
-    pub fn replace(&mut self, old: Self) {
-        self.forms.replace(old.forms, &old.doc, &mut self.doc);
-        self.web_fonts = old.web_fonts;
-        self.missing_fonts = old.missing_fonts;
-        self.font_downloads = old.font_downloads;
-        self.pictures = old.pictures;
-        self.pictures.search(&self.doc, &self.base);
-    }
-
     /// Frees what a page in the background does not need.
     pub fn rest(&mut self) {
         self.styles = None;
+        self.parsed = None;
         self.pictures.release_all();
     }
 
@@ -640,75 +743,76 @@ pub mod tests {
 
     pub fn content(kind: &str, body: &[u8]) -> Content {
         let url = Url::parse("https://a.test/b/c").unwrap();
-        let mut assembly = Assembly::new(url, kind.into());
-        assembly.add(body);
-        assembly.end();
-        assert!(matches!(assembly.next(), Step::Ask(_)));
-        assembly.hide(String::new());
-        match assembly.next() {
-            Step::Show(content) => *content,
-            _ => panic!("no page"),
-        }
+        let mut content = Content::new(url, kind.into(), VIEW);
+        let html = content.read(body, true);
+        content.doc = fang_html::parse(&html);
+        content.touch(&Touch::Tree(content.doc.root()));
+        content.is_parsing = false;
+        content
     }
 
     #[test]
     fn waits_for_style_sheets() {
-        let url = Url::parse("https://a.test/b/c").unwrap();
-        let mut assembly = Assembly::new(url, "text/html".into());
-        assembly.add(b"<link rel=stylesheet href=a.css>");
-        let Step::Load(urls) = assembly.next() else {
-            panic!("no style sheet");
-        };
-        assert_eq!(urls[0].as_str(), "https://a.test/b/a.css");
-        assembly.add(b"<p>text</p><p>mo");
-        assert!(matches!(assembly.next(), Step::Wait(None)));
-        assembly.sheet(urls[0].clone(), None);
-        assert!(matches!(assembly.next(), Step::Ask(_)));
-        assert!(matches!(assembly.next(), Step::Wait(None)));
-        assembly.hide(String::new());
-        let Step::Show(part) = assembly.next() else {
-            panic!("no part");
-        };
-        assert!(!part.complete);
-        assert_eq!(part.doc.text(part.doc.root()), "text");
-        assembly.shown();
-        // The next part comes after a pause, but the end does not wait.
-        assembly.add(b"re</p><p>and more text for this page</p>");
-        assert!(matches!(assembly.next(), Step::Wait(Some(_))));
-        assembly.end();
-        assert!(matches!(assembly.next(), Step::Ask(_)));
-        assembly.hide(String::new());
-        assert!(matches!(assembly.next(), Step::Show(whole) if whole.complete));
+        let html = "<link rel=stylesheet href=a.css><link rel=stylesheet media=print href=b.css>\
+                    <link rel=preload as=style href=c.css><p>text";
+        let mut content = content("text/html", b"");
+        content.is_parsing = true;
+        content.doc = fang_html::parse(html);
+        content.touch(&Touch::Tree(content.doc.root()));
+        let wanted: Vec<_> = content.wanted.drain(..).map(|(_, url)| url).collect();
+        let paths: Vec<_> = wanted.iter().map(Url::path).collect();
+        assert_eq!(paths, ["/b/a.css", "/b/b.css", "/b/c.css"]);
+        assert!(!content.is_ready() && content.has_content());
+        content.sheet(&wanted[0], None);
+        // The others are not needed to show the page.
+        assert!(content.is_ready() && content.is_loading());
+        let link = content.doc.find("link").unwrap();
+        assert_eq!(content.arrived, [(link, false)]);
     }
 
     #[test]
-    fn starts_again_with_the_download() {
-        let url = Url::parse("https://a.test/").unwrap();
-        let mut assembly = Assembly::new(url.clone(), "text/html".into());
-        assembly.add(b"<title>old</title><p>x</p>");
-        assert!(matches!(assembly.next(), Step::Ask(_)));
-        assembly.restart(url, "text/html".into());
-        assembly.add(b"<title>new</title><p>x</p>");
-        assembly.end();
-        assert!(matches!(assembly.next(), Step::Ask(_)));
-        // The first answer belongs to the old names.
-        assembly.hide("old".into());
-        assert!(matches!(assembly.next(), Step::Wait(None)));
-        assembly.hide("new".into());
-        assert!(matches!(assembly.next(), Step::Show(page) if page.title == "new"));
+    fn uses_a_sheet_that_was_loaded_in_advance() {
+        let html = b"<link rel=preload as=style href=a.css><p>text";
+        let mut content = content("text/html", html);
+        let fonts = Fonts::new();
+        let url = content.wanted.remove(0).1;
+        content.sheet(&url, Some((b"p { display: none }", "text/css")));
+        assert_eq!(content.layout(&fonts, VIEW).items.len(), 1);
+        let link = content.doc.find("link").unwrap();
+        content.arrived.clear();
+        content.doc.set_attribute(link, "rel", "stylesheet");
+        content.touch(&Touch::Attribute(link, "rel".into()));
+        assert_eq!(content.layout(&fonts, VIEW).items.len(), 0);
+        // It is not asked for again.
+        assert!(content.wanted.is_empty());
+        assert_eq!(content.arrived, [(link, true)]);
     }
 
     #[test]
-    fn keeps_pictures_while_the_page_grows() {
-        let wanted = |content: &mut Content| {
-            let page = content.layout(&Fonts::new(), VIEW);
-            content.pictures.wanted(&page, 0.0, 500.0).len()
-        };
-        let mut old = content("text/html", b"<img src=a>");
-        assert_eq!(wanted(&mut old), 1);
-        let mut new = content("text/html", b"<img src=a><img src=b>");
-        new.replace(old);
-        assert_eq!(wanted(&mut new), 1);
+    fn tells_only_new_names() {
+        let mut content = content("text/html", b"<p class='a b' id=c>");
+        assert!(content.names().is_some() && content.names().is_none());
+        let p = content.doc.find("p").unwrap();
+        for (class, is_new) in [("b", false), ("b d", true)] {
+            content.doc.set_attribute(p, "class", class);
+            content.touch(&Touch::Attribute(p, "class".into()));
+            assert_eq!(content.names().is_some(), is_new, "{class}");
+        }
+    }
+
+    #[test]
+    fn asks_for_every_picture_once() {
+        let mut content = content("text/html", b"<img src=a><img src=b>");
+        let page = content.layout(&Fonts::new(), VIEW);
+        assert_eq!(content.pictures.wanted(&page, 0.0, 500.0).len(), 2);
+        // Another element with the same picture, outside of the page.
+        let img = fang_dom::Element::new("img", vec![("src".into(), "a".into())]);
+        let img = content.doc.create_element(img);
+        content.touch(&Touch::Attribute(img, "src".into()));
+        assert!(content.wanted.is_empty() && content.is_loading());
+        let url = content.url.join("a").unwrap();
+        content.add_pictures(vec![(url, None)]);
+        assert_eq!(content.arrived.len(), 2);
     }
 
     #[test]
@@ -721,32 +825,15 @@ pub mod tests {
         assert_eq!(old.layout(&fonts, VIEW).items.len(), 1);
         assert_eq!(old.missing_fonts.len(), 1);
         assert_eq!(old.missing_fonts.remove(0).as_str(), "https://a.test/b/f");
-        // It is not asked for again while more of the page arrives.
-        let mut new = content("text/html", html.as_bytes());
-        new.replace(old);
-        new.layout(&fonts, VIEW);
-        assert!(new.missing_fonts.is_empty());
+        // It is not asked for again after a change.
+        old.touch(&Touch::Tree(old.doc.root()));
+        old.layout(&fonts, VIEW);
+        assert!(old.missing_fonts.is_empty());
         let rules = html.replace("base64,AAEAAA==", &"x".repeat(70_000));
         let rules = rules.replace("url(f)", &format!("url(/{})", "y".repeat(70_000)));
         let mut long = content("text/html", rules.as_bytes());
         long.layout(&fonts, VIEW);
         assert!(long.missing_fonts.is_empty());
-    }
-
-    #[test]
-    fn decodes_turkish_pages() {
-        let title = |kind, body: &[u8]| content(kind, body).title;
-        assert_eq!(
-            title("text/html; charset=utf-8", "<title>Işık</title>".as_bytes()),
-            "Işık"
-        );
-        assert_eq!(
-            title("text/html;charset=iso-8859-9", b"<title>I\xfe\xfdk</title>"),
-            "Işık"
-        );
-        let meta = b"<meta charset='windows-1254'><title>I\xfe\xfdk</title>";
-        assert_eq!(title("text/html", meta), "Işık");
-        assert_eq!(title("text/html", "<title>Işık</title>".as_bytes()), "Işık");
     }
 
     #[test]
@@ -766,7 +853,7 @@ pub mod tests {
     #[test]
     fn shows_text_without_running_it_as_html() {
         let content = content("text/plain", b"<title>x</title>&amp;");
-        assert_eq!(content.title, "");
+        assert_eq!(content.title(), "");
         assert_eq!(
             content.doc.text(content.doc.root()),
             "<title>x</title>&amp;"
@@ -777,7 +864,7 @@ pub mod tests {
     fn finds_the_best_icon() {
         let find = |html: &str| {
             let content = content("text/html", html.as_bytes());
-            content.icon.map(String::from).unwrap()
+            content.icon().map(String::from).unwrap()
         };
         let usual = "https://a.test/favicon.ico";
         assert_eq!(find("<p>x"), usual);

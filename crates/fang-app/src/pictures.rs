@@ -21,7 +21,11 @@ const MAX_DATA_URL: usize = 4 << 20;
 
 pub struct Pictures {
     urls: HashMap<NodeId, Url>,
+    /// Pictures that a script loads without putting them on the page.
+    loose: HashMap<NodeId, Url>,
     asked: HashSet<Url>,
+    /// Those that arrived, and whether they are pictures.
+    done: HashMap<Url, bool>,
     cache: RefCell<ImageCache>,
     /// Hashes of the names of all that were drawn since the last call of
     /// [`Pictures::release_hidden`].
@@ -40,7 +44,9 @@ impl Pictures {
     pub fn none() -> Self {
         Self {
             urls: HashMap::new(),
+            loose: HashMap::new(),
             asked: HashSet::new(),
+            done: HashMap::new(),
             cache: RefCell::new(ImageCache::new(BUDGET, Limits::default())),
             drawn: RefCell::default(),
             shown: RefCell::default(),
@@ -50,53 +56,87 @@ impl Pictures {
         }
     }
 
+    #[cfg(test)]
     pub fn find(doc: &Document, base: &Url) -> Self {
         let mut found = Self::none();
         found.search(doc, base);
         found
     }
 
-    /// Finds the pictures again after more of the page arrived. Files stay.
-    pub fn search(&mut self, doc: &Document, base: &Url) {
-        self.urls.clear();
+    /// Finds the pictures again after the page changed. Files stay. Gives back the elements
+    /// whose picture is already here, and whether it can be shown.
+    pub fn search(&mut self, doc: &Document, base: &Url) -> Vec<(NodeId, bool)> {
+        let mut here = Vec::new();
+        let old = std::mem::take(&mut self.urls);
         self.base = Some(base.clone());
         for id in doc.ids() {
-            let address = doc
-                .element(id)
-                .filter(|element| match &*element.name {
-                    "img" => true,
-                    "input" => Kind::of(element) == Some(Kind::Image),
-                    _ => false,
-                })
-                .and_then(|element| {
-                    let first = |list: &'static str| {
-                        let candidate = element.attr(list)?.split_ascii_whitespace().next()?;
-                        Some(candidate.trim_end_matches(','))
-                    };
-                    let src = element.attr("src").map(str::trim);
-                    src.filter(|src| !src.is_empty())
-                        .or_else(|| first("srcset"))
-                });
-            let Some(address) = address.filter(|address| address.len() <= MAX_DATA_URL) else {
+            let Some(url) = address(doc, base, id) else {
                 continue;
             };
-            let Ok(url) = base.join(address) else {
-                continue;
-            };
-            match url.scheme() {
-                "http" | "https" => {}
-                "data" if self.asked.contains(&url) => {}
-                "data" => {
-                    self.asked.insert(url.clone());
-                    self.add(inside(url.as_str()).map(|bytes| (url.clone(), bytes)));
-                }
-                _ => continue,
+            self.read_inside(&url);
+            if old.get(&id) != Some(&url)
+                && let Some(worked) = self.done.get(&url)
+            {
+                here.push((id, *worked));
             }
+            self.loose.remove(&id);
             self.urls.insert(id, url);
             if self.urls.len() == MAX_PICTURES {
                 break;
             }
         }
+        here
+    }
+
+    /// A picture that is written into its own address.
+    fn read_inside(&mut self, url: &Url) {
+        if url.scheme() == "data" && self.asked.insert(url.clone()) {
+            self.add([(url.clone(), inside(url.as_str()))]);
+        }
+    }
+
+    /// Loads the picture of an element outside of the page. Gives back the address if the file
+    /// has to be asked for, and whether the picture works if it is already here.
+    pub fn load(&mut self, doc: &Document, base: &Url, id: NodeId) -> (Option<Url>, Option<bool>) {
+        self.loose.remove(&id);
+        let Some(url) = address(doc, base, id) else {
+            return (None, None);
+        };
+        if self.loose.len() >= MAX_PICTURES {
+            return (None, Some(false));
+        }
+        self.read_inside(&url);
+        self.loose.insert(id, url.clone());
+        match self.done.get(&url) {
+            Some(worked) => (None, Some(*worked)),
+            None => (self.asked.insert(url.clone()).then_some(url), None),
+        }
+    }
+
+    /// Whether files are on their way.
+    pub fn is_waiting(&self) -> bool {
+        self.asked.len() > self.done.len()
+    }
+
+    /// Size of a picture, and whether nothing more will come for it.
+    pub fn state(&self, id: NodeId) -> Option<(f32, f32, bool)> {
+        let url = self.urls.get(&id).or_else(|| self.loose.get(&id))?;
+        let info = self.cache.borrow().info(url.as_str());
+        let (width, height) = info.map_or((0, 0), |info| (info.width, info.height));
+        Some((width as f32, height as f32, self.done.contains_key(url)))
+    }
+
+    /// Elements outside of the page that wait for their picture.
+    pub fn holds(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let waiting = self.loose.iter();
+        let waiting = waiting.filter(|(_, url)| !self.done.contains_key(url));
+        waiting.map(|(id, _)| *id)
+    }
+
+    /// Forgets nodes that do not exist any more.
+    pub fn prune(&mut self, doc: &Document) {
+        self.urls.retain(|id, _| doc.contains(*id));
+        self.loose.retain(|id, _| doc.contains(*id));
     }
 
     /// The address of the picture in this element.
@@ -148,7 +188,8 @@ impl Pictures {
             }
         }
         // The browser process ends pages that ask for more.
-        wanted.truncate(MAX_PICTURES - self.count);
+        let rest = wanted.split_off(wanted.len().min(MAX_PICTURES - self.count));
+        self.done.extend(rest.into_iter().map(|url| (url, false)));
         self.count += wanted.len();
         wanted
     }
@@ -183,12 +224,24 @@ impl Pictures {
         run(cache, address)
     }
 
-    /// Adds downloaded files. Those that are not pictures are ignored.
-    pub fn add(&mut self, files: impl IntoIterator<Item = (Url, Vec<u8>)>) {
+    /// Adds files, or notes that there are none. Gives back the elements that waited for them,
+    /// and whether it is a picture.
+    pub fn add(
+        &mut self,
+        files: impl IntoIterator<Item = (Url, Option<Vec<u8>>)>,
+    ) -> Vec<(NodeId, bool)> {
         let cache = self.cache.get_mut();
+        let mut told = Vec::new();
         for (url, bytes) in files {
-            let _ = cache.insert(url, bytes);
+            let worked = bytes.is_some_and(|bytes| cache.insert(url.as_str(), bytes).is_ok());
+            let all = self.urls.iter().chain(&self.loose);
+            told.extend(
+                all.filter(|(_, own)| **own == url)
+                    .map(|(id, _)| (*id, worked)),
+            );
+            self.done.insert(url, worked);
         }
+        told
     }
 
     /// Forgets the pixels of everything.
@@ -228,6 +281,30 @@ fn hash(name: &str) -> u64 {
 /// The bytes of a picture inside its address.
 fn inside(address: &str) -> Option<Vec<u8>> {
     Some(DataUrl::process(address).ok()?.decode_to_vec().ok()?.0)
+}
+
+/// Where the picture of an element is.
+fn address(doc: &Document, base: &Url, id: NodeId) -> Option<Url> {
+    let element = doc.element(id)?;
+    let is_picture = match &*element.name {
+        "img" => true,
+        "input" => Kind::of(element) == Some(Kind::Image),
+        _ => false,
+    };
+    if !is_picture {
+        return None;
+    }
+    let first = |list: &'static str| {
+        let candidate = element.attr(list)?.split_ascii_whitespace().next()?;
+        Some(candidate.trim_end_matches(','))
+    };
+    let src = element.attr("src").map(str::trim);
+    let address = src
+        .filter(|src| !src.is_empty())
+        .or_else(|| first("srcset"));
+    let address = address.filter(|address| address.len() <= MAX_DATA_URL)?;
+    let url = base.join(address).ok()?;
+    matches!(url.scheme(), "http" | "https" | "data").then_some(url)
 }
 
 impl Images for Pictures {
@@ -371,7 +448,7 @@ mod tests {
             None
         );
         let bytes = inside(GIF).unwrap();
-        pictures.add([(url.clone(), bytes)]);
+        pictures.add([(url.clone(), Some(bytes))]);
         assert!(fang_layout::Images::background(&pictures, url.as_str()).is_some());
     }
 

@@ -11,7 +11,7 @@ mod target;
 mod tests;
 mod text;
 
-pub use input::Desk;
+pub use input::{Deed, Desk};
 
 use crate::pictures::Pictures;
 use crate::select::Selection;
@@ -66,8 +66,8 @@ impl Change {
 }
 
 pub struct Forms {
-    controls: Controls,
-    focus: Option<NodeId>,
+    pub controls: Controls,
+    pub focus: Option<NodeId>,
     /// The focus came from the keyboard, so it has to be easy to see.
     ring: bool,
     /// The clickable element under the mouse, and the one that is pressed.
@@ -88,10 +88,8 @@ pub struct Forms {
     typed: Option<(String, Instant)>,
     /// The field that waits for files.
     picking: Option<NodeId>,
-    /// `<details>` that were opened or closed.
-    toggled: HashMap<NodeId, bool>,
     /// Keys go to the page.
-    is_active: bool,
+    pub is_active: bool,
     /// Whether `autofocus` was already looked for.
     looked: bool,
 }
@@ -112,7 +110,6 @@ impl Default for Forms {
             goal: None,
             typed: None,
             picking: None,
-            toggled: HashMap::new(),
             is_active: true,
             looked: false,
         }
@@ -249,29 +246,31 @@ impl Forms {
         self.ring || kind(doc, id).is_some_and(Kind::is_text)
     }
 
-    /// Takes over the state from an earlier part of the same page.
-    pub fn replace(&mut self, mut old: Self, before: &Document, now: &mut Document) {
-        let names = old.controls.carry(before, now);
-        let new = |id: Option<NodeId>| names.get(&id?).copied();
-        for (id, open) in old.toggled {
-            if let Some(id) = names.get(&id).copied() {
-                toggle(now, id, open);
-                self.toggled.insert(id, open);
-            }
+    /// Forgets everything about nodes that do not exist any more.
+    pub fn prune(&mut self, doc: &Document) {
+        self.controls.prune(doc);
+        let own = [
+            &mut self.focus,
+            &mut self.hover,
+            &mut self.active,
+            &mut self.picking,
+        ];
+        for id in own {
+            *id = id.filter(|id| doc.contains(*id));
         }
-        let scrolls = old.scrolls.into_iter();
-        self.scrolls = scrolls
-            .filter_map(|(id, scroll)| Some((new(Some(id))?, scroll)))
-            .collect();
-        self.focus = new(old.focus);
-        self.active = new(old.active);
-        self.picking = new(old.picking);
-        self.controls = old.controls;
-        self.ring = old.ring;
-        self.selecting = old.selecting && self.focus.is_some();
-        self.selection = old.selection;
-        self.is_active = old.is_active;
-        self.looked = old.looked;
+        self.popup.take_if(|popup| {
+            let mut options = popup.rows.iter().filter_map(|row| row.option);
+            !doc.contains(popup.select) || options.any(|id| !doc.contains(id))
+        });
+        self.bubble.take_if(|(id, _)| !doc.contains(*id));
+        self.scrolls.retain(|id, _| doc.contains(*id));
+    }
+
+    /// The nodes that must stay.
+    pub fn holds(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let popup = self.popup.as_ref().map(|popup| popup.select);
+        let own = [self.focus, self.active, self.picking, popup];
+        own.into_iter().flatten()
     }
 }
 
@@ -293,6 +292,8 @@ pub struct View<'a> {
     pub fonts: &'a Fonts,
     pub forms: &'a Forms,
     pub pictures: &'a Pictures,
+    /// Scripts may ask where elements are.
+    pub boxes: bool,
 }
 
 impl View<'_> {
@@ -343,6 +344,10 @@ impl fang_layout::Images for View<'_> {
 
     fn background(&self, url: &str) -> Option<(f32, f32)> {
         self.pictures.background(url)
+    }
+
+    fn wants_boxes(&self) -> bool {
+        self.boxes
     }
 
     fn control(&self, node: NodeId, style: &Style, fonts: &Fonts) -> Option<Control> {

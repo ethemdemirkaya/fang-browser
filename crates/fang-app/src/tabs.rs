@@ -6,9 +6,12 @@ use crate::place::Place;
 use crate::post::Post;
 use fang_net::{Url, parse_address};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_CLOSED: usize = 25;
+/// So often scripts may leave their page without the person, in this time.
+const MAX_MOVES: usize = 10;
+const MOVES_TIME: Duration = Duration::from_secs(10);
 const ZOOM_STEPS: [u32; 15] = [
     25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 200, 300, 400, 500,
 ];
@@ -66,6 +69,17 @@ impl Entry {
     }
 }
 
+/// What happens to files at an address.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Files {
+    /// They are saved as the settings say.
+    #[default]
+    Save,
+    /// The person is asked for each of them.
+    Ask,
+    Refuse,
+}
+
 #[derive(Default)]
 pub struct Tab {
     /// Stays the same when tabs move. 0 before the tab is in a window.
@@ -96,6 +110,12 @@ pub struct Tab {
     old_title: Box<str>,
     /// The person has just decided to send the form of this address.
     may_send: bool,
+    /// What happens if the next address turns out to be a file.
+    pub files: Files,
+    /// The page that already offered a file without the person.
+    offered: Option<u64>,
+    /// When scripts took the tab somewhere else without the person.
+    moves: Vec<Instant>,
     /// Counts up each time a tab is shown.
     used: u64,
     /// Since when nobody has seen the tab or loaded something in it. `None` while it is shown.
@@ -229,6 +249,41 @@ impl Tab {
                 entry.secret = secret;
             }
         }
+    }
+
+    /// Whether scripts may take the tab somewhere else without the person now. Pages could
+    /// otherwise send each other around without end.
+    pub fn may_move(&mut self) -> bool {
+        let now = Instant::now();
+        self.moves.retain(|at| now - *at < MOVES_TIME);
+        let can = self.moves.len() < MAX_MOVES;
+        if can {
+            self.moves.push(now);
+        }
+        can
+    }
+
+    /// A script takes the tab somewhere without the person. One file per page may be offered
+    /// this way, and never without a question.
+    pub fn limit_files(&mut self, visible: bool) {
+        self.files = Files::Refuse;
+        if visible && self.offered != self.shown {
+            self.offered = self.shown;
+            self.files = Files::Ask;
+        }
+    }
+
+    /// The page before this one does not stay in the history. `at` is where it was.
+    pub fn forget_step(&mut self, at: usize) {
+        if at < self.at {
+            self.history.remove(at);
+            self.at -= 1;
+        }
+    }
+
+    /// Where the tab is in its history.
+    pub fn step(&self) -> usize {
+        self.at
     }
 
     /// Whether loading this address sends a form again.

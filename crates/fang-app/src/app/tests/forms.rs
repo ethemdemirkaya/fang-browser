@@ -453,12 +453,13 @@ fn submission(url: &str) -> Submission {
 }
 
 #[test]
-fn a_page_sends_nothing_on_its_own() {
+fn a_page_without_scripts_sends_nothing_on_its_own() {
     let (site, log) = server("<p>nothing");
     let dir = TempDir::new();
     let mut browser = Browser::start(dir.path(), Some(&site));
     let wish = |browser: &mut Browser, url: &str| {
         let loaded = browser.app.tabs.current_mut().loaded.as_mut().unwrap();
+        loaded.scripts = false;
         loaded.wish(submission(url));
         browser.app.follow_wishes();
         browser.settle();
