@@ -100,6 +100,16 @@ impl SearchEngine {
         (!self.suggest.is_empty()).then(|| fill(self.suggest, words))
     }
 
+    /// Where the engine searches for a picture with this address. Not every engine can.
+    pub fn search_picture(&self, address: &str) -> Option<String> {
+        let search = match &*self.id {
+            "google" => "https://lens.google.com/uploadbyurl?url=%s",
+            "bing" => "https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:%s",
+            _ => return None,
+        };
+        Some(fill(search, address))
+    }
+
     /// Whether the person added it.
     pub fn is_own(&self) -> bool {
         self.id.starts_with(CUSTOM)
