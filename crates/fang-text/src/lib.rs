@@ -247,7 +247,7 @@ impl Fonts {
             for run in &shaped.runs {
                 for glyph in &shaped.glyphs[run.glyphs.clone()] {
                     let (left, shift) = place(pen + glyph.dx * font.size, font.size);
-                    let top = (y - glyph.dy * font.size).round() as i32;
+                    let top = (y - glyph.dy * font.size + 0.5).floor() as i32;
                     let bitmap = engine
                         .glyphs
                         .get(&run.face, glyph.id, font.size, shift, color);

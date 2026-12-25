@@ -7,7 +7,7 @@ use std::f32::consts::TAU;
 /// Colours are looked up in a table with at most this many entries.
 const MAX_TABLE: f32 = 2048.0;
 
-/// A gradient for a picture of a known size and place, in device pixels.
+/// A gradient for a picture of a known size, in device pixels from its corner.
 pub(crate) struct Sampler {
     line: Line,
     /// Premultiplied red, green, blue and alpha between `start` and `end` of the line.
@@ -30,7 +30,13 @@ enum Line {
 
 impl Sampler {
     /// `scale` is device pixels per CSS pixel. `opacity` applies to all colours.
-    pub fn new(gradient: &Gradient, rect: Rect, scale: f32, opacity: f32) -> Self {
+    pub fn new(gradient: &Gradient, (width, height): (f32, f32), scale: f32, opacity: f32) -> Self {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        };
         // Lengths are in CSS pixels, so they are scaled where they are used.
         let resolve = |size: Size, base: f32| size.resolve(base / scale).unwrap_or(0.0) * scale;
         let place = |(x, y): (Size, Size)| {
@@ -102,6 +108,11 @@ impl Sampler {
             end,
             repeats: gradient.repeats,
         }
+    }
+
+    /// Whether all pixels of a row have the same colour.
+    pub fn is_level(&self) -> bool {
+        matches!(self.line, Line::Straight(across, ..) if across.abs() < 1e-7)
     }
 
     /// The premultiplied colour at the middle of a pixel.

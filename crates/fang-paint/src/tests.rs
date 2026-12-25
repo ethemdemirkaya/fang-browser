@@ -1,5 +1,5 @@
 use super::*;
-use fang_css::{Edges, Family, LineKind, Shadow, Size};
+use fang_css::{Edges, Family, LineKind, Shadow, Size, Stylesheet, Viewport};
 use fang_layout::{Effect, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
 
 fn page(items: Vec<Item>) -> Page {
@@ -474,5 +474,112 @@ fn hostile_groups_do_not_need_much() {
     ];
     for paint in paints {
         render(&page(vec![shape(huge, paint)]), 0.0);
+    }
+}
+
+/// A picture with a different colour in every pixel.
+struct Colorful;
+
+impl Pictures for Colorful {
+    fn get(&self, _: NodeId, _: (u32, u32)) -> Option<Arc<Image>> {
+        None
+    }
+
+    fn background(&self, _: &str, _: (u32, u32)) -> Option<Arc<Image>> {
+        let pixels = (0..12 * 9).flat_map(|at: u32| [at as u8 * 2, 200 - at as u8, 90, 255]);
+        Some(Arc::new(Image {
+            width: 12,
+            height: 9,
+            pixels: pixels.collect(),
+            complete: true,
+        }))
+    }
+}
+
+impl fang_layout::Images for Colorful {
+    fn size(&self, _: NodeId) -> Option<(f32, f32)> {
+        None
+    }
+
+    fn background(&self, _: &str) -> Option<(f32, f32)> {
+        Some((12.0, 9.0))
+    }
+}
+
+#[test]
+fn a_strip_gets_the_same_pixels_as_the_whole_picture() {
+    let looks = [
+        "background:url(a) 3px 2px",
+        "background:url(a) 0 0/40.3px 30.1px; border-radius:9px",
+        "background:url(a) space; border:3px dotted red",
+        "background:url(a) round; border:2px dashed blue; border-radius:50%",
+        "background:url(a) center/cover; opacity:.6",
+        "background:linear-gradient(#f00,#00f)",
+        "background:linear-gradient(33deg,rgb(255 0 0/.5),lime 40%,blue); border-radius:4px 30px",
+        "background:repeating-linear-gradient(45deg,#ccc 0 5px,#fff 0 10px)",
+        "background:radial-gradient(circle at 30% 20%,red,blue)",
+        "background:conic-gradient(red,lime,blue,red)",
+        "background:linear-gradient(red 1px,transparent 0) 0 0/7.3px 7.7px",
+        "background:linear-gradient(red,blue) 0 0/33.3px 40.7px",
+        "box-shadow:2px 3px 7.5px 1px #0008; border-radius:7px; background:#fff",
+        "box-shadow:inset 0 0 9px 2px #000; border-radius:7px",
+        "box-shadow:0 0 0 2.5px red, 0 9px 20px -4px blue",
+        "border:5px double green; border-radius:12px/20px",
+        "border:4px ridge #88f",
+        "transform:rotate(17deg); background:#9cf",
+        "transform:scale(.73); background:#fc9; opacity:.8",
+        "transform:skewX(-20deg) translateY(3.3px); background:#cfc",
+        "filter:blur(2.4px); background:url(a)",
+        "filter:drop-shadow(2px 3px 2px #000) grayscale(1); background:url(a) no-repeat",
+        "mask-image:linear-gradient(black,transparent); background:#c06",
+        "border-radius:14px; overflow:hidden; background:red",
+        "text-shadow:1px 1px 3px red, 2px 3px #00f",
+        "text-decoration:underline wavy red",
+        "text-decoration:underline dotted; opacity:.37",
+    ];
+    let boxes: String = looks
+        .iter()
+        .map(|look| format!("<div style='{look}'>A g<b>x</b></div>"))
+        .collect();
+    let html = format!(
+        "<style></style><body>{boxes}<p style='height:5000px'><div style='{}'>end</div>",
+        looks[12]
+    );
+    let css = "body{margin:3px; font:13px Arial; background:url(a) 5px 3px/17px 13px #eee}\
+               div{float:left; width:71.3px; height:47.7px; margin:3.4px} \
+               b{background:lime; border-radius:4px} p{clear:both}";
+    let window = Viewport {
+        width: 330.0,
+        height: 600.0,
+    };
+    let doc = fang_html::parse(&html);
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(css, window)], window);
+    let fonts = Fonts::new();
+    let page = fang_layout::layout_with_images(&doc, &styles, &fonts, window, &Colorful);
+    assert!(!page.has_fixed_pictures());
+
+    for (scale, scroll) in [(1.0, 0.0), (1.25, 0.3), (1.1, 77.7), (1.5, 5300.0)] {
+        let width = (330.0 * scale) as usize;
+        let draw = |row: usize, height: usize| {
+            let mut pixels = vec![0; width * height];
+            let mut canvas = Canvas {
+                pixels: &mut pixels,
+                width,
+                height,
+            };
+            let scroll = (first_row(scroll, scale) + row as f32) / scale;
+            paint(&page, &fonts, &Colorful, scroll, scale, &mut canvas);
+            pixels
+        };
+        let whole = draw(0, 600);
+        for (height, step) in [(1, 7), (5, 5), (41, 41), (200, 133)] {
+            for row in (0..600 - height).step_by(step) {
+                let strip = draw(row, height);
+                let same = &whole[row * width..(row + height) * width];
+                let wrong = strip.iter().zip(same).position(|(a, b)| a != b);
+                let place = wrong.map(|at| (at % width, row + at / width));
+                assert_eq!(place, None, "scale {scale}, {height} rows from {row}");
+            }
+        }
     }
 }

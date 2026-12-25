@@ -3,7 +3,7 @@
 
 use crate::gradient::Sampler;
 use crate::shape::pixels;
-use crate::{Canvas, Pictures, Place, blur};
+use crate::{Canvas, Pictures, Place, blur, nearest};
 use fang_css::{Color, Edges, Filter, Picture, Shadow};
 use fang_image::Image;
 use fang_layout::{Effect, Group, Item, Matrix, Paint, Rect, Rounded, Shape, Tile};
@@ -17,24 +17,27 @@ const MAX_DEPTH: usize = 64;
 const MAX_EFFORT: usize = 60;
 /// Copies of the canvas that are in memory at the same time.
 const MAX_COPIES: usize = 6;
-/// More pictures next to each other are put together before.
-const MAX_TILES: usize = 64;
+/// Repeated pictures with fewer pixels are put on the canvas pixel by pixel.
+const SMALL_TILE: f32 = 1024.0;
 
 /// Where a canvas lies on the page.
 #[derive(Clone, Copy)]
 pub(crate) struct View {
     pub scale: f32,
-    /// The left upper corner of the canvas, in device pixels from that of the page.
+    /// Added to all places on the page, in device pixels.
+    pub shift: (f32, f32),
+    /// The left upper corner of the canvas, in device pixels from that of the page. These are
+    /// whole numbers, so that nothing is rounded differently in another part of the page.
     pub corner: (f32, f32),
-    /// How far the window is scrolled, in CSS pixels.
-    pub scroll: f32,
+    /// The first row of the window.
+    pub window: f32,
 }
 
 impl View {
     fn at(&self, x: f32, y: f32) -> (f32, f32) {
         (
-            x * self.scale - self.corner.0,
-            y * self.scale - self.corner.1,
+            x * self.scale + self.shift.0 - self.corner.0,
+            y * self.scale + self.shift.1 - self.corner.1,
         )
     }
 
@@ -251,7 +254,7 @@ impl<'a> Painter<'a> {
             height: canvas.height as f32,
         };
         // Letters just outside throw their shadow into the window too.
-        let area = clip.intersect(&window.grow(3.0 * radius));
+        let area = clip.intersect(&window.grow(3.0 * radius + 3.0));
         let (left, top) = (area.x.floor(), area.y.floor());
         let width = (area.x + area.width).ceil() - left;
         let height = (area.y + area.height).ceil() - top;
@@ -274,11 +277,10 @@ impl<'a> Painter<'a> {
 
     /// Paints a picture behind a box, as often as it is repeated.
     fn tile(&self, tile: &Tile, clip: Rect, opacity: f32, view: View, canvas: &mut Canvas) {
-        let mut rect = tile.rect;
+        let mut rect = view.rect(tile.rect);
         if tile.fixed {
-            rect.y += view.scroll;
+            rect.y += view.window;
         }
-        let rect = view.rect(rect);
         let step = (tile.step.0 * view.scale, tile.step.1 * view.scale);
         if rect.is_empty() || !(rect.width * rect.height).is_finite() {
             return;
@@ -290,70 +292,89 @@ impl<'a> Painter<'a> {
             height: canvas.height as f32,
         };
         let clip = clip.intersect(&window);
-        // The first and the last one that can be seen, in one direction.
-        let range = |start: f32, size: f32, step: f32, from: f32, length: f32| {
-            if step <= 0.0 {
-                return (start, 1);
-            }
-            let skip = ((from - start - size) / step).floor() + 1.0;
-            let first = start + skip * step;
-            let count = ((from + length - first) / step).ceil().max(0.0);
-            (first, count as usize)
-        };
-        let (x, across) = range(rect.x, rect.width, step.0, clip.x, clip.width);
-        let (y, down) = range(rect.y, rect.height, step.1, clip.y, clip.height);
-        let first = Rect { x, y, ..rect };
-        if across == 0 || down == 0 || first.intersect(&clip).is_empty() && across * down == 1 {
+        if clip.is_empty() {
             return;
         }
-        let few = across.saturating_mul(down) <= MAX_TILES;
-        if let (Picture::Gradient(gradient), true) = (&tile.picture, across == 1 && down == 1) {
-            let sampler = Sampler::new(gradient, first, view.scale, opacity);
-            return canvas.gradient(first.intersect(&clip), &sampler);
-        }
+        // The numbers of those that can be seen, in one direction.
+        let range = |start: f32, size: f32, step: f32, from: f32, length: f32| {
+            if step <= 0.0 {
+                return 0..1;
+            }
+            let first = ((from - start - size) / step).floor();
+            first as i64..((from + length - start) / step).ceil() as i64
+        };
+        let across = range(rect.x, rect.width, step.0, clip.x, clip.width);
+        let down = range(rect.y, rect.height, step.1, clip.y, clip.height);
+        // Which way it is painted must not depend on the size of the canvas.
+        let cell = |step: f32, size: f32| if step > 0.0 { step } else { size };
+        let is_thin = |step: f32| step > 0.0 && step < 1.0;
+        let is_small = (step.0 > 0.0 || step.1 > 0.0)
+            && cell(step.0, rect.width) * cell(step.1, rect.height) < SMALL_TILE
+            || is_thin(step.0)
+            || is_thin(step.1);
         let size = (
             (rect.width.ceil() as u32).clamp(1, 1 << 15),
             (rect.height.ceil() as u32).clamp(1, 1 << 15),
         );
-        let gradient;
+        let ready;
         let loaded;
-        let image = match &tile.picture {
+        let source = match &tile.picture {
             Picture::Url(url) => {
                 let Some(image) = self.pictures.background(url, size) else {
                     return;
                 };
                 loaded = image;
-                &*loaded
+                Ok(&*loaded)
             }
-            Picture::Gradient(source) => {
-                let area = size.0 as usize * size.1 as usize;
-                // With several of them in the window, each is smaller than it.
-                if area > 4 * canvas.width * canvas.height + 4096 || !self.affords(area) {
-                    return;
-                }
-                let rect = Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    ..rect
-                };
-                gradient = Sampler::new(source, rect, view.scale, 1.0).image(size);
-                &gradient
+            Picture::Gradient(gradient) => {
+                let size = (rect.width, rect.height);
+                Err(Sampler::new(gradient, size, view.scale, opacity))
             }
         };
-        if !few {
-            return canvas.pattern(image, first, step, clip, opacity);
+        if is_small {
+            let (image, opacity) = match &source {
+                Ok(image) => (*image, opacity),
+                Err(_) if size.0 * size.1 > 2 * SMALL_TILE as u32 => return,
+                Err(sampler) => {
+                    ready = sampler.image(size);
+                    (&ready, 1.0)
+                }
+            };
+            return canvas.pattern(image, rect, step, clip, opacity);
         }
-        for row in 0..down {
-            for column in 0..across {
-                // Rounded here, so that neither gaps nor overlaps can be seen.
-                let (left, top) = (x + column as f32 * step.0, y + row as f32 * step.1);
-                let place = Rect {
-                    x: left.round(),
-                    y: top.round(),
-                    width: (left + rect.width).round() - left.round(),
-                    height: (top + rect.height).round() - top.round(),
+        // Places are rounded on the page, so that neither gaps nor overlaps can be seen, and
+        // the same everywhere.
+        let place = |at: i64, start: f32, step: f32, size: f32, corner: f32| {
+            let start = f64::from(start) + f64::from(corner) + at as f64 * f64::from(step);
+            let round = |at: f64| (at + 0.5).floor();
+            let end = round(start + f64::from(size));
+            let from = round(start) - f64::from(corner);
+            (
+                from as f32,
+                (end - round(start)) as f32,
+                (start - round(start)) as f32,
+            )
+        };
+        for row in down {
+            let (y, height, rest_y) = place(row, rect.y, step.1, rect.height, view.corner.1);
+            if y >= clip.y + clip.height || y + height <= clip.y {
+                continue;
+            }
+            for column in across.clone() {
+                let (x, width, rest_x) = place(column, rect.x, step.0, rect.width, view.corner.0);
+                let area = Rect {
+                    x,
+                    y,
+                    width,
+                    height,
                 };
-                canvas.faint_picture(place, clip, image, opacity);
+                match &source {
+                    Ok(image) => canvas.faint_picture(area, clip, image, opacity),
+                    Err(sampler) => {
+                        let corner = (x + rest_x, y + rest_y);
+                        canvas.gradient(area.intersect(&clip), corner, sampler);
+                    }
+                }
             }
         }
     }
@@ -389,11 +410,8 @@ impl<'a> Painter<'a> {
                 let plain = b.abs() + c.abs() < 1e-4 && (a - d).abs() < 1e-3 && a > 0.0;
                 plain.then_some(View {
                     scale: view.scale * a,
-                    corner: (
-                        view.corner.0 - x * view.scale,
-                        view.corner.1 - y * view.scale,
-                    ),
-                    scroll: view.scroll,
+                    shift: (x * view.scale + view.shift.0, y * view.scale + view.shift.1),
+                    ..view
                 })
             }
         };
@@ -458,12 +476,13 @@ impl<'a> Painter<'a> {
         let stretch = a.hypot(b).max(c.hypot(d)).clamp(0.1, 4.0);
         let inner = View {
             scale: view.scale * stretch,
+            shift: (0.0, 0.0),
             corner: (0.0, 0.0),
-            scroll: view.scroll,
+            window: view.window,
         };
         let on_page = Rect {
-            x: (area.x + view.corner.0) / view.scale,
-            y: (area.y + view.corner.1) / view.scale,
+            x: (area.x + view.corner.0 - view.shift.0) / view.scale,
+            y: (area.y + view.corner.1 - view.shift.1) / view.scale,
             width: area.width / view.scale,
             height: area.height / view.scale,
         };
@@ -501,8 +520,8 @@ impl<'a> Painter<'a> {
             // From the middle of a canvas pixel to a place in the picture.
             canvas.turned(area, &image, |x, y| {
                 let (x, y) = (
-                    (x + view.corner.0) / view.scale,
-                    (y + view.corner.1) / view.scale,
+                    (x + view.corner.0 - view.shift.0) / view.scale,
+                    (y + view.corner.1 - view.shift.1) / view.scale,
                 );
                 let (x, y) = back.apply(x, y);
                 inner.at(x, y)
@@ -652,15 +671,27 @@ pub(crate) fn over(pixel: &mut u32, color: [u8; 4]) {
 }
 
 impl Canvas<'_> {
-    fn gradient(&mut self, rect: Rect, sampler: &Sampler) {
-        let left = (rect.x.round() as usize).min(self.width);
-        let right = ((rect.x + rect.width).round() as usize).clamp(left, self.width);
-        let top = (rect.y.round() as usize).min(self.height);
-        let bottom = ((rect.y + rect.height).round() as usize).clamp(top, self.height);
+    /// `corner` is that of the whole gradient, of which `rect` is seen.
+    fn gradient(&mut self, rect: Rect, corner: (f32, f32), sampler: &Sampler) {
+        let left = (nearest(rect.x) as usize).min(self.width);
+        let right = (nearest(rect.x + rect.width) as usize).clamp(left, self.width);
+        let top = (nearest(rect.y) as usize).min(self.height);
+        let bottom = (nearest(rect.y + rect.height) as usize).clamp(top, self.height);
+        let is_level = sampler.is_level();
         for y in top..bottom {
             let row = &mut self.pixels[y * self.width + left..y * self.width + right];
+            let down = y as f32 + 0.5 - corner.1;
+            if is_level {
+                let color = sampler.at(0.0, down);
+                if let [red, green, blue, 255] = color {
+                    row.fill(u32::from_be_bytes([0, red, green, blue]));
+                } else {
+                    row.iter_mut().for_each(|pixel| over(pixel, color));
+                }
+                continue;
+            }
             for (x, pixel) in (left..).zip(row) {
-                over(pixel, sampler.at(x as f32 + 0.5, y as f32 + 0.5));
+                over(pixel, sampler.at(x as f32 + 0.5 - corner.0, down));
             }
         }
     }

@@ -1,6 +1,6 @@
 //! Boxes with round corners, borders of all kinds, shadows, and lines through text.
 
-use crate::{Canvas, blend, blur};
+use crate::{Canvas, blend, blur, nearest};
 use fang_css::{Color, Edges, LineKind, Shadow};
 use fang_layout::{Rect, Rounded};
 use std::ops::Range;
@@ -8,13 +8,13 @@ use std::ops::Range;
 /// The corners of a rectangle as whole pixels, like [`Canvas::fill`] rounds them.
 pub(crate) fn snap(area: &Rounded) -> Rounded {
     let rect = area.rect;
-    let (x, y) = (rect.x.round(), rect.y.round());
+    let (x, y) = (nearest(rect.x), nearest(rect.y));
     Rounded {
         rect: Rect {
             x,
             y,
-            width: (rect.x + rect.width).round() - x,
-            height: (rect.y + rect.height).round() - y,
+            width: nearest(rect.x + rect.width) - x,
+            height: nearest(rect.y + rect.height) - y,
         },
         ..*area
     }
@@ -165,7 +165,11 @@ impl Canvas<'_> {
 
     /// A shadow around a box, or inside of it. What a box covers itself has no shadow.
     pub(crate) fn shadow(&mut self, area: &Rounded, shadow: &Shadow, clip: Rect) {
-        let area = snap(area);
+        let mut area = snap(area);
+        // Everything is calculated from the corner of the box, so that the result does not
+        // depend on where the canvas begins.
+        let (left, top) = (area.rect.x, area.rect.y);
+        (area.rect.x, area.rect.y) = (0.0, 0.0);
         let grown = if shadow.inset {
             -shadow.spread
         } else {
@@ -181,6 +185,11 @@ impl Canvas<'_> {
         } else {
             caster.rect.grow(reach)
         };
+        let around = Rect {
+            x: around.x + left,
+            y: around.y + top,
+            ..around
+        };
         let (columns, rows) = pixels(around.intersect(&clip), self);
         let blurred = Blurred::new(&caster, sigma);
         let edge = reach + blurred.radius;
@@ -194,7 +203,7 @@ impl Canvas<'_> {
             })
         };
         for row in rows {
-            let y = row as f32 + 0.5;
+            let y = row as f32 + 0.5 - top;
             let line = blurred.row(y);
             // Far from both ends, the whole row is the same.
             let same = caster.rect.x + edge..caster.rect.x + caster.rect.width - edge;
@@ -202,13 +211,13 @@ impl Canvas<'_> {
             let in_box = inside(y, area.rect.y, area.rect.height);
             let mut column = columns.start;
             while column < columns.end {
-                let x = column as f32 + 0.5;
+                let x = column as f32 + 0.5 - left;
                 let is_flat = same.contains(&x);
                 let mut part = if is_flat { flat } else { line.at(x) };
                 if shadow.inset {
                     part = 1.0 - part;
                     if part <= 0.002 && is_flat {
-                        column = (same.end as usize).max(column + 1);
+                        column = ((left + same.end) as usize).max(column + 1);
                         continue;
                     }
                     part *= covered(&area, x, y);
@@ -217,9 +226,14 @@ impl Canvas<'_> {
                         // Goes on behind the box.
                         let end =
                             area.rect.x + area.rect.width - area.radii[1].0.max(area.radii[2].0);
-                        column = if x < end { end as usize } else { column }.max(column + 1);
+                        column = if x < end {
+                            (left + end) as usize
+                        } else {
+                            column
+                        }
+                        .max(column + 1);
                         if is_free(&area, y) {
-                            column = column.max((area.rect.x + area.rect.width) as usize);
+                            column = column.max((left + area.rect.width) as usize);
                         }
                         continue;
                     }
