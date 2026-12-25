@@ -711,13 +711,16 @@ impl App {
 
     /// Saves everything before the program ends.
     pub fn finish(&mut self) {
+        if self.forgets_downloads() {
+            self.drop_downloads();
+        }
         if self.private {
             // All that is worth keeping was given to the worker at once.
             return self.worker.finish();
         }
         self.save_blocked();
         let clear = self.settings.clear_on_exit;
-        self.finish_downloads(clear);
+        self.finish_downloads();
         let window = self.session(self.settings.restore && !clear);
         self.forget_all_closed();
         self.worker.run(move |store| {
@@ -1184,7 +1187,7 @@ impl App {
         if self.tabs.close(index) {
             self.shown_tab_changed();
         } else if self.settings.last_tab_closes {
-            self.quit = true;
+            self.close_tabs(Closing::Window);
         } else if self.tabs.current().url().is_some() {
             self.tabs.open(None, false);
             self.close_tab(0);
@@ -1197,11 +1200,16 @@ impl App {
             Closing::Window => self.tabs.list().len(),
             Closing::Others { index, only_right } => self.tabs.others(index, only_right).len(),
         };
-        if count > 1 && self.settings.warn_close {
+        let lost = match closing {
+            Closing::Window => self.lost_downloads(),
+            Closing::Others { .. } => 0,
+        };
+        if lost > 0 || (count > 1 && self.settings.warn_close) {
             self.overlay = Overlay::Close(CloseDialog {
                 closing,
                 count,
                 always_ask: true,
+                lost,
             });
             self.focus = Focus::Page;
             self.redraw();

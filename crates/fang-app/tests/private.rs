@@ -173,6 +173,7 @@ fn a_private_window_leaves_nothing() {
     let since = SystemTime::now() - Duration::from_secs(2);
     let all = TempDir::new();
     let (dir, temp) = (&all.path().join("profile"), all.path().join("temp"));
+    let files = all.path().join("files");
     std::fs::create_dir(&temp).unwrap();
     // The windows get a folder for temporary files that nobody else writes to.
     for name in ["TEMP", "TMP"] {
@@ -187,6 +188,9 @@ fn a_private_window_leaves_nothing() {
         store.set_setting(&keys::LISTS, &off.join("\n")).unwrap();
         // Two tabs are closed at once at the end.
         store.set_setting(&keys::WARN_CLOSE, &false).unwrap();
+        // Never the real one.
+        let files = files.to_str().unwrap().to_owned();
+        store.set_setting(&keys::DOWNLOAD_FOLDER, &files).unwrap();
     }
     // Every path sets a cookie of its own name. The page loads a picture that needs it.
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -196,6 +200,11 @@ fn a_private_window_leaves_nothing() {
         seen.lock().unwrap().push((path.clone(), cookies));
         if path == "/favicon.ico" {
             return ("404 Not Found".into(), String::new());
+        }
+        if path == "/dosya-gizli77" {
+            let head = "200 OK\r\nContent-Type: application/zip\r\n\
+                        Content-Disposition: attachment; filename=saved.zip";
+            return (head.into(), "PK..".into());
         }
         let name = path.trim_matches('/').replace(".png", "");
         let head = format!(
@@ -235,6 +244,16 @@ fn a_private_window_leaves_nothing() {
         let window = wait_for("the second page", || desktop.window(&private, title));
         let cookies = wait_for("its cookies", || cookies_of("/gizli77"));
         assert!(cookies.contains("kurabiye-gizli66"), "{cookies}");
+        // A download leaves the file in its folder and nothing else.
+        let third = desktop.start(dir, &format!("--private {site}/dosya-gizli77"));
+        assert_eq!(third.end(), 0);
+        let count = if kill { 2 } else { 1 };
+        let saved = || -> Vec<_> {
+            let names = std::fs::read_dir(&files).into_iter().flatten();
+            let names = names.map(|file| file.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.ends_with(".zip")).collect()
+        };
+        wait_for("the file", || (saved().len() == count).then_some(()));
         assert!(dir.join("private.lock").exists());
         let found = traces(&folders, since, &words);
         assert!(found.is_empty(), "while it is open: {found:?}");
@@ -246,6 +265,9 @@ fn a_private_window_leaves_nothing() {
         assert!(!dir.join("private.lock").exists());
         let found = traces(&folders, since, &words);
         assert!(found.is_empty(), "killed: {kill}, {found:?}");
+        assert!(traces(&folders, since, &["saved.zip"]).is_empty());
+        let left = std::fs::read_dir(&files).unwrap().count();
+        assert_eq!(left, count, "nothing unfinished");
     }
 
     // The normal window did not learn anything either, and works as before.
@@ -261,4 +283,5 @@ fn a_private_window_leaves_nothing() {
     assert!(!traces(&folders, since, &["kurabiye-acik88"]).is_empty());
     let store = Store::open(dir).unwrap().store;
     assert_eq!(store.history("", 0..Time::MAX, 0, 9).unwrap().len(), 2);
+    assert!(store.downloads().unwrap().is_empty());
 }

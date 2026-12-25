@@ -42,6 +42,8 @@ pub struct CloseDialog {
     pub closing: Closing,
     pub count: usize,
     pub always_ask: bool,
+    /// Downloads that would be deleted. Then the question is about them.
+    pub lost: usize,
 }
 
 impl App {
@@ -167,12 +169,30 @@ impl App {
 
     pub fn close_panel(&self, dialog: &CloseDialog, panel: &mut Panel) {
         let text = strings();
+        if dialog.lost > 0 {
+            return self.lost_panel(dialog.lost, panel);
+        }
         let inside = self.dialog_box(400.0, 170.0, panel);
         let question = text.close_question.replace("{}", &dialog.count.to_string());
         let area = rect(inside.x, inside.y, inside.width, 28.0);
         panel.text(area, question, Type::Title);
         let area = rect(inside.x, inside.y + 46.0, inside.width, 26.0);
         panel.check(area, text.always_ask, dialog.always_ask, Action::AlwaysAsk);
+        self.dialog_buttons(inside, text.close, panel);
+    }
+
+    fn lost_panel(&self, count: usize, panel: &mut Panel) {
+        let text = strings();
+        let inside = self.dialog_box(440.0, 180.0, panel);
+        let title = text.unfinished_downloads.replace("{}", &count.to_string());
+        let area = rect(inside.x, inside.y, inside.width, 28.0);
+        panel.text(area, title, Type::Title);
+        let lines = self.wrap(text.unfinished_deleted, inside.width);
+        let mut y = inside.y + 42.0;
+        for line in lines {
+            panel.text(rect(inside.x, y, inside.width, 20.0), line, Type::Small);
+            y += 20.0;
+        }
         self.dialog_buttons(inside, text.close, panel);
     }
 }

@@ -375,6 +375,14 @@ impl Transfer {
         drop(self.start_work());
     }
 
+    /// Ends the thread, and gives a complete file its name if the person has just allowed that.
+    pub fn settle_now(self: &Arc<Self>) {
+        self.info().cancel.cancel();
+        let busy = self.start_work();
+        self.settle();
+        drop(busy);
+    }
+
     /// The answer to "where should it go". Nothing means that the person does not want it.
     pub fn choose(self: &Arc<Self>, place: Option<PathBuf>) {
         let Some(place) = place else {

@@ -12,7 +12,7 @@ use crate::tabs::is_web;
 use fang_css::Color;
 use fang_layout::Rect;
 use fang_net::Url;
-use fang_store::TOOLBAR;
+use fang_store::{TOOLBAR, keys};
 use fang_ui::{Look, Type, icons, text_width};
 
 pub const GROUND: Color = Color::rgb(0x1a1328);
@@ -49,6 +49,7 @@ impl App {
     /// again.
     pub fn focused(&mut self) {
         let (before, private) = (self.settings, self.private);
+        let old_folder = self.folder_setting().to_owned();
         self.worker.ask_kept(
             move |store| {
                 if !private && !store.changed_elsewhere()? {
@@ -56,13 +57,14 @@ impl App {
                 }
                 Ok(Some((
                     Settings::read(store)?,
+                    store.setting(&keys::DOWNLOAD_FOLDER)?,
                     store.search_engines()?,
                     Filters::read(store)?,
                     store.bookmarks(TOOLBAR)?,
                 )))
             },
             move |app, news| {
-                let Some((settings, engines, filters, bar)) = news else {
+                let Some((settings, folder, engines, filters, bar)) = news else {
                     return;
                 };
                 // A change that was made here since the question is newer.
@@ -71,6 +73,9 @@ impl App {
                     Loader::shared().shields().set_settings(settings.shields());
                     app.follow_sites();
                     app.relayout();
+                }
+                if app.folder_setting() == old_folder {
+                    app.follow_folder(folder);
                 }
                 app.engines_changed(engines);
                 if filters != app.filters {

@@ -292,3 +292,124 @@ fn uses_the_chosen_folder() {
     let browser = Browser::start(dir.path(), None);
     assert_eq!(browser.app.starter().folder, dir.path().join("Ü"));
 }
+
+/// Names in the folder for downloads.
+fn in_folder(dir: &TempDir) -> Vec<String> {
+    let files = std::fs::read_dir(dir.path().join("files"));
+    let names = files
+        .into_iter()
+        .flatten()
+        .map(|file| file.unwrap().file_name());
+    let mut names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_private_window_leaves_only_complete_files() {
+    let _guard = SHARED.lock();
+    let since = std::time::SystemTime::now() - Duration::from_secs(2);
+    let (dir, text) = (TempDir::new(), strings());
+    let site = serve_all(|asked| match &*asked.path {
+        "/adres-gizli-93" => {
+            let head = "200 OK\r\nContent-Type: application/zip\r\n\
+                        Content-Disposition: attachment; filename=done.zip";
+            (head.into(), "PK..".into())
+        }
+        "/setup.exe" => (FILE.into(), "MZ".into()),
+        _ => (
+            "200 OK\r\nContent-Type: text/html".into(),
+            "<title>baslik-gizli-93</title><a href=/adres-gizli-93>file</a>".into(),
+        ),
+    });
+    let folder = dir.path().join("files");
+    Browser::with_folder(&dir, None).close();
+    // It takes the folder from the profile.
+    let mut browser = Browser::start_private(dir.path());
+    assert_eq!(browser.app.download_folder(), folder);
+    browser.go(&format!("{site}/sayfa"));
+    browser.click_link("adres-gizli-93");
+    let info = browser.until_stage(Stage::Done);
+    assert_eq!(info.source.unwrap().path(), "/sayfa");
+    assert_eq!(browser.app.lost_downloads(), 0);
+
+    // One that runs, and one that waits for an answer.
+    let (slow, _next) = slow_file();
+    browser.go(&slow);
+    browser.until(|info| info.received == 4);
+    browser.press(ModifiersState::empty(), "Escape");
+    browser.go(&format!("{site}/setup.exe"));
+    browser.until_stage(Stage::Asks);
+    browser.press(ModifiersState::empty(), "Escape");
+    assert_eq!(in_folder(&dir).len(), 3);
+    // The window asks before it deletes them, also when its last tab closes.
+    let question = text.unfinished_downloads.replace("{}", "2");
+    while browser.addresses().len() > 1 {
+        browser.press(CTRL, "w");
+    }
+    browser.press(CTRL, "w");
+    assert!(browser.find(&question).is_some() && !browser.app.quit);
+    browser.picture("private-downloads.png");
+    browser.press(ModifiersState::empty(), "Escape");
+    assert!(browser.find(&question).is_none() && !browser.app.quit);
+    browser.app.ask_to_quit();
+    browser.click_on(text.close);
+    assert!(browser.app.quit);
+    browser.close();
+
+    assert_eq!(in_folder(&dir), ["done.zip"]);
+    let mark = folder.join("done.zip:Zone.Identifier");
+    let mark = std::fs::read_to_string(mark).unwrap();
+    assert!(mark.contains("ZoneId=3") && !mark.contains("127.0.0.1"));
+    let words = ["-gizli-93", "done.zip", "setup.exe", "slow.zip"];
+    let found = crate::test::traces(&[dir.path()], since, &words);
+    assert!(found.is_empty(), "{found:?}");
+    assert!(store(&dir).downloads().unwrap().is_empty());
+}
+
+#[test]
+fn a_file_allowed_in_the_last_moment_stays() {
+    let _guard = SHARED.lock();
+    let (dir, site) = (TempDir::new(), files());
+    Browser::with_folder(&dir, None).close();
+    let mut browser = Browser::start_private(dir.path());
+    browser.go(&format!("{site}/setup.exe"));
+    browser.until_stage(Stage::Asks);
+    browser.act_on_first(Act::Keep);
+    browser.close();
+    assert_eq!(in_folder(&dir), ["setup.exe"]);
+}
+
+#[test]
+fn a_normal_window_keeps_unfinished_files_unless_it_forgets_them() {
+    let _guard = SHARED.lock();
+    for clear in [false, true] {
+        let dir = TempDir::new();
+        let (file, _next) = slow_file();
+        let mut browser = Browser::with_folder(&dir, Some(&file));
+        browser.until(|info| info.received == 4);
+        browser.app.set(Settings {
+            clear_on_exit: clear,
+            ..browser.app.settings
+        });
+        browser.app.ask_to_quit();
+        assert_eq!(browser.app.quit, !clear, "only a loss is worth a question");
+        browser.close();
+        assert_eq!(in_folder(&dir).len(), usize::from(!clear));
+    }
+}
+
+#[test]
+fn both_windows_use_the_same_folder() {
+    let _guard = SHARED.lock();
+    let dir = TempDir::new();
+    let mut normal = Browser::with_folder(&dir, None);
+    normal.settle();
+    let mut private = Browser::start_private(dir.path());
+    let other = dir.path().join("other");
+    private.app.set_download_folder(&other);
+    private.settle();
+    normal.app.focused();
+    normal.settle();
+    assert_eq!(normal.app.download_folder(), other);
+}

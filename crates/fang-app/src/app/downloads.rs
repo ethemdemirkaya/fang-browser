@@ -231,6 +231,16 @@ impl App {
         }
     }
 
+    /// The folder as it is in the settings.
+    pub fn folder_setting(&self) -> &str {
+        &self.downloads.folder
+    }
+
+    /// Another window has changed the folder.
+    pub fn follow_folder(&mut self, folder: String) {
+        self.downloads.folder = folder;
+    }
+
     pub fn download_folder(&self) -> PathBuf {
         match self.downloads.folder.as_str() {
             "" => shell::standard_folder(),
@@ -475,7 +485,7 @@ impl App {
             self.downloads.folder = folder.to_owned();
             let folder = folder.to_owned();
             self.worker
-                .run(move |store| store.set_setting(&keys::DOWNLOAD_FOLDER, &folder));
+                .run_setting(move |store| store.set_setting(&keys::DOWNLOAD_FOLDER, &folder));
         }
     }
 
@@ -537,16 +547,48 @@ impl App {
     }
 
     /// The program ends. What is not finished can go on after the next start.
-    pub fn finish_downloads(&mut self, clear: bool) {
+    pub fn finish_downloads(&mut self) {
         let ids: Vec<_> = self.downloads.list.iter().map(|e| e.transfer.id).collect();
         for entry in &mut self.downloads.list {
             entry.transfer.stop();
             entry.info = entry.transfer.now();
-            if clear && entry.info.stage != Stage::Done {
-                crate::downloads::file::discard(&entry.info.path);
-            }
         }
         ids.into_iter().for_each(|id| self.save_download(id));
+    }
+
+    /// Whether nobody could continue a download after the end of the program, because the list
+    /// is forgotten.
+    pub fn forgets_downloads(&self) -> bool {
+        self.private || self.temporary || self.settings.clear_on_exit
+    }
+
+    /// How many downloads the end of the program would delete.
+    pub fn lost_downloads(&self) -> usize {
+        if !self.forgets_downloads() {
+            return 0;
+        }
+        let unfinished = |entry: &&Entry| {
+            matches!(
+                entry.info.stage,
+                Stage::Running | Stage::Paused | Stage::Asks
+            )
+        };
+        self.downloads.list.iter().filter(unfinished).count()
+    }
+
+    /// Leaves only complete files behind.
+    pub fn drop_downloads(&mut self) {
+        // A file can get its name in the last moment. All threads have to be done before
+        // anything is deleted, because the name of a canceled file may belong to another now.
+        for entry in &self.downloads.list {
+            entry.transfer.settle_now();
+        }
+        for entry in &self.downloads.list {
+            let info = entry.transfer.now();
+            if info.stage != Stage::Done && !info.path.as_os_str().is_empty() {
+                crate::downloads::file::discard(&info.path);
+            }
+        }
     }
 
     pub fn open_downloads(&mut self) {
