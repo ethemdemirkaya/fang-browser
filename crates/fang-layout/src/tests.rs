@@ -741,6 +741,12 @@ fn places_fixed_boxes_inside_of_fixed_ones() {
     let found = page("<div><section><p></p></section></div>", css);
     let rect = fills(&found)[0];
     assert_eq!((rect.x, rect.y), (7.0, 50.0));
+    // A low z-index inside does not put it below the outer box.
+    let css =
+        css.to_owned() + "div{z-index:3; background:lime; height:9px; width:9px} p{z-index:2}";
+    let found = page("<div><p></p></div><i>x</i>", &css);
+    assert_eq!(fills(&found)[1].width, 30.0);
+    page(&"<div style=position:fixed>".repeat(5000), "");
 }
 
 #[test]

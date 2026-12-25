@@ -381,7 +381,11 @@ impl Value {
             };
             total = Self {
                 px: value.px * by,
-                part: value.part * by,
+                part: if value.part == 0.0 {
+                    0.0
+                } else {
+                    value.part * by
+                },
                 scalar: value.scalar,
             };
         }

@@ -106,20 +106,36 @@ impl<'a> Flow<'a> {
     /// Places the boxes that waited for a containing block with this padding box.
     /// `fixed` boxes wait for the window, so only `last` places them.
     pub fn place_waiting(&mut self, from: usize, area: Rect, last: bool) {
-        let mut boxes = self.waiting.split_off(from);
-        while !boxes.is_empty() {
-            for waiting in boxes {
-                if waiting.elem.style.position == Position::Fixed && !last {
-                    self.waiting.push(waiting);
-                } else {
-                    self.place_absolute(waiting, area);
-                }
+        for waiting in self.waiting.split_off(from) {
+            if last {
+                self.place_with_fixed(waiting, area);
+            } else if waiting.elem.style.position == Position::Fixed {
+                self.waiting.push(waiting);
+            } else {
+                self.place_absolute(waiting, area);
             }
-            if !last {
-                break;
-            }
-            // Fixed boxes inside of these waited too.
-            boxes = self.waiting.split_off(from);
+        }
+    }
+
+    /// Places a box and then the fixed boxes inside of it, which waited too.
+    fn place_with_fixed(&mut self, waiting: Waiting<'a>, area: Rect) {
+        let (from, start) = (self.waiting.len(), self.page.items.len());
+        self.place_absolute(waiting, area);
+        let end = self.page.items.len();
+        if self.waiting.len() == from || self.is_deep() {
+            self.waiting.truncate(from);
+            return;
+        }
+        let outer = self
+            .layers
+            .iter()
+            .rposition(|layer| layer.start == start && layer.end == end && layer.tail == 0);
+        self.nesting += 1;
+        self.place_waiting(from, area, true);
+        self.nesting -= 1;
+        // They are above the box, but not above everything that the box is below of.
+        if let Some(outer) = outer {
+            self.layers[outer].end = self.page.items.len();
         }
     }
 
