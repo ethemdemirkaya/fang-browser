@@ -31,6 +31,15 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# For the compatibility tests: as fast as the program, but quick to build, and a page that
+# breaks something does not end the run.
+[profile.compat]
+inherits = "release"
+lto = false
+codegen-units = 16
+panic = "unwind"
+strip = false
+
 # The parser tests read megabytes of hostile input. Debug checks stay on.
 [profile.dev.package.fang-dom]
 opt-level = 2

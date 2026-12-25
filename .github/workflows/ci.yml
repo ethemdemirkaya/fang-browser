@@ -11,3 +11,25 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo test -p fang-image --features svg --locked
+  # Rendering tests of Web Platform Tests, and RAM. Runs next to the other job.
+  compat:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: wpt
+          key: wpt-${{ hashFiles('tools/wpt.sh', '.github/workflows/ci.yml') }}
+      - shell: bash
+        run: |
+          if [ ! -d wpt/css ]; then
+            sh tools/wpt.sh wpt css/css-flexbox css/css-position css/css-tables html/rendering
+          fi
+      - run: cargo build --profile compat -p fang-app --bin fang --example reftest --locked
+      # Fonts of the CI computer can differ, so a few new failures are allowed.
+      - shell: bash
+        run: |
+          target/compat/examples/reftest.exe wpt css/css-flexbox css/css-position \
+            css/css-tables html/rendering --allow 40 \
+            --expect crates/fang-app/examples/reftest/failures.txt
+      - run: python tools/membench.py --check target/compat/fang.exe
