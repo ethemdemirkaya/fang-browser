@@ -216,7 +216,7 @@ pub(crate) fn length(text: &str, units: Units) -> Option<Size> {
     if value.scalar && value.px != 0.0 {
         return None;
     }
-    let limit = |x: f32| x.is_finite().then(|| x.clamp(-MAX_LENGTH, MAX_LENGTH));
+    let limit = |x: f32| (!x.is_nan()).then(|| x.clamp(-MAX_LENGTH, MAX_LENGTH));
     let (px, part) = (limit(value.px)?, limit(value.part)?);
     Some(if part == 0.0 && !text.ends_with('%') {
         Size::Px(px)
@@ -241,8 +241,27 @@ impl Value {
         let split = text
             .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
             .unwrap_or(text.len());
-        let number: f32 = text[..split].parse().ok()?;
+        // "1e3px", but not "1em".
+        let power = text[split..].strip_prefix(['e', 'E']).and_then(|power| {
+            let digits = power.strip_prefix(['+', '-']).unwrap_or(power);
+            let end = digits.find(|c: char| !c.is_ascii_digit());
+            let end = end.unwrap_or(digits.len());
+            (end > 0).then_some(split + 1 + power.len() - digits.len() + end)
+        });
+        let split = power.unwrap_or(split);
+        let number: f32 = match text {
+            "infinity" => f32::INFINITY,
+            "-infinity" => f32::NEG_INFINITY,
+            _ => text[..split].parse().ok()?,
+        };
         let view = units.viewport;
+        if number.is_infinite() && split == 0 {
+            return Some(Self {
+                px: number,
+                part: 0.0,
+                scalar: true,
+            });
+        }
         let scale = match text[split..].to_ascii_lowercase().as_str() {
             "" => {
                 return Some(Self {
@@ -444,9 +463,13 @@ mod tests {
         check("auto", None);
         check("ğ", None);
         check("nan", None);
-        check("1e999px", None);
-        check("999999999999999999999999999999999999999999px", None);
+        check("1e999px", Some(Size::Px(MAX_LENGTH)));
         check("99999999999px", Some(Size::Px(MAX_LENGTH)));
+        check("3.40282e38px", Some(Size::Px(MAX_LENGTH)));
+        check("1e2px", Some(Size::Px(100.0)));
+        check("1e-1px", Some(Size::Px(0.1)));
+        check("1epx", None);
+        check("calc(infinity * 1px)", Some(Size::Px(MAX_LENGTH)));
     }
 
     #[test]

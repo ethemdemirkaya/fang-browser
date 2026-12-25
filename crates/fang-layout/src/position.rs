@@ -106,12 +106,20 @@ impl<'a> Flow<'a> {
     /// Places the boxes that waited for a containing block with this padding box.
     /// `fixed` boxes wait for the window, so only `last` places them.
     pub fn place_waiting(&mut self, from: usize, area: Rect, last: bool) {
-        for waiting in self.waiting.split_off(from) {
-            if waiting.elem.style.position == Position::Fixed && !last {
-                self.waiting.push(waiting);
-            } else {
-                self.place_absolute(waiting, area);
+        let mut boxes = self.waiting.split_off(from);
+        while !boxes.is_empty() {
+            for waiting in boxes {
+                if waiting.elem.style.position == Position::Fixed && !last {
+                    self.waiting.push(waiting);
+                } else {
+                    self.place_absolute(waiting, area);
+                }
             }
+            if !last {
+                break;
+            }
+            // Fixed boxes inside of these waited too.
+            boxes = self.waiting.split_off(from);
         }
     }
 

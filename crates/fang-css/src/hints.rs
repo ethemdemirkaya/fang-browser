@@ -3,7 +3,8 @@
 
 use crate::parser::{Declaration, Property};
 use crate::value::Color;
-use fang_dom::{Document, Element, NodeData, NodeId};
+use crate::vector;
+use fang_dom::{Document, Element, Namespace, NodeData, NodeId};
 
 /// Nodes that are searched for the first letter of a text.
 const MAX_SEARCH: usize = 1000;
@@ -115,6 +116,18 @@ pub(crate) fn hints(doc: &Document, id: NodeId, element: &Element) -> Vec<Declar
     let auto = &*element.name == "bdi" && attr("dir").is_none();
     if element.attrs.is_empty() && !cell && !auto {
         return out.0;
+    }
+    if element.namespace == Namespace::Svg {
+        // The others are read by the painter of the drawing.
+        for (name, value) in element
+            .attrs
+            .iter()
+            .filter(|(_, value)| value.contains("var("))
+        {
+            if let Some(name) = vector::name(name) {
+                out.add(name, &**value);
+            }
+        }
     }
     if let Some(lang) = attr("lang").or_else(|| attr("xml:lang")) {
         out.add("lang", lang);

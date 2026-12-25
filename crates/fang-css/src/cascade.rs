@@ -239,13 +239,14 @@ impl<'a> Cascade<'a> {
             Some(Rc::new(Vars::extend(inherited, own, &self.registry)))
         };
         let mut draft = Draft::new(parent, self.units);
-        // "em" depends on the font size, and sides such as "inline-start" on the direction.
+        // "em" depends on the font size, sides such as "inline-start" on the direction, and
+        // "currentcolor" on the colour.
         for first in [true, false] {
             for d in ordered() {
                 let Property::Known(name) = d.property else {
                     continue;
                 };
-                if matches!(name, "font" | "font-size" | "direction") != first {
+                if matches!(name, "font" | "font-size" | "direction" | "color") != first {
                     continue;
                 }
                 if d.value.contains("var(") {
@@ -733,6 +734,37 @@ mod tests {
         let found = style("<p><a href=x>x", css, "a");
         assert!(found.line_through && !found.underline);
         assert_eq!(found.line_color, Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn hides_what_is_clipped_away() {
+        let opacity = |css: &str| style("<p>x", &format!("p{{{css}}}"), "p").decor().opacity;
+        assert_eq!(opacity("clip:rect(1px,1px,1px,1px);position:absolute"), 0.0);
+        assert_eq!(opacity("clip:rect(0 0 0 0)"), 1.0);
+        assert_eq!(opacity("clip:rect(0 9px 9px 0);position:absolute"), 1.0);
+        for gone in [
+            "inset(100%)",
+            "inset(50%)",
+            "circle(0)",
+            "polygon(0 0, 0 0,0 0)",
+        ] {
+            assert_eq!(opacity(&format!("clip-path:{gone}")), 0.0, "{gone}");
+        }
+        for seen in [
+            "inset(10%)",
+            "none",
+            "circle(50%)",
+            "polygon(0 0,1px 0,0 1px)",
+            "url(#a)",
+        ] {
+            assert_eq!(opacity(&format!("clip-path:{seen}")), 1.0, "{seen}");
+        }
+    }
+
+    #[test]
+    fn uses_the_last_color_for_backgrounds() {
+        let found = style("<p>x", "p{background:currentcolor} body p{color:red}", "p");
+        assert_eq!(found.background, Color::rgb(0xff0000));
     }
 
     #[test]

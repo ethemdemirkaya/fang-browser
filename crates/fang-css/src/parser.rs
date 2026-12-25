@@ -72,6 +72,8 @@ const PROPERTIES: &[&str] = &[
     "box-sizing",
     "caption-side",
     "clear",
+    "clip",
+    "clip-path",
     "clip-rule",
     "color",
     "column-gap",

@@ -1,5 +1,6 @@
 //! Font families, languages, and fonts that a page brings along.
 
+use crate::cascade::unescape;
 use crate::parser::{find, split};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
@@ -295,7 +296,9 @@ fn source(text: &str) -> Option<FontSource> {
                 let format = format.trim_end_matches("-variations");
                 matches!(format, "woff2" | "woff" | "truetype" | "opentype")
             });
-            let url = inside.trim_matches(['"', '\'']).trim();
+            let mut url = String::new();
+            unescape(inside.trim_matches(['"', '\'']), &mut url);
+            let url = url.trim();
             // Old Internet Explorer needs a source that nobody else understands.
             let usable = known && !url.is_empty() && !url.contains(".eot");
             usable.then(|| FontSource::Url(url.into()))

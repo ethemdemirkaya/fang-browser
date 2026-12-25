@@ -622,6 +622,8 @@ pub(crate) struct Draft {
     own_lines: [bool; 3],
     line_color: Option<Color>,
     /// `display: -webkit-box`, and whether its content runs down.
+    /// `clip` and `clip-path` leave nothing of the box.
+    clipped: [bool; 2],
     old_box: bool,
     old_column: bool,
     /// Kinds of these lines, and the opacity of the element itself.
@@ -708,6 +710,32 @@ fn is_inherited(name: &str) -> bool {
         )
 }
 
+/// Whether nothing is left of a box with this `clip` or `clip-path`. Pages hide texts for
+/// screen readers like that. Other shapes are not supported.
+fn is_empty_clip(value: &str, units: Units) -> bool {
+    let Some((name, args)) = value.split_once('(') else {
+        return false;
+    };
+    let args = args.trim_end().trim_end_matches(')');
+    if name == "polygon" {
+        let mut points = args.split(',').map(str::trim);
+        let first = points.next();
+        return points.all(|point| Some(point) == first);
+    }
+    let sizes = args.split([',', ' ']).filter(|word| !word.is_empty());
+    let sizes: Vec<_> = sizes.map(|word| length(word, units)).collect();
+    match (name, &sizes[..]) {
+        ("rect", [Some(top), Some(right), Some(bottom), Some(left)]) => {
+            let empty =
+                |from: &Size, to: &Size| from.px().zip(to.px()).is_some_and(|(a, b)| a >= b);
+            empty(top, bottom) || empty(left, right)
+        }
+        ("inset", [Some(Size::Percent(part)), ..]) => *part >= 0.5,
+        ("circle", [Some(radius), ..]) => *radius == Size::ZERO || *radius == Size::Percent(0.0),
+        _ => false,
+    }
+}
+
 impl Draft {
     pub fn new(parent: &Style, units: Units) -> Self {
         Self {
@@ -720,6 +748,7 @@ impl Draft {
             lines: Edges::all(false),
             own_lines: [false; 3],
             line_color: None,
+            clipped: [false; 2],
             old_box: false,
             old_column: false,
             kinds: Edges::all(LineKind::Solid),
@@ -759,6 +788,9 @@ impl Draft {
             style.line_color = self.line_color.unwrap_or(style.color);
         }
         let mut opacity = self.opacity;
+        if self.clipped[0] && style.is_absolute() || self.clipped[1] {
+            opacity = 0.0;
+        }
         if !style.display.is_box() {
             style.opacity *= std::mem::replace(&mut opacity, 1.0);
         }
@@ -1134,6 +1166,8 @@ impl Draft {
                 style.display = Display::parse(value).unwrap_or(style.display);
                 self.old_box = matches!(value, "-webkit-box" | "-webkit-inline-box");
             }
+            "clip" => self.clipped[0] = is_empty_clip(value, units),
+            "clip-path" => self.clipped[1] = is_empty_clip(value, units),
             "-webkit-box-orient" => {
                 self.old_column = matches!(value, "vertical" | "block-axis");
             }

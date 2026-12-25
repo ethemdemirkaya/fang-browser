@@ -735,6 +735,15 @@ fn stacks_positioned_boxes() {
 }
 
 #[test]
+fn places_fixed_boxes_inside_of_fixed_ones() {
+    let css = "div{position:fixed; top:20px} p{position:fixed; top:50px; left:7px; margin:0; \
+               width:30px; height:10px; background:red}";
+    let found = page("<div><section><p></p></section></div>", css);
+    let rect = fills(&found)[0];
+    assert_eq!((rect.x, rect.y), (7.0, 50.0));
+}
+
+#[test]
 fn moves_absolute_boxes_with_their_cell() {
     let css = "td{height:100px; vertical-align:bottom} i{position:absolute}";
     let found = page("<table><td>a<i>b</i></table>", css);
