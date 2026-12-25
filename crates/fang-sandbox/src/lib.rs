@@ -9,6 +9,7 @@
 
 pub mod forms;
 pub mod message;
+pub mod paper;
 #[cfg(windows)]
 mod pixels;
 #[cfg(windows)]

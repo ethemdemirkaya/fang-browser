@@ -4,13 +4,14 @@
 //! process is treated as hostile: it may have been taken over by the page.
 
 use crate::forms::{Input, MAX_SUBMISSION, Pick, Private, Status, Submission};
+use crate::paper::{MAX_PART, MAX_SHEETS, Part, Setup, Sheets};
 use crate::target::{MAX_SAVE, Target, put, take};
 use crate::wire::{Broken, Reader, Result, Writer};
 use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -22,6 +23,7 @@ const MAX_KIND: usize = 1 << 10;
 /// The tags of the messages from a page that may be longer.
 const SUBMIT: u8 = 7;
 const COPY: u8 = 9;
+const PART: u8 = 42;
 /// Text that is copied at once. A whole book fits.
 pub const MAX_COPY: usize = 16 << 20;
 /// Text to find in the page.
@@ -164,6 +166,22 @@ pub enum ToPage {
     Cookies(String),
     /// The person does something with the page.
     Input(Input),
+    /// Lay the page out for paper too, or forget that again. Answered with
+    /// [`FromPage::Sheets`] and the same number.
+    Print(Option<Setup>),
+    /// Paint a part of a sheet. Answered with [`FromPage::Sheet`] and the same number.
+    Sheet {
+        number: u32,
+        sheet: u32,
+        /// Pixels per CSS pixel, and the first row.
+        scale: f32,
+        top: u32,
+        /// Paint here from now on.
+        frame: Option<FrameHandle>,
+    },
+    /// Make the parts of a PDF file with these sheets, in this order. Answered with
+    /// [`FromPage::Part`] until all of them are there.
+    Pdf(Vec<u32>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +269,32 @@ pub enum FromPage {
     Scroll(f32),
     /// A line for developers.
     Log(String),
+    /// A script wants to print the page. The browser process decides about it.
+    Print,
+    Sheets(Sheets),
+    Sheet(u32),
+    Part(Part),
+}
+
+fn write_frame(out: &mut Writer, frame: Option<&FrameHandle>) {
+    out.u8(frame.is_some().into());
+    if let Some(frame) = frame {
+        out.u64(frame.handle);
+        out.u32(frame.width);
+        out.u32(frame.height);
+    }
+}
+
+fn read_frame(from: &mut Reader) -> Result<Option<FrameHandle>> {
+    Ok(if from.bool()? {
+        Some(FrameHandle {
+            handle: from.u64()?,
+            width: from.u32()?,
+            height: from.u32()?,
+        })
+    } else {
+        None
+    })
 }
 
 impl Look {
@@ -353,12 +397,7 @@ impl ToPage {
                 out.u8(3);
                 out.u32(*number);
                 look.write(&mut out);
-                out.u8(frame.is_some().into());
-                if let Some(frame) = frame {
-                    out.u64(frame.handle);
-                    out.u32(frame.width);
-                    out.u32(frame.height);
-                }
+                write_frame(&mut out, frame.as_ref());
             }
             Self::Rest => out.u8(4),
             Self::Find {
@@ -400,6 +439,31 @@ impl ToPage {
                 out.u8(9);
                 input.write(&mut out);
             }
+            Self::Print(setup) => {
+                out.u8(40);
+                out.u8(setup.is_some().into());
+                if let Some(setup) = setup {
+                    setup.write(&mut out);
+                }
+            }
+            Self::Sheet {
+                number,
+                sheet,
+                scale,
+                top,
+                frame,
+            } => {
+                out.u8(41);
+                out.u32(*number);
+                out.u32(*sheet);
+                out.f32(*scale);
+                out.u32(*top);
+                write_frame(&mut out, frame.as_ref());
+            }
+            Self::Pdf(sheets) => {
+                out.u8(42);
+                sheets.iter().for_each(|sheet| out.u32(*sheet));
+            }
         }
         send(to, out, rest)
     }
@@ -431,15 +495,7 @@ impl ToPage {
             3 => Self::Show {
                 number: from.u32()?,
                 look: Look::read(&mut from)?,
-                frame: if from.bool()? {
-                    Some(FrameHandle {
-                        handle: from.u64()?,
-                        width: from.u32()?,
-                        height: from.u32()?,
-                    })
-                } else {
-                    None
-                },
+                frame: read_frame(&mut from)?,
             },
             4 => Self::Rest,
             5 => Self::Body(std::mem::take(&mut from.0).to_vec()),
@@ -470,6 +526,25 @@ impl ToPage {
             10 => {
                 let text = std::mem::take(&mut from.0).to_vec();
                 Self::Cookies(String::from_utf8(text).map_err(|_| Broken::Value)?)
+            }
+            40 => Self::Print(if from.bool()? {
+                Some(Setup::read(&mut from)?)
+            } else {
+                None
+            }),
+            41 => Self::Sheet {
+                number: from.u32()?,
+                sheet: from.u32()?,
+                scale: from.f32()?,
+                top: from.u32()?,
+                frame: read_frame(&mut from)?,
+            },
+            42 => {
+                let count = from.0.len() / 4;
+                if count > MAX_SHEETS as usize {
+                    return Err(Broken::TooLarge);
+                }
+                Self::Pdf((0..count).map(|_| from.u32()).collect::<Result<_>>()?)
             }
             _ => return Err(Broken::Value),
         };
@@ -670,6 +745,19 @@ impl FromPage {
                 out.u8(18);
                 out.text(text);
             }
+            Self::Print => out.u8(39),
+            Self::Sheets(sheets) => {
+                out.u8(40);
+                sheets.write(&mut out);
+            }
+            Self::Sheet(number) => {
+                out.u8(41);
+                out.u32(*number);
+            }
+            Self::Part(part) => {
+                out.u8(PART);
+                part.write(&mut out);
+            }
         }
         send(to, out, &[])
     }
@@ -678,6 +766,7 @@ impl FromPage {
         let max = |tag| match tag {
             SUBMIT => MAX_SUBMISSION,
             COPY => MAX_COPY + 5,
+            PART => MAX_PART,
             _ => MAX_FROM_PAGE,
         };
         Self::parse(&receive(from, max)?).map_err(io::Error::other)
@@ -767,6 +856,10 @@ impl FromPage {
             },
             17 => Self::Scroll(read_height(&mut from)?),
             18 => Self::Log(from.text(MAX_LOG)?),
+            39 => Self::Print,
+            40 => Self::Sheets(Sheets::read(&mut from)?),
+            41 => Self::Sheet(from.u32()?),
+            PART => Self::Part(Part::read(&mut from)?),
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -778,6 +871,7 @@ impl FromPage {
 mod tests {
     use super::*;
     use crate::forms::{Key, Wants};
+    use crate::paper::{self, Glyphs, Picture, Pixels};
     use crate::target::Field;
     use fang_forms::{Encoding, Entry, File, Value};
 
@@ -881,6 +975,28 @@ mod tests {
                 name: "ö.txt".into(),
                 size: 1 << 40,
             }])),
+            ToPage::Print(None),
+            ToPage::Print(Some(Setup {
+                number: 3,
+                width: 794.0,
+                height: 1123.0,
+                margins: Some([0.0, 1.0, 2.0, 3.0]),
+                scale: 0.8,
+                backgrounds: true,
+                lines: Some(("25.12.2026".into(), "https://a.test/ı".into())),
+            })),
+            ToPage::Sheet {
+                number: 1,
+                sheet: 2,
+                scale: 3.5,
+                top: 4,
+                frame: Some(FrameHandle {
+                    handle: 5,
+                    width: 6,
+                    height: 7,
+                }),
+            },
+            ToPage::Pdf(vec![0, 5, 3]),
         ]
     }
 
@@ -1007,6 +1123,49 @@ mod tests {
             },
             FromPage::Scroll(12.5),
             FromPage::Log("Uncaught ı".into()),
+            FromPage::Print,
+            FromPage::Sheets(Sheets {
+                number: 3,
+                count: 7,
+                width: 794.0,
+                height: 1123.0,
+                own_size: true,
+            }),
+            FromPage::Sheet(8),
+            FromPage::Part(Part::End),
+            FromPage::Part(Part::Picture(Picture {
+                id: 1,
+                width: 2,
+                height: 3,
+                pixels: Pixels::ColorPhoto,
+                data: vec![1, 2],
+                alpha: Some(vec![3]),
+            })),
+            FromPage::Part(Part::Sheet(paper::Sheet {
+                width: 794.0,
+                height: 1123.0,
+                content: vec![9; 5],
+                fonts: vec![1, 2],
+                pictures: vec![1],
+                alphas: vec![128],
+                links: vec![([1.0, 2.0, 3.0, 4.0], "https://a.test/".into())],
+            })),
+            FromPage::Part(Part::Font(paper::Font {
+                id: 2,
+                name: "Arial-Bold".into(),
+                glyphs: Glyphs::File(vec![4, 5], 9),
+                letters: vec![(500, "ğ".into()), (0, String::new())],
+                ascent: 900,
+                descent: 200,
+            })),
+            FromPage::Part(Part::Font(paper::Font {
+                id: 3,
+                name: "x".into(),
+                glyphs: Glyphs::Drawn(vec![vec![6]]),
+                letters: vec![(500, "fi".into())],
+                ascent: 900,
+                descent: 200,
+            })),
         ]
     }
 
@@ -1063,6 +1222,7 @@ mod tests {
         assert_eq!(kind(4), Broken::TooLarge.to_string());
         assert_eq!(kind(7), Broken::Long.to_string());
         assert_eq!(kind(9), Broken::Long.to_string());
+        assert_eq!(kind(39), Broken::TooLarge.to_string());
         assert!(FromPage::receive(&mut &[0, 0, 0, 0, 4][..]).is_err());
         // A length that is not there does not reserve memory.
         assert!(FromPage::receive(&mut &[0xff, 0xff, 0x0f, 0, 4][..]).is_err());
@@ -1101,6 +1261,20 @@ mod tests {
         };
         assert!(font(MAX_FONT_NAME, 1000) && font(0, 1));
         assert!(!font(MAX_FONT_NAME + 1, 400) && !font(1, 0) && !font(1, 1001));
+        // Names of fonts are written into files as they are.
+        for (name, fits) in [("Arial", true), ("a/b", false), ("", false), ("a b", false)] {
+            let font = paper::Font {
+                id: 1,
+                name: name.into(),
+                glyphs: Glyphs::Drawn(Vec::new()),
+                letters: Vec::new(),
+                ascent: 0,
+                descent: 0,
+            };
+            let mut bytes = Vec::new();
+            FromPage::Part(Part::Font(font)).send(&mut bytes).unwrap();
+            assert_eq!(FromPage::parse(&bytes[4..]).is_ok(), fits, "{name}");
+        }
         // Four billion names in a few bytes.
         assert_eq!(
             FromPage::parse(&[2, 0xff, 0xff, 0xff, 0xff]),
