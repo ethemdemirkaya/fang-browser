@@ -262,7 +262,7 @@ pub fn computed(style: &Style, property: &str, area: Option<(f32, f32)>) -> Opti
     Some(match property {
         "color" => color(style.color),
         "background-color" => color(style.background),
-        "opacity" => number(style.opacity),
+        "opacity" => number(style.opacity * style.decor().opacity),
         "font-size" => px(style.font_size),
         "font-family" => family(style.family),
         "font-weight" => style.weight.to_string(),
@@ -358,7 +358,7 @@ mod tests {
             height: 100.0,
         };
         let css = "p{color:red;background:rgba(0,0,0,.5);margin:1px 2px;padding:3px;\
-                   border:1px solid;width:50%;font:italic bold 10px/1.5 arial;z-index:3;\
+                   border:1px solid;width:50%;font:italic bold 10px/1.5 arial;z-index:3;opacity:.5;\
                    position:absolute;left:10%;text-decoration:underline}";
         let doc = fang_html::parse("<p>");
         let styles = compute(&doc, &[Stylesheet::parse(css, view)], view);
@@ -384,7 +384,7 @@ mod tests {
             ("left", "10%"),
             ("top", "auto"),
             ("max-width", "none"),
-            ("opacity", "1"),
+            ("opacity", "0.5"),
             ("text-decoration-line", "underline"),
         ] {
             assert_eq!(
