@@ -696,6 +696,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fang-vault"
+version = "0.0.1"
+dependencies = [
+ "aws-lc-rs",
+ "psl",
+ "url",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

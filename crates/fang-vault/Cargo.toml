@@ -1,0 +1,20 @@
+[package]
+name = "fang-vault"
+description = "Passwords and other secrets of a profile, encrypted"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The library that encrypts connections already.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+psl = "2.1"
+url = "2.5"
+# Data protection: Windows encrypts the key for the current user.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
+# Overwrites secrets before their memory is given back. aws-lc-rs uses it already.
+zeroize = "1"

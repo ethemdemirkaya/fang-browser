@@ -24,6 +24,7 @@ fang-store = { path = "crates/fang-store" }
 fang-shields = { path = "crates/fang-shields" }
 fang-text = { path = "crates/fang-text" }
 fang-ui = { path = "crates/fang-ui" }
+fang-vault = { path = "crates/fang-vault" }
 
 [profile.release]
 lto = true

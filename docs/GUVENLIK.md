@@ -55,6 +55,23 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - `https` sayfadan `http` adrese form göndermeden önce sorulur. Yönlendirme formu şifresiz bir adrese taşıyorsa istek durdurulur.
 - Eksik: sayfadaki şifre alanı, ele geçirilmiş kendi sayfasından korunamaz. Bir sayfa "şifre var" demezse tarayıcı bunu bilemez.
 
+## Şifre kasası
+Kaydedilen şifreler profil klasöründe iki dosyadadır (`crates/fang-vault`). `vault.key`: rastgele 256 bitlik anahtar; Windows (DPAPI) onu yalnızca o anki Windows kullanıcısı için şifreler. `vault.bin`: kayıtlar; her biri ayrı ayrı, her yazışta yeni bir rastgele sayıyla, AES-256-GCM-SIV ile şifrelenir. Kendi şifreleme yöntemimiz yoktur; bağlantıları da şifreleyen aws-lc kullanılır.
+
+- Site ve kullanıcı adı da şifrelidir. Dosyadan yalnızca kayıt sayısı, türleri ve yaklaşık büyüklükleri anlaşılır.
+- Şifre; kaydın numarasına, türüne ve sitesine bağlıdır. Dosyada başka bir siteye taşınan şifre açılmaz.
+- Listeyi göstermek için hiçbir şifre çözülmez. Kasa her iş için açılır ve hemen kapatılır; anahtar bellekte beklemez.
+- Kasa açılamıyorsa (başka kullanıcı, sıfırlanmış Windows şifresi, bozuk dosya) üzerine yazılmaz, yenisi sessizce başlatılmaz.
+- Dosya önce yanına yazılır, sonra eskisinin yerini alır. Çökme yarım dosya bırakmaz.
+- Şifreler hata iletilerinde ve hata ayıklama çıktısında görünmez, kullanılan bellek bırakılırken üzerine yazılır.
+
+**Neyi durdurmaz?**
+- **Aynı kullanıcının çalıştırdığı bir program.** Windows'tan aynı anahtarı isteyebilir ve bütün şifreleri okuyabilir. Yönetici yetkisi olan bir program da bunu yapabilir. Ana parola yoktur.
+- Oturumu açık bilgisayarın başına geçen biri. Şifreyi göstermeden önce Windows'a sormak onu yavaşlatır, ama yukarıdaki yolu kapatmaz.
+- Dosyaları yazabilen biri kayıt silebilir ya da eski bir kopyayı geri koyabilir; bu fark edilmez.
+- Silinen bir kaydın şifreli hali SSD'de, yedeklerde ya da Windows'un gölge kopyalarında kalabilir. "Hepsini sil" anahtarı da siler; anahtarın eski bir kopyası yoksa bu kalıntılar okunamaz.
+- Bellekten silme elden geldiğince yapılır. Arayüzün, Windows'un ve süreçler arasındaki mesajların kopyaları bir süre kalabilir; takas ve hazırda bekletme dosyası bizim elimizde değildir.
+
 ## İndirmeler
 - İndirme tıklamayla başlar: bir tıklama ya da tuş, en çok bir dosya. `download` özniteliği yalnızca aynı sitedeki bağlantıda dikkate alınır.
 - Dosya parça parça diske yazılır, RAM'de tutulmaz. Bitene kadar adı `.fangdownload` ile biter.
