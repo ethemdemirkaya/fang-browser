@@ -889,6 +889,7 @@ mod tests {
                             status: 200,
                             headers: Vec::new(),
                             body: Vec::new(),
+                            shape: Default::default(),
                         };
                         return (Ok(response), true);
                     }

@@ -599,6 +599,7 @@ fn gives_a_page_only_files_that_it_can_use() {
             .into_iter()
             .collect(),
         body: body.into(),
+        shape: Default::default(),
     };
     let png = b"\x89PNG\r\n\x1a\n";
     let svg = b"<!-- x --><svg></svg>";
@@ -677,6 +678,7 @@ fn shares_scripts_as_their_servers_want() {
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
             body: b"x()".to_vec(),
+            shape: Default::default(),
         };
         may_have(wanted, &response, &page)
     };

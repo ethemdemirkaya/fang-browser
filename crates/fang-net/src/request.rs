@@ -1,6 +1,7 @@
 //! What to load, for whom, and within which limits.
 
 use crate::cache::CacheMode;
+use crate::cors::Rules;
 use crate::error::{Error, Result};
 use crate::site::{self, Site};
 use std::sync::Arc;
@@ -65,6 +66,8 @@ pub struct Request {
     pub referrer: Option<Url>,
     /// Send and store cookies.
     pub credentials: bool,
+    /// A script asks. The initiator is its page, and the answer only has what that may see.
+    pub rules: Option<Rules>,
     pub cache: CacheMode,
     /// Ask for the bytes as the server has them, not compressed for the way. Only then a part
     /// of a file fits to the rest.
@@ -93,6 +96,7 @@ impl Request {
             initiator: None,
             referrer: None,
             credentials: true,
+            rules: None,
             cache: CacheMode::Default,
             plain: false,
             gpc: true,

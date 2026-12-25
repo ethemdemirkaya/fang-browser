@@ -3,6 +3,7 @@
 use crate::cache::{Cache, CacheMode};
 use crate::certificate::Certificate;
 use crate::cookie::{Context, CookieJar, CookiePolicy};
+use crate::cors::{self, Mode, Permits, Redirects, Rules, Shape};
 use crate::date;
 use crate::error::{Error, ProxyProblem, Result};
 use crate::h2;
@@ -43,6 +44,8 @@ pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// How much of the answer this is, for requests with [`Request::rules`].
+    pub shape: Shape,
 }
 
 impl Response {
@@ -67,6 +70,7 @@ pub struct Partial<'a> {
     pub headers: &'a [(String, String)],
     /// Everything since the start, decompressed.
     pub body: &'a [u8],
+    pub shape: Shape,
 }
 
 /// Gets an answer while it arrives.
@@ -169,6 +173,7 @@ struct Inner {
     cookies: CookieJar,
     hsts: Hsts,
     cache: Cache,
+    permits: Permits,
     /// Newest last.
     tls: Mutex<Vec<(Site, Arc<ClientConfig>)>>,
     /// By host and port, newest last.
@@ -193,6 +198,8 @@ struct Hop<'a> {
     tainted: bool,
     /// Another site was part of the redirects.
     cross_site: bool,
+    /// The request of a script is or was at another origin than its page.
+    crossed: bool,
     /// The body was already sent over https.
     was_secure: bool,
     receiver: RefCell<&'a mut dyn Receiver>,
@@ -216,6 +223,7 @@ impl Client {
             cookies: CookieJar::new(config.cookies),
             hsts: Hsts::default(),
             cache: Cache::new(config.cache, config.cache_dir),
+            permits: Permits::default(),
             tls: Mutex::default(),
             certificates: Mutex::default(),
             early_time: config.early_time,
@@ -247,16 +255,29 @@ impl Client {
             deadline: Deadline::new(Instant::now() + request.timeout),
             tainted: false,
             cross_site: false,
+            crossed: false,
             was_secure: false,
             receiver: RefCell::new(receiver),
             taken: Cell::new(None),
             through_proxy: Cell::new(false),
         };
+        if let Some(rules) = request.rules {
+            rules.check(&mut hop.request)?;
+        }
         let mut response = self.follow(&mut hop)?;
         // Nobody was asked about a file from the cache or an answer without a body.
         if hop.taken.get().is_none() && hop.takes(response.status, &response.headers) {
             let body = std::mem::take(&mut response.body);
             hop.piece(&body)?;
+        }
+        if request.rules.is_some() {
+            let credentials = hop.request.credentials;
+            response.headers = cors::visible(&response.headers, response.shape, credentials);
+            if matches!(response.shape, Shape::Opaque | Shape::Moved) {
+                response.status = 0;
+                response.url = request.url.clone();
+                response.body = Vec::new();
+            }
         }
         Ok(response)
     }
@@ -317,7 +338,14 @@ impl Client {
             hop.request.check_mixed()?;
             hop.request.check_body(hop.was_secure)?;
             hop.was_secure |= hop.request.url.scheme() == "https";
+            if let Some(rules) = hop.request.rules {
+                hop.apply(rules)?;
+                self.ask_first(hop, rules)?;
+            }
             let parts = self.load(hop)?;
+            if !hop.may_read(&parts.headers) {
+                return Err(Error::Refused("the other site does not share this"));
+            }
             // Only pages count. As a picture on other sites, a host could store a number in
             // this list and know the person again.
             if hop.request.kind == Kind::Document
@@ -329,15 +357,21 @@ impl Client {
                 301 | 302 | 303 | 307 | 308 => http::header(&parts.headers, "location"),
                 _ => None,
             };
-            let Some(location) = next else {
+            let redirects = hop.request.rules.map(|rules| rules.redirects);
+            let moved = next.is_some() && redirects == Some(Redirects::Manual);
+            let Some(location) = next.filter(|_| !moved) else {
                 return Ok(Response {
                     url: hop.request.url.clone(),
                     method: hop.request.method.clone(),
                     status: parts.status,
                     headers: parts.headers,
                     body: parts.body,
+                    shape: if moved { Shape::Moved } else { hop.shape() },
                 });
             };
+            if redirects == Some(Redirects::Refuse) {
+                return Err(Error::Refused("the server redirected"));
+            }
             let url = hop
                 .request
                 .url
@@ -354,6 +388,56 @@ impl Client {
             hop.go_to(url);
         }
         Err(Error::TooManyRedirects)
+    }
+
+    /// Asks another origin whether a script may send this, if not every page could do it.
+    fn ask_first(&self, hop: &Hop, rules: Rules) -> Result<()> {
+        let request = &hop.request;
+        if rules.mode != Mode::Cors || !hop.crossed {
+            return Ok(());
+        }
+        let headers = cors::unusual_headers(&request.headers);
+        if cors::is_simple_method(&request.method) && headers.is_empty() {
+            return Ok(());
+        }
+        let origin = hop.asker();
+        let permits = &self.0.permits;
+        if permits.has(request, &origin, &headers) {
+            return Ok(());
+        }
+        let mut question = Request {
+            method: "OPTIONS".into(),
+            headers: vec![(
+                "Access-Control-Request-Method".into(),
+                request.method.clone(),
+            )],
+            body: Vec::new(),
+            credentials: false,
+            ..request.clone()
+        };
+        if !headers.is_empty() {
+            let names = ("Access-Control-Request-Headers".into(), headers.join(","));
+            question.headers.push(names);
+        }
+        let mut nobody = |_: Partial| {};
+        let mut nobody = Watched(&mut nobody);
+        let question = Hop {
+            request: question,
+            deadline: hop.deadline.clone(),
+            tainted: hop.tainted,
+            cross_site: hop.cross_site,
+            crossed: true,
+            was_secure: hop.was_secure,
+            receiver: RefCell::new(&mut nobody),
+            through_proxy: Cell::new(false),
+            taken: Cell::new(None),
+        };
+        let parts = self.exchange(&question, question.headers())?;
+        if !cors::permits(parts.status, &parts.headers, &origin, request, &headers) {
+            return Err(Error::Refused("the other site does not allow this request"));
+        }
+        permits.add(request, &origin, headers, &parts.headers);
+        Ok(())
     }
 
     /// Answers from the cache, or asks the server.
@@ -624,6 +708,7 @@ impl Client {
     pub fn clear_cache(&self) {
         self.0.cache.clear();
         self.route().resolver.forget();
+        self.0.permits.clear();
         self.certificates().clear();
     }
 
@@ -644,6 +729,7 @@ impl Client {
                 self.0.cache.clear_site(&Site::of(&url));
             }
         }
+        self.0.permits.clear();
         self.close_idle();
     }
 
@@ -672,10 +758,11 @@ fn utf8(text: &str) -> String {
 impl http::Watch for Hop<'_> {
     fn takes(&self, status: u16, headers: &Headers) -> bool {
         self.request.cancel.lift_limit();
-        if (300..400).contains(&status) || self.is_from_proxy(status) {
+        if (300..400).contains(&status) || self.is_from_proxy(status) || !self.may_show(headers) {
             return false;
         }
-        let answer = self.partial(status, headers, &[]);
+        let seen = self.seen(headers);
+        let answer = self.partial(status, seen.as_ref().unwrap_or(headers), &[]);
         let takes = self.receiver.borrow_mut().takes(answer);
         self.taken.set(Some(takes));
         if takes {
@@ -690,8 +777,9 @@ impl http::Watch for Hop<'_> {
     }
 
     fn show(&self, status: u16, headers: &Headers, body: &[u8]) {
-        if !(300..400).contains(&status) && !self.is_from_proxy(status) {
-            let answer = self.partial(status, headers, body);
+        if !(300..400).contains(&status) && !self.is_from_proxy(status) && self.may_show(headers) {
+            let seen = self.seen(headers);
+            let answer = self.partial(status, seen.as_ref().unwrap_or(headers), body);
             self.receiver.borrow_mut().show(answer);
         }
     }
@@ -703,6 +791,44 @@ impl Hop<'_> {
         self.through_proxy.get() && status == 407
     }
 
+    /// The rules of a script for the address where the request is now.
+    fn apply(&mut self, rules: Rules) -> Result<()> {
+        let request = &mut self.request;
+        let from = request.initiator.as_ref().unwrap_or(&request.url);
+        self.crossed |= !same_origin(from, &request.url);
+        if self.crossed && rules.mode == Mode::SameOrigin {
+            return Err(Error::Refused("this is another site"));
+        }
+        request.credentials = rules.sends_cookies(self.crossed);
+        Ok(())
+    }
+
+    fn shape(&self) -> Shape {
+        match self.request.rules {
+            Some(rules) if self.crossed && rules.mode == Mode::NoCors => Shape::Opaque,
+            Some(_) if self.crossed => Shape::Shared,
+            _ => Shape::Basic,
+        }
+    }
+
+    /// Whether the page that asked may go on with this answer.
+    fn may_read(&self, headers: &Headers) -> bool {
+        self.shape() != Shape::Shared
+            || cors::shares(headers, &self.asker(), self.request.credentials)
+    }
+
+    /// Whether the page may see this while it arrives.
+    fn may_show(&self, headers: &Headers) -> bool {
+        self.shape() != Shape::Opaque && self.may_read(headers)
+    }
+
+    /// The headers without those that the page must not see.
+    fn seen(&self, headers: &Headers) -> Option<Headers> {
+        self.request.rules?;
+        let credentials = self.request.credentials;
+        Some(cors::visible(headers, self.shape(), credentials))
+    }
+
     fn partial<'a>(&'a self, status: u16, headers: &'a Headers, body: &'a [u8]) -> Partial<'a> {
         Partial {
             url: &self.request.url,
@@ -710,6 +836,7 @@ impl Hop<'_> {
             status,
             headers,
             body,
+            shape: self.shape(),
         }
     }
 
@@ -766,22 +893,33 @@ impl Hop<'_> {
     fn origin(&self) -> Option<String> {
         let request = &self.request;
         let from = request.initiator.as_ref()?;
+        let is_silent = request
+            .rules
+            .is_some_and(|rules| rules.mode == Mode::NoCors);
         // Scripts without cookies are asked for in the same way, see `Response::is_shared_with`.
         let asks = match request.kind {
-            Kind::Fetch => true,
+            Kind::Fetch => !is_silent,
             Kind::Script => !request.credentials,
             _ => false,
         };
-        let cross_fetch = asks && !same_origin(from, &request.url);
+        let cross_fetch = asks && (self.crossed || !same_origin(from, &request.url));
         if request.is_safe() && !cross_fetch {
             return None;
         }
         let downgrade = from.scheme() == "https" && request.url.scheme() == "http";
-        Some(if self.tainted || downgrade {
+        Some(if self.tainted || downgrade && request.rules.is_none() {
             "null".into()
         } else {
             origin(from)
         })
+    }
+
+    /// The name of the page that asks, as [`Self::origin`] tells it.
+    fn asker(&self) -> String {
+        match &self.request.initiator {
+            Some(from) if !self.tainted => origin(from),
+            _ => "null".into(),
+        }
     }
 
     /// One request on a connection that serves nobody else at the same time.

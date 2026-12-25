@@ -873,3 +873,151 @@ fn takes_its_time_for_bodies_in_pieces() {
     assert_eq!((taker.got.len(), taker.asked.len()), (5, 1));
     assert_eq!(thread.join().unwrap(), 5);
 }
+
+/// What a script of another page sends.
+fn asks(server: &Server, path: &str, mode: Mode, credentials: Credentials) -> Request {
+    let page = Url::parse("http://page.test/dir/x?secret").unwrap();
+    Request {
+        rules: Some(Rules {
+            mode,
+            credentials,
+            redirects: Redirects::Follow,
+        }),
+        ..Request::resource(Kind::Fetch, server.at(path), &page)
+    }
+}
+
+/// Notes everything that a page could see while an answer arrives.
+#[derive(Default)]
+struct Witness(Vec<String>);
+
+impl Receiver for Witness {
+    fn takes(&mut self, answer: Partial) -> bool {
+        self.0.push(format!("{} {:?}", answer.status, answer.shape));
+        false
+    }
+
+    fn piece(&mut self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn show(&mut self, answer: Partial) {
+        self.0.push(String::from_utf8_lossy(answer.body).into());
+        self.0
+            .extend(answer.headers.iter().map(|(name, _)| name.clone()));
+    }
+}
+
+#[test]
+fn a_script_only_reads_what_others_share() {
+    let server = Server::start(|request| match path(request) {
+        "/open" => ok("Access-Control-Allow-Origin: *\r\nX-Own: 1\r\n", "open"),
+        "/mine" => ok(
+            "Access-Control-Allow-Origin: http://page.test\r\n\
+             Access-Control-Allow-Credentials: true\r\nSet-Cookie: a=b\r\n",
+            "mine",
+        ),
+        "/to-closed" => redirect("/closed"),
+        _ => ok("Set-Cookie: a=b\r\n", "closed"),
+    });
+    let client = Client::default();
+    let send = |path, mode, credentials| {
+        let mut witness = Witness::default();
+        let request = asks(&server, path, mode, credentials);
+        (client.send_to(&request, &mut witness), witness.0)
+    };
+    let (open, seen) = send("/open", Mode::Cors, Credentials::SameOrigin);
+    let open = open.unwrap();
+    assert_eq!((&open.body[..], open.shape), (&b"open"[..], Shape::Shared));
+    assert_eq!(seen, ["200 Shared", "open", "Content-Length"]);
+    assert_eq!(open.header("x-own"), None);
+    // A star is not enough for an answer with cookies.
+    let (closed, seen) = send("/open", Mode::Cors, Credentials::Include);
+    assert!(matches!(closed, Err(Error::Refused(_))) && seen.is_empty());
+    let (mine, _) = send("/mine", Mode::Cors, Credentials::Include);
+    assert_eq!(mine.unwrap().header("set-cookie"), None);
+    for path in ["/closed", "/to-closed"] {
+        let (closed, seen) = send(path, Mode::Cors, Credentials::Omit);
+        assert!(matches!(closed, Err(Error::Refused(_))) && seen.is_empty());
+        let (opaque, seen) = send(path, Mode::NoCors, Credentials::Omit);
+        let opaque = opaque.unwrap();
+        assert_eq!((opaque.status, opaque.shape), (0, Shape::Opaque));
+        assert!(opaque.body.is_empty() && opaque.headers.is_empty() && seen.is_empty());
+        // Not even where it led.
+        assert_eq!(opaque.url, server.at(path));
+        let (other, _) = send(path, Mode::SameOrigin, Credentials::Omit);
+        assert!(matches!(other, Err(Error::Refused(_))));
+    }
+    for request in server.seen() {
+        assert!(!request.contains("secret"), "{request}");
+        let has_origin = request.contains("Origin: http://page.test\r\n");
+        assert!(has_origin || !request.contains("Origin"), "{request}");
+    }
+}
+
+#[test]
+fn asks_before_unusual_requests() {
+    let server = Server::start(|request| {
+        if !request.starts_with("OPTIONS") {
+            return ok("Access-Control-Allow-Origin: *\r\n", "done");
+        }
+        let more = match path(request) {
+            "/yes" => {
+                "Access-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: X-A, x-b\r\n\
+                 Access-Control-Max-Age: 100\r\n"
+            }
+            _ => "Access-Control-Allow-Headers: *\r\n",
+        };
+        ok(&format!("Access-Control-Allow-Origin: *\r\n{more}"), "")
+    });
+    let client = Client::default();
+    let send = |path, method: &str, headers: &[&str]| {
+        let headers = headers.iter().map(|name| (name.to_string(), "1".into()));
+        let request = Request {
+            method: method.into(),
+            headers: headers.collect(),
+            body: b"body".into(),
+            ..asks(&server, path, Mode::Cors, Credentials::SameOrigin)
+        };
+        client.send(&request).is_ok()
+    };
+    assert!(send("/yes", "PUT", &["X-B", "X-A"]));
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].contains("Access-Control-Request-Method: PUT\r\n"));
+    assert!(seen[0].contains("Access-Control-Request-Headers: x-a,x-b\r\n"));
+    assert!(!seen[0].contains("body") && seen[1].ends_with("body"));
+    // The permission is remembered, but only for this.
+    assert!(send("/yes", "PUT", &["X-A"]));
+    assert_eq!(server.seen().len(), 3);
+    assert!(!send("/yes", "DELETE", &[]));
+    assert!(!send("/yes", "PUT", &["X-C"]));
+    assert_eq!(server.seen().len(), 5);
+    assert!(send("/no", "POST", &["X-C"]));
+    assert!(!send("/no", "PUT", &[]));
+    assert!(!send("/no", "GET", &["Authorization"]));
+    // What a page may never say is left out.
+    assert!(send("/yes", "POST", &["Cookie", "Sec-Fetch-Site"]));
+    let last = server.seen().pop().unwrap();
+    assert!(last.starts_with("POST") && !last.contains("Cookie"));
+}
+
+#[test]
+fn a_script_decides_about_redirects() {
+    let server = Server::start(|request| match path(request) {
+        "/a" => redirect("/b"),
+        _ => ok("", "b"),
+    });
+    let send = |redirects| {
+        let mut request = asks(&server, "/a", Mode::Cors, Credentials::Include);
+        request.initiator = Some(server.url.clone());
+        request.top = request.initiator.clone();
+        request.rules.as_mut().unwrap().redirects = redirects;
+        Client::default().send(&request)
+    };
+    assert_eq!(send(Redirects::Follow).unwrap().shape, Shape::Basic);
+    assert!(send(Redirects::Refuse).is_err());
+    let moved = send(Redirects::Manual).unwrap();
+    assert_eq!((moved.status, moved.shape), (0, Shape::Moved));
+    assert!(moved.headers.is_empty() && moved.url.path() == "/a");
+}
