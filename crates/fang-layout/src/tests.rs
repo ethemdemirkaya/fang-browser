@@ -1384,3 +1384,20 @@ fn notes_where_elements_are() {
     assert_eq!(find("t")[0].y, 103.0);
     assert!(layout(&doc, &styles, &Fonts::new(), VIEW).boxes.is_empty());
 }
+
+#[test]
+fn things_in_a_table_without_cells_share_one() {
+    let texts = |html: &str| {
+        let found = page(html, "div,i{display:table} body{margin:0; font:10px Arial}");
+        let texts = found.items.iter().filter_map(|item| match item {
+            Item::Text { x, baseline, .. } => Some((*x, *baseline)),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>()
+    };
+    let inside = texts("<div><b>a</b> <u>b</u> c</div>");
+    assert_eq!(inside, texts("<p style='margin:0'><b>a</b> <u>b</u> c"));
+    // Real cells stay next to it.
+    let cells = texts("<div>a<b style='display:table-cell'>b</b></div>");
+    assert!(cells[0].0 < cells[1].0 && cells[0].1 == cells[1].1);
+}

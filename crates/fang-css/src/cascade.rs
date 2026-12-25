@@ -7,7 +7,7 @@ use crate::state::{State, States, Untouched};
 use crate::style::{Content, Display, Draft, Style};
 use crate::value::{Units, Viewport};
 use crate::vars::Vars;
-use fang_dom::{Document, Element, NodeData, NodeId};
+use fang_dom::{Document, Element, Namespace, NodeData, NodeId};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -24,12 +24,19 @@ pub struct Styles {
     canvas: Option<Style>,
     /// Custom properties for each entry of `list`.
     vars: Vec<Option<Rc<Vars>>>,
+    /// For tables with content that is not in a cell.
+    cells: HashMap<NodeId, Style>,
 }
 
 impl Styles {
     /// What lies behind the whole page. The element that it comes from does not have it.
     pub fn canvas(&self) -> Option<&Style> {
         self.canvas.as_ref()
+    }
+
+    /// The cell that has to be made for content directly in a table.
+    pub fn cell(&self, table: NodeId) -> Option<&Style> {
+        self.cells.get(&table)
     }
 
     /// Style of an element. Text nodes get the style of their parent.
@@ -438,6 +445,7 @@ pub fn compute_with(
     let changing = changing(&cascade.sheets);
     let mut index = vec![0; doc.len()];
     let mut generated = HashMap::new();
+    let mut cells = HashMap::new();
     // Names of all ancestors, for the open elements only.
     let mut path: Vec<(NodeId, NameSet)> = Vec::new();
     // Parents are always created before their children.
@@ -446,11 +454,22 @@ pub fn compute_with(
             continue;
         };
         let parent_style = index[parent.index()];
-        let hidden = cascade.list[parent_style as usize].display == Display::None;
+        let above = &cascade.list[parent_style as usize];
+        let hidden = above.display == Display::None;
+        let is_table = matches!(above.display, Display::Table | Display::InlineTable);
         let element = match doc.data(id) {
-            // Nothing inside a hidden element is shown, so it needs no style of its own.
-            NodeData::Element(element) if !hidden => element,
-            _ => {
+            // Nothing inside a hidden element is shown, so it needs no style of its own. But
+            // drawings can use parts of hidden ones.
+            NodeData::Element(element)
+                if !hidden || element.namespace == Namespace::Svg && &*element.name != "svg" =>
+            {
+                element
+            }
+            data => {
+                if is_table && matches!(data, NodeData::Text(text) if !text.trim_ascii().is_empty())
+                {
+                    cells.entry(parent).or_insert_with(|| above.cell());
+                }
                 index[id.index()] = parent_style;
                 continue;
             }
@@ -473,6 +492,11 @@ pub fn compute_with(
         }
         let style = cascade.element(&matcher, id, element, parent_style, &above);
         index[id.index()] = style;
+        let own = &cascade.list[style as usize];
+        if is_table && !own.display.is_in_table() && !own.is_absolute() {
+            let table = &cascade.list[parent_style as usize];
+            cells.entry(parent).or_insert_with(|| table.cell());
+        }
         if parent == doc.root() {
             cascade.units.rem = cascade.list[style as usize].font_size;
         }
@@ -501,6 +525,7 @@ pub fn compute_with(
     cascade.list.shrink_to_fit();
     Styles {
         canvas,
+        cells,
         index,
         list: cascade.list,
         generated,

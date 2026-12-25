@@ -30,6 +30,8 @@ pub(crate) enum Kind {
     Text,
     Before,
     After,
+    /// The cell for what stands directly in a table.
+    Cell,
 }
 
 /// Something that can get a box: an element, a text node, or generated content.
@@ -370,6 +372,35 @@ impl<'a> Flow<'a> {
     pub fn kids(&self, elem: Elem<'a>) -> Vec<Elem<'a>> {
         let mut out = Vec::new();
         self.collect_kids(elem, &mut out);
+        if elem.kind == Kind::Cell {
+            out.retain(|kid| kid.is_text() || !kid.style.display.is_in_table());
+        }
+        out
+    }
+
+    /// The parts of a table. Everything that is not one is in the same cell.
+    pub fn parts(&self, table: Elem<'a>) -> Vec<Elem<'a>> {
+        let mut out = self.kids(table);
+        let Some(style) = self.styles.cell(table.id) else {
+            return out;
+        };
+        let mut cell = Some(Elem {
+            id: table.id,
+            kind: Kind::Cell,
+            name: "",
+            style,
+            text: None,
+        });
+        out.retain_mut(|kid| {
+            let is_part = kid.style.display.is_in_table() && !kid.is_text();
+            if !is_part && !self.is_blank(*kid) {
+                match cell.take() {
+                    Some(cell) => *kid = cell,
+                    None => return false,
+                }
+            }
+            true
+        });
         out
     }
 

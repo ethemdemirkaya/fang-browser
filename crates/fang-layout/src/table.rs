@@ -116,7 +116,7 @@ impl<'a> Flow<'a> {
         // Cells that stand directly in the table share one unnamed row.
         let mut loose: Vec<Elem<'a>> = Vec::new();
         let mut loose_at = None;
-        for kid in self.kids(table) {
+        for kid in self.parts(table) {
             let display = kid.style.display;
             match display {
                 Display::TableCaption => grid.captions.push(kid),
@@ -211,7 +211,7 @@ impl<'a> Flow<'a> {
     }
 
     /// White space between the parts of a table is not a cell.
-    fn is_blank(&self, elem: Elem<'a>) -> bool {
+    pub fn is_blank(&self, elem: Elem<'a>) -> bool {
         elem.style.is_absolute()
             || elem.is_text()
                 && elem

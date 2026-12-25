@@ -543,7 +543,7 @@ mod tests {
              o:x='&amp;\u{1}<'/></svg><svg id=y width=8 height=8><use xlink:href='#s'/>\
              <use href='#gone'/></svg><svg id=z><title>x</title><path fill='url(#g)'/></div>\
              <svg style='display:none'><symbol id=s viewBox='0 0 4 4'><path d='M0 0h4v4H0z'/>\
-             <use href='#s'/></symbol>";
+             </symbol>";
         let doc = fang_html::parse(html);
         let view = fang_css::Viewport {
             width: 100.0,
@@ -560,8 +560,8 @@ mod tests {
         };
         let middle = |image: Arc<Image>| image.pixels[4 * 36..][..4].to_vec();
         assert_eq!(draw("x").map(middle), Some(vec![0, 255, 0, 255]));
-        // Drawings that contain themselves are broken, but do no harm.
-        draw("y");
+        assert_eq!(draw("y").map(middle), Some(vec![0, 0, 255, 255]));
+        // Broken drawings do no harm.
         draw("z");
 
         let page = fang_layout::layout_with_images(&doc, &styles, &Fonts::new(), view, &pictures);

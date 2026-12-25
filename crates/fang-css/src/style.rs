@@ -88,6 +88,22 @@ impl Display {
         )
     }
 
+    /// Whether a table can hold it as it is. Other things need a cell around them.
+    pub fn is_in_table(self) -> bool {
+        matches!(
+            self,
+            Self::None
+                | Self::TableRow
+                | Self::TableBody
+                | Self::TableHeader
+                | Self::TableFooter
+                | Self::TableCell
+                | Self::TableCaption
+                | Self::TableColumn
+                | Self::TableColumnGroup
+        )
+    }
+
     pub fn is_inline(self) -> bool {
         self != self.blockified()
     }
@@ -544,6 +560,14 @@ impl Style {
     /// Taken out of the normal flow by `position`.
     pub fn is_absolute(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed)
+    }
+
+    /// The cell that a table gets for content that is in none.
+    pub(crate) fn cell(&self) -> Self {
+        Self {
+            display: Display::TableCell,
+            ..self.child()
+        }
     }
 
     /// Style of a child before any rule applies: inherited values are kept.
