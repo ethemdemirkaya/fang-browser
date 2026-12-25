@@ -5,7 +5,8 @@
 //! of its start, in another size with `width height` behind the address.
 //! `fang --private [address]` opens a private window, which forgets everything at the end.
 //! `--profile-dir folder` in front of them keeps bookmarks, history and settings there, and
-//! `--no-sandbox` before that turns the protection off, for developers.
+//! `--no-sandbox` before that turns the protection off, for developers. With `FANG_CONSOLE` in the
+//! environment, what scripts write for developers is printed.
 //!
 //! The same program also runs as a page process, see `renderer`, and as a filter process, see
 //! `compile`.
