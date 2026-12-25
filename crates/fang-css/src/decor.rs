@@ -147,8 +147,44 @@ impl LineKind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     Move(Size, Size),
+    Scale(f32, f32),
+    /// Clockwise, in radians.
+    Turn(f32),
+    /// Around the horizontal or vertical axis. Seen from the front, that makes a box smaller.
+    TurnX(f32),
+    TurnY(f32),
+    Skew(f32, f32),
     /// `a b c d` of `matrix()`.
     Matrix([f32; 4]),
+}
+
+impl Step {
+    /// `a b c d` of the matrix, if it does more than moving.
+    pub fn matrix(&self) -> Option<[f32; 4]> {
+        Some(match *self {
+            Self::Move(..) => return None,
+            Self::Scale(x, y) => [x, 0.0, 0.0, y],
+            Self::Turn(angle) => {
+                let (sin, cos) = angle.sin_cos();
+                [cos, sin, -sin, cos]
+            }
+            Self::TurnX(angle) => [1.0, 0.0, 0.0, angle.cos()],
+            Self::TurnY(angle) => [angle.cos(), 0.0, 0.0, 1.0],
+            Self::Skew(x, y) => [1.0, y.tan(), x.tan(), 1.0],
+            Self::Matrix(matrix) => matrix,
+        })
+    }
+
+    /// Whether it changes nothing.
+    fn is_still(&self) -> bool {
+        let zero = |size: Size| matches!(size, Size::Px(0.0) | Size::Percent(0.0));
+        match *self {
+            Self::Move(x, y) => zero(x) && zero(y),
+            // A whole turn looks the same, but matters on the way there.
+            Self::Turn(angle) | Self::TurnX(angle) | Self::TurnY(angle) => angle == 0.0,
+            ref step => step.matrix() == Some([1.0, 0.0, 0.0, 1.0]),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -483,11 +519,6 @@ fn functions(text: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
     })
 }
 
-fn turn(angle: f32) -> Step {
-    let (sin, cos) = angle.sin_cos();
-    Step::Matrix([cos, sin, -sin, cos])
-}
-
 fn part(text: &str) -> Option<f32> {
     match text.strip_suffix('%') {
         Some(percent) => number(percent).map(|n| n / 100.0),
@@ -513,20 +544,19 @@ fn transform(text: &str, units: Units) -> Option<Vec<Step>> {
             "translatey" => Step::Move(Size::ZERO, size(0)?),
             "scale" | "scale3d" => {
                 let x = factor(0)?;
-                Step::Matrix([x, 0.0, 0.0, factor(1).unwrap_or(x)])
+                Step::Scale(x, factor(1).unwrap_or(x))
             }
-            "scalex" => Step::Matrix([factor(0)?, 0.0, 0.0, 1.0]),
-            "scaley" => Step::Matrix([1.0, 0.0, 0.0, factor(0)?]),
-            "rotate" | "rotatez" => turn(turned(0)?),
-            // Seen from the front, turning into the depth makes a box smaller.
-            "rotatex" => Step::Matrix([1.0, 0.0, 0.0, turned(0)?.cos()]),
-            "rotatey" => Step::Matrix([turned(0)?.cos(), 0.0, 0.0, 1.0]),
+            "scalex" => Step::Scale(factor(0)?, 1.0),
+            "scaley" => Step::Scale(1.0, factor(0)?),
+            "rotate" | "rotatez" => Step::Turn(turned(0)?),
+            "rotatex" => Step::TurnX(turned(0)?),
+            "rotatey" => Step::TurnY(turned(0)?),
             "skew" => {
                 let y = if args.len() > 1 { turned(1)? } else { 0.0 };
-                Step::Matrix([1.0, y.tan(), turned(0)?.tan(), 1.0])
+                Step::Skew(turned(0)?, y)
             }
-            "skewx" => Step::Matrix([1.0, 0.0, turned(0)?.tan(), 1.0]),
-            "skewy" => Step::Matrix([1.0, turned(0)?.tan(), 0.0, 1.0]),
+            "skewx" => Step::Skew(turned(0)?, 0.0),
+            "skewy" => Step::Skew(0.0, turned(0)?),
             "matrix" | "matrix3d" => {
                 let numbers: Vec<f32> =
                     args.iter().map(|arg| number(arg)).collect::<Option<_>>()?;
@@ -544,13 +574,7 @@ fn transform(text: &str, units: Units) -> Option<Vec<Step>> {
         };
         steps.push(step);
     }
-    let still = |step: &Step| match step {
-        Step::Move(x, y) => [x, y]
-            .iter()
-            .all(|size| matches!(size, Size::Px(0.0) | Size::Percent(0.0))),
-        Step::Matrix(matrix) => *matrix == [1.0, 0.0, 0.0, 1.0],
-    };
-    steps.retain(|step| !still(step));
+    steps.retain(|step| !step.is_still());
     Some(steps)
 }
 
@@ -918,13 +942,13 @@ mod tests {
             found,
             [
                 Step::Move(Size::Percent(-0.5), Size::Px(5.0)),
-                Step::Matrix([2.0, 0.0, 0.0, 2.0])
+                Step::Scale(2.0, 2.0)
             ]
         );
         assert!(decor("transform: translate3d(0, 0, 0)") == PLAIN);
         let found = decor("scale: 50%; translate: 1px 2px; transform: matrix(1,0,1,1,0,0)");
         assert_eq!(found.transform.len(), 3);
-        assert_eq!(found.transform[1], Step::Matrix([0.5, 0.0, 0.0, 0.5]));
+        assert_eq!(found.transform[1], Step::Scale(0.5, 0.5));
         let found = decor("filter: grayscale() blur(1em) opacity(50%)").filters;
         assert_eq!(found[1..], [Filter::Blur(10.0), Filter::Opacity(0.5)]);
         let Filter::Colors(rows) = found[0] else {

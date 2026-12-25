@@ -1,9 +1,11 @@
 use crate::decor::url;
 use crate::font::{FontFace, add_face};
+use crate::motion::{AllKeyframes, is_motion, keyframes};
 use crate::selector::Selector;
 use crate::value::{Size, Units, Viewport, length};
 use crate::vars::{Registered, Registry};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Properties we understand, sorted for binary search. Everything else is dropped while
 /// parsing to save memory.
@@ -14,6 +16,15 @@ const PROPERTIES: &[&str] = &[
     "align-content",
     "align-items",
     "align-self",
+    "animation",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timing-function",
     "appearance",
     "aspect-ratio",
     "backface-visibility",
@@ -201,6 +212,11 @@ const PROPERTIES: &[&str] = &[
     "top",
     "transform",
     "transform-origin",
+    "transition",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
     "translate",
     "unicode-bidi",
     "vertical-align",
@@ -215,15 +231,32 @@ const PROPERTIES: &[&str] = &[
 /// Other names for known properties. Text always runs from top to bottom, so the sides of
 /// the block axis are fixed.
 const ALIASES: &[(&str, &str)] = &[
+    ("-moz-animation", "animation"),
     ("-moz-appearance", "appearance"),
     ("-moz-border-radius", "border-radius"),
     ("-moz-box-shadow", "box-shadow"),
     ("-moz-box-sizing", "box-sizing"),
     ("-moz-transform", "transform"),
+    ("-moz-transition", "transition"),
     ("-ms-transform", "transform"),
     ("-webkit-align-content", "align-content"),
     ("-webkit-align-items", "align-items"),
     ("-webkit-align-self", "align-self"),
+    ("-webkit-animation", "animation"),
+    ("-webkit-animation-delay", "animation-delay"),
+    ("-webkit-animation-direction", "animation-direction"),
+    ("-webkit-animation-duration", "animation-duration"),
+    ("-webkit-animation-fill-mode", "animation-fill-mode"),
+    (
+        "-webkit-animation-iteration-count",
+        "animation-iteration-count",
+    ),
+    ("-webkit-animation-name", "animation-name"),
+    ("-webkit-animation-play-state", "animation-play-state"),
+    (
+        "-webkit-animation-timing-function",
+        "animation-timing-function",
+    ),
     ("-webkit-appearance", "appearance"),
     ("-webkit-backface-visibility", "backface-visibility"),
     ("-webkit-background-clip", "background-clip"),
@@ -261,6 +294,14 @@ const ALIASES: &[(&str, &str)] = &[
     ("-webkit-order", "order"),
     ("-webkit-transform", "transform"),
     ("-webkit-transform-origin", "transform-origin"),
+    ("-webkit-transition", "transition"),
+    ("-webkit-transition-delay", "transition-delay"),
+    ("-webkit-transition-duration", "transition-duration"),
+    ("-webkit-transition-property", "transition-property"),
+    (
+        "-webkit-transition-timing-function",
+        "transition-timing-function",
+    ),
     ("block-size", "height"),
     ("grid-column-gap", "column-gap"),
     ("grid-gap", "gap"),
@@ -278,6 +319,14 @@ const ALIASES: &[(&str, &str)] = &[
     ("padding-block-start", "padding-top"),
     ("word-wrap", "overflow-wrap"),
 ];
+
+/// The person wants little movement.
+static CALM: AtomicBool = AtomicBool::new(false);
+
+/// Tells pages that the person has turned off animations.
+pub fn prefer_reduced_motion(reduced: bool) {
+    CALM.store(reduced, Ordering::Relaxed);
+}
 
 /// `@media` nesting deeper than this is ignored.
 const MAX_NESTING: usize = 16;
@@ -305,6 +354,15 @@ impl Property {
         let at = PROPERTIES.binary_search(&name).ok()?;
         Some(Self::Known(PROPERTIES[at]))
     }
+
+    pub fn is(&self, name: &str) -> bool {
+        matches!(self, Self::Known(own) if *own == name)
+    }
+
+    /// Whether it says how something moves.
+    pub fn is_motion(&self) -> bool {
+        matches!(self, Self::Known(name) if is_motion(name))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -331,6 +389,7 @@ pub struct Stylesheet {
     pub(crate) registry: Registry,
     /// Full names of the layers, such as "base.links", in the order they were first seen.
     pub(crate) layers: Vec<Box<str>>,
+    pub(crate) keyframes: AllKeyframes,
 }
 
 /// Where a list of rules stands.
@@ -437,6 +496,12 @@ impl Stylesheet {
                         self.register(query.trim(), block);
                         false
                     }
+                    "keyframes" | "-webkit-keyframes" => {
+                        let name = query.trim().trim_matches(['"', '\'']);
+                        let frames = keyframes(block, |block| completed(block, join));
+                        self.keyframes.insert(name.into(), frames);
+                        false
+                    }
                     "media" => media_list(query, viewport),
                     "supports" => supports(query, 0),
                     "layer" => {
@@ -450,13 +515,7 @@ impl Stylesheet {
                 }
                 continue;
             }
-            let mut declarations = declarations(block);
-            for declaration in &mut declarations {
-                if let Some(value) = complete(&declaration.value, join) {
-                    declaration.value = value.into();
-                }
-            }
-            let declarations: Rc<[Declaration]> = declarations.into();
+            let declarations: Rc<[Declaration]> = completed(block, join).into();
             if declarations.is_empty() {
                 continue;
             }
@@ -563,6 +622,17 @@ fn complete(value: &str, join: Join) -> Option<String> {
     }
     out.push_str(rest);
     Some(out)
+}
+
+/// Declarations with complete addresses.
+fn completed(block: &str, join: Join) -> Vec<Declaration> {
+    let mut declarations = declarations(block);
+    for declaration in &mut declarations {
+        if let Some(value) = complete(&declaration.value, join) {
+            declaration.value = value.into();
+        }
+    }
+    declarations
 }
 
 pub(crate) fn declarations(block: &str) -> Vec<Declaration> {
@@ -686,7 +756,7 @@ fn media_feature(feature: &str, viewport: Viewport) -> Option<bool> {
             "max-height" => viewport.height <= px(value)?,
             "orientation" => (value == "portrait") == (viewport.height >= viewport.width),
             "prefers-color-scheme" => value == "light",
-            "prefers-reduced-motion" => value == "no-preference",
+            "prefers-reduced-motion" => (value == "reduce") == CALM.load(Ordering::Relaxed),
             "hover" | "any-hover" => value == "hover",
             "pointer" | "any-pointer" => value == "fine",
             _ => false,

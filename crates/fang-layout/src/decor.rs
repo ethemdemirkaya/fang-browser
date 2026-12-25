@@ -24,7 +24,7 @@ pub(crate) fn groups(style: &Style) -> (bool, bool) {
 /// Whether `transform` does more than moving the box.
 fn turns(style: &Style) -> bool {
     let mut steps = style.decor().transform.iter();
-    steps.any(|step| matches!(step, Step::Matrix(_)))
+    steps.any(|step| step.matrix().is_some())
 }
 
 /// Whether absolute boxes inside refer to this one because of its style.
@@ -163,7 +163,7 @@ pub(crate) fn moved(style: &Style, rect: Rect) -> (f32, f32) {
             sum.0 + x.resolve(rect.width).unwrap_or(0.0),
             sum.1 + y.resolve(rect.height).unwrap_or(0.0),
         ),
-        Step::Matrix(_) => sum,
+        _ => sum,
     });
     (sum.0.clamp(-1e7, 1e7), sum.1.clamp(-1e7, 1e7))
 }
@@ -180,12 +180,13 @@ pub(crate) fn matrix(style: &Style, rect: Rect) -> Option<Matrix> {
     );
     let mut matrix = Matrix::moving(origin.0, origin.1);
     for step in &decor.transform {
-        matrix = matrix.then(match step {
-            Step::Move(x, y) => Matrix::moving(
+        matrix = matrix.then(match (step, step.matrix()) {
+            (Step::Move(x, y), _) => Matrix::moving(
                 x.resolve(rect.width).unwrap_or(0.0),
                 y.resolve(rect.height).unwrap_or(0.0),
             ),
-            Step::Matrix([a, b, c, d]) => Matrix([*a, *b, *c, *d, 0.0, 0.0]),
+            (_, Some([a, b, c, d])) => Matrix([a, b, c, d, 0.0, 0.0]),
+            _ => continue,
         });
     }
     let matrix = matrix.then(Matrix::moving(-origin.0, -origin.1));

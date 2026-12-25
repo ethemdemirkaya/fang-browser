@@ -1,10 +1,13 @@
 //! Finds the rules for every element and computes its final style.
 
 use crate::hints::hints;
+use crate::mix::{FIELDS, Field};
+use crate::motion::{AllKeyframes, Curve};
 use crate::parser::{Declaration, Property, Stylesheet, declarations, find};
-use crate::selector::{Compound, Key, Matcher, NameSet, Pseudo};
+use crate::selector::{Compound, Key as Need, Matcher, NameSet, Pseudo};
 use crate::state::{State, States, Untouched};
 use crate::style::{Content, Display, Draft, Style};
+use crate::timeline::Key;
 use crate::value::{Units, Viewport};
 use crate::vars::{Registry, Vars};
 use fang_dom::{Document, Element, Namespace, NodeData, NodeId};
@@ -12,20 +15,42 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Styles for a document. Elements with equal styles share one entry.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Styles {
-    index: Vec<u32>,
-    list: Vec<Style>,
+    pub(crate) index: Vec<u32>,
+    pub(crate) list: Vec<Style>,
     /// Style and text of `::before` and `::after` boxes.
-    generated: HashMap<(NodeId, bool), (u32, Box<str>)>,
+    pub(crate) generated: HashMap<(NodeId, bool), (u32, Box<str>)>,
     /// Parts of selectors that ask for a [`State`].
     changing: Vec<Compound>,
     /// The element whose background covers the whole window, as it was before.
-    canvas: Option<Style>,
+    pub(crate) canvas: Option<Style>,
+    /// This element, and its place in `list`.
+    pub(crate) canvas_from: Option<(NodeId, u32)>,
     /// Custom properties for each entry of `list`.
-    vars: Vec<Option<Rc<Vars>>>,
+    pub(crate) vars: Vec<Option<Rc<Vars>>>,
     /// For tables with content that is not in a cell.
     cells: HashMap<NodeId, Style>,
+    /// What the animations of each entry of `list` do.
+    pub(crate) frames: HashMap<u32, Rc<[Frames]>>,
+    /// The node at each place of `index`, if something can move.
+    pub(crate) ids: Vec<Option<NodeId>>,
+    /// Entries of `list` after this one belong to things that move.
+    pub(crate) resting: usize,
+    /// Boxes with such an entry, and the one that they had before.
+    pub(crate) moved: Vec<(Key, u32)>,
+}
+
+/// The keyframes of one animation, or nothing if there are none with its name.
+pub(crate) type Frames = Vec<Frame>;
+
+#[derive(Debug)]
+pub(crate) struct Frame {
+    pub at: f32,
+    pub curve: Option<Curve>,
+    /// What is set here.
+    pub fields: Vec<Field>,
+    pub style: Style,
 }
 
 impl Styles {
@@ -96,6 +121,9 @@ impl Styles {
 /// Elements deeper than this are not shown. The parser stops at 256.
 const MAX_DEPTH: usize = 280;
 
+/// More keyframes of all elements together than this are ignored.
+const MAX_FRAMES: usize = 5000;
+
 /// Position of a rule: the sheet and the rule number in it.
 type RuleRef = (u32, u32);
 
@@ -109,12 +137,12 @@ struct RuleMap<'a> {
 }
 
 impl<'a> RuleMap<'a> {
-    fn add(&mut self, key: Key<'a>, rule: RuleRef) {
+    fn add(&mut self, key: Need<'a>, rule: RuleRef) {
         match key {
-            Key::Id(id) => self.ids.entry(id).or_default().push(rule),
-            Key::Class(class) => self.classes.entry(class).or_default().push(rule),
-            Key::Tag(tag) => self.tags.entry(tag).or_default().push(rule),
-            Key::Any => self.any.push(rule),
+            Need::Id(id) => self.ids.entry(id).or_default().push(rule),
+            Need::Class(class) => self.classes.entry(class).or_default().push(rule),
+            Need::Tag(tag) => self.tags.entry(tag).or_default().push(rule),
+            Need::Any => self.any.push(rule),
         }
     }
 
@@ -148,6 +176,10 @@ struct Cascade<'a> {
     vars: Vec<Option<Rc<Vars>>>,
     registry: Registry,
     known: HashMap<Inputs, u32>,
+    keyframes: Vec<&'a AllKeyframes>,
+    frames: HashMap<u32, Rc<[Frames]>>,
+    /// Number of all keyframes in `frames`.
+    frame_count: usize,
 }
 
 impl<'a> Cascade<'a> {
@@ -166,7 +198,11 @@ impl<'a> Cascade<'a> {
         }
         let registry = sheets.iter().flat_map(|sheet| &sheet.registry);
         let registry = registry.map(|(name, known)| (name.clone(), known.clone()));
+        let keyframes = sheets.iter().map(|sheet| &sheet.keyframes);
         Self {
+            keyframes: keyframes.filter(|all| !all.is_empty()).collect(),
+            frames: HashMap::new(),
+            frame_count: 0,
             registry: registry.collect(),
             layers: layers(&sheets),
             sheets,
@@ -258,12 +294,48 @@ impl<'a> Cascade<'a> {
         (draft, vars)
     }
 
-    fn declarations<'s>(&'s self, rules: &'s [RuleRef]) -> impl Iterator<Item = &'s Declaration> {
-        rules.iter().flat_map(|(s, r)| {
-            self.sheets[*s as usize].rules[*r as usize]
-                .declarations
-                .iter()
-        })
+    /// The styles at all keyframes of an element. `all` is what the rules say about it.
+    fn frames(&mut self, style: u32, all: &[&Declaration], parent: u32) {
+        let own = &self.list[style as usize];
+        let Some(motion) = own.motion().filter(|_| !self.keyframes.is_empty()) else {
+            return;
+        };
+        if motion.animations.is_empty()
+            || own.display == Display::None
+            || self.frames.contains_key(&style)
+        {
+            return;
+        }
+        let mut found = Vec::new();
+        for animation in &motion.animations {
+            // The last sheet with this name counts.
+            let mut sheets = self.keyframes.iter().rev();
+            let frames = sheets.find_map(|all| all.get(&*animation.name));
+            let frames = frames.map_or(&[][..], |frames| &frames[..]);
+            self.frame_count += frames.len();
+            if self.frame_count > MAX_FRAMES {
+                break;
+            }
+            let frames = frames.iter().map(|frame| {
+                // Important rules are stronger than keyframes, and the others weaker.
+                let with: Vec<_> = all.iter().copied().chain(&frame.declarations).collect();
+                let (draft, _) = self.draft(&with, parent);
+                let is_set = |field: &Field| {
+                    let mut set = frame.declarations.iter();
+                    set.any(
+                        |own| matches!(own.property, Property::Known(name) if field.is_in(name)),
+                    )
+                };
+                Frame {
+                    at: frame.at,
+                    curve: frame.curve.clone(),
+                    fields: FIELDS.into_iter().filter(is_set).collect(),
+                    style: draft.finish(&self.list[parent as usize]),
+                }
+            });
+            found.push(frames.collect());
+        }
+        self.frames.insert(style, found.into());
     }
 
     /// Stores a style, or finds an equal one that was stored recently.
@@ -302,15 +374,17 @@ impl<'a> Cascade<'a> {
         }
         let (_, found, hints) = &inputs;
         let own = found.partition_point(|(sheet, _)| *sheet == 0);
-        let all: Vec<&Declaration> = self
-            .declarations(&found[..own])
+        // Kept apart from `self`, which gets the new style.
+        let sheets = self.sheets.clone();
+        let all: Vec<&Declaration> = declared(&sheets, &found[..own])
             .chain(hints)
-            .chain(self.declarations(&found[own..]))
+            .chain(declared(&sheets, &found[own..]))
             .chain(&inline)
             .collect();
         let (draft, vars) = self.draft(&all, parent);
         let style = draft.finish(&self.list[parent as usize]);
         let style = self.store(style, vars, parent);
+        self.frames(style, &all, parent);
         if reusable {
             self.known.insert(inputs, style);
         }
@@ -331,7 +405,8 @@ impl<'a> Cascade<'a> {
         if found.is_empty() {
             return None;
         }
-        let all: Vec<&Declaration> = self.declarations(&found).collect();
+        let sheets = self.sheets.clone();
+        let all: Vec<&Declaration> = declared(&sheets, &found).collect();
         let (draft, vars) = self.draft(&all, parent);
         let Content::Value(value) = &draft.content else {
             return None;
@@ -341,8 +416,19 @@ impl<'a> Cascade<'a> {
         if style.display == Display::None {
             return None;
         }
-        Some((self.store(style, vars, parent), text.into()))
+        let style = self.store(style, vars, parent);
+        self.frames(style, &all, parent);
+        Some((style, text.into()))
     }
+}
+
+/// What these rules say.
+fn declared<'s>(
+    sheets: &'s [&Stylesheet],
+    rules: &'s [RuleRef],
+) -> impl Iterator<Item = &'s Declaration> {
+    let rules = rules.iter();
+    rules.flat_map(|(s, r)| sheets[*s as usize].rules[*r as usize].declarations.iter())
 }
 
 /// Puts the layers of all sheets in order. Layers with the same name are one, those seen first
@@ -552,7 +638,7 @@ pub fn compute_with(
             }
         }
     }
-    let mut canvas = None;
+    let (mut canvas, mut canvas_from) = (None, None);
     for id in ["html", "body"]
         .into_iter()
         .filter_map(|name| doc.find(name))
@@ -561,14 +647,27 @@ pub fn compute_with(
         if style.background.a > 0 || !style.decor().layers.is_empty() {
             let rest = style.without_background();
             canvas = Some(style.clone());
+            canvas_from = Some((id, index[id.index()]));
+            let vars = cascade.vars[index[id.index()] as usize].clone();
             index[id.index()] = cascade.list.len() as u32;
             cascade.list.push(rest);
+            cascade.vars.push(vars);
             break;
         }
     }
     cascade.list.shrink_to_fit();
+    let mut ids = Vec::new();
+    if cascade.list.iter().any(|style| style.motion().is_some()) {
+        ids = vec![None; doc.len()];
+        doc.ids().for_each(|id| ids[id.index()] = Some(id));
+    }
     Styles {
+        ids,
+        resting: cascade.list.len(),
+        moved: Vec::new(),
         canvas,
+        canvas_from,
+        frames: cascade.frames,
         cells,
         index,
         list: cascade.list,

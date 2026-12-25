@@ -1,6 +1,7 @@
 use crate::decor::{self, Decor, LineKind, Shadow, shadows};
 use crate::font::{Family, Lang, weight_number};
 use crate::grid::{Area, Line, Track, Tracks, areas, track_list};
+use crate::motion::{self, Motion};
 use crate::parser::split;
 use crate::value::{Color, Size, Units, length, number};
 use crate::vector::{self, VectorValue};
@@ -349,9 +350,26 @@ pub struct Style {
     pub border_spacing: (f32, f32),
     pub caption_bottom: bool,
     pub table_fixed: bool,
+    /// What moves right now, if anything.
+    pub moving: Moving,
     text: Option<Arc<TextStyle>>,
     rare: Option<Box<Rare>>,
     decor: Option<Box<Decor>>,
+    motion: Option<Arc<Motion>>,
+}
+
+/// Which values of a box change little by little at this moment. Boxes that move are painted
+/// apart, so that nothing else has to be laid out again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Moving {
+    /// A number for this box, or 0 if nothing moves.
+    pub tag: u16,
+    /// The box as a whole, by `opacity`, `transform` or `filter`.
+    pub whole: bool,
+    /// The box gets a transform.
+    pub turns: bool,
+    /// What is painted behind its content.
+    pub back: bool,
 }
 
 /// Inherited values that few pages set. Parents and children share them.
@@ -517,9 +535,16 @@ impl Style {
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
             table_fixed: false,
+            moving: Moving {
+                tag: 0,
+                whole: false,
+                turns: false,
+                back: false,
+            },
             text: None,
             rare: None,
             decor: None,
+            motion: None,
         }
     }
 
@@ -553,7 +578,21 @@ impl Style {
         self.text.as_deref().unwrap_or(&PLAIN)
     }
 
-    fn text_mut(&mut self) -> &mut TextStyle {
+    pub(crate) fn rare_mut(&mut self) -> &mut Rare {
+        self.rare.get_or_insert_with(|| Box::new(COMMON.clone()))
+    }
+
+    pub(crate) fn decor_mut(&mut self) -> &mut Decor {
+        let decor = &mut self.decor;
+        decor.get_or_insert_with(|| Box::new(decor::PLAIN.clone()))
+    }
+
+    /// Its transitions and animations.
+    pub fn motion(&self) -> Option<&Motion> {
+        self.motion.as_deref()
+    }
+
+    pub(crate) fn text_mut(&mut self) -> &mut TextStyle {
         Arc::make_mut(self.text.get_or_insert_with(|| Arc::new(PLAIN.clone())))
     }
 
@@ -632,6 +671,7 @@ pub(crate) struct Draft {
     /// Properties for [`decor::build`], in order.
     decor: Vec<(Box<str>, Box<str>)>,
     vector: Vec<(&'static str, Box<str>)>,
+    motion: Vec<(Box<str>, Box<str>)>,
     units: Units,
 }
 
@@ -755,6 +795,7 @@ impl Draft {
             opacity: 1.0,
             decor: Vec::new(),
             vector: Vec::new(),
+            motion: Vec::new(),
             units,
         }
     }
@@ -796,6 +837,9 @@ impl Draft {
         }
         style.decor = decor::build(&self.decor, self.kinds, opacity, style, parent, self.units);
         style.color_letters();
+        if !self.motion.is_empty() {
+            style.motion = motion::build(&self.motion, parent.motion());
+        }
         let inherited = &parent.text().vector;
         if !self.vector.is_empty() || inherited.iter().any(|value| value.own) {
             style.text_mut().vector = vector::build(inherited, self.vector);
@@ -827,9 +871,7 @@ impl Draft {
     }
 
     fn rare(&mut self) -> &mut Rare {
-        self.style
-            .rare
-            .get_or_insert_with(|| Box::new(COMMON.clone()))
+        self.style.rare_mut()
     }
 
     /// Copies one property from the parent.
@@ -902,6 +944,10 @@ impl Draft {
         if name == "content" {
             // Strings keep their case.
             self.content = Content::Value(value.into());
+            return;
+        }
+        if motion::is_motion(name) {
+            self.motion.push((name.into(), value.into()));
             return;
         }
         if decor::is_decor(name) {
