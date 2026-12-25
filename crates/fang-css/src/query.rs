@@ -59,7 +59,7 @@ impl Selectors {
 
 /// Whether a list of media queries applies.
 pub fn media_matches(query: &str, viewport: Viewport) -> bool {
-    parser::media_list(query, viewport)
+    parser::media_list(query, viewport, false)
 }
 
 /// One property in the text of a `style` attribute.

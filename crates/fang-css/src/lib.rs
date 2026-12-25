@@ -8,6 +8,7 @@ mod font;
 mod gradient;
 mod grid;
 mod hints;
+mod paper;
 mod parser;
 mod query;
 mod selector;
@@ -25,12 +26,14 @@ pub use decor::{
 pub use font::{Family, FontFace, FontSource, Lang};
 pub use gradient::{Extent, Gradient, Shape as GradientShape, Stop};
 pub use grid::{Area, Line, MAX_LINES, Track, TrackSize, Tracks};
+pub use paper::{PaperSize, PaperStyle, paper};
 pub use parser::{Import, Join, Stylesheet, imports};
 pub use query::{Entry, Selectors, entries, knows, media_matches};
 pub use state::{State, States, Untouched};
 pub use style::{
-    Align, Bidi, Case, Clear, Display, Edges, Float, ItemAlign, Justify, LineHeight, ListStyle,
-    Overflow, OverflowWrap, Position, Rare, Style, TextStyle, VerticalAlign, WhiteSpace, WordBreak,
+    Align, Bidi, Break, Breaks, Case, Clear, Display, Edges, Float, ItemAlign, Justify, LineHeight,
+    ListStyle, Overflow, OverflowWrap, Position, Rare, Style, TextStyle, VerticalAlign, WhiteSpace,
+    WordBreak,
 };
 pub use value::{Color, Size, Viewport};
 pub use vector::VectorValue;

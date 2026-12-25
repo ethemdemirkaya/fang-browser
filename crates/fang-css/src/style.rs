@@ -206,6 +206,22 @@ pub enum Clear {
     Both,
 }
 
+/// Whether a new sheet of paper begins at some place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Break {
+    Auto,
+    Avoid,
+    Always,
+}
+
+/// `break-before`, `break-after` and `break-inside`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Breaks {
+    pub before: Break,
+    pub after: Break,
+    pub inside: Break,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Position {
     Static,
@@ -266,7 +282,7 @@ pub enum LineHeight {
 }
 
 /// Values for the top, right, bottom and left side.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges<T> {
     pub top: T,
     pub right: T,
@@ -373,6 +389,8 @@ pub struct TextStyle {
     pub line_offset: Option<f32>,
     /// How the shapes of a drawing are painted.
     pub vector: Vec<VectorValue>,
+    /// Backgrounds are printed even if the person does not want that.
+    pub exact: bool,
 }
 
 static PLAIN: TextStyle = TextStyle {
@@ -388,6 +406,7 @@ static PLAIN: TextStyle = TextStyle {
     line_width: None,
     line_offset: None,
     vector: Vec::new(),
+    exact: false,
 };
 
 /// Values that few elements set. They are stored apart to keep `Style` small.
@@ -430,6 +449,7 @@ pub struct Rare {
     /// Start and end line.
     pub row: [Line; 2],
     pub column: [Line; 2],
+    pub breaks: Breaks,
 }
 
 const NO_TRACKS: Tracks = Tracks {
@@ -470,6 +490,11 @@ static COMMON: Rare = Rare {
     flow_column: false,
     row: [Line::Auto, Line::Auto],
     column: [Line::Auto, Line::Auto],
+    breaks: Breaks {
+        before: Break::Auto,
+        after: Break::Auto,
+        inside: Break::Auto,
+    },
 };
 
 impl Style {
@@ -551,6 +576,38 @@ impl Style {
     /// Spacing, line breaking and similar values.
     pub fn text(&self) -> &TextStyle {
         self.text.as_deref().unwrap_or(&PLAIN)
+    }
+
+    /// Makes the box and its text fit for paper: nothing stays in the window or moves with it,
+    /// and without `backgrounds` only dark things on white are left.
+    pub(crate) fn print(&mut self, backgrounds: bool) {
+        match self.position {
+            Position::Fixed => self.position = Position::Absolute,
+            Position::Sticky => {
+                self.position = Position::Relative;
+                if let Some(rare) = &mut self.rare {
+                    rare.inset = COMMON.inset;
+                }
+            }
+            _ => {}
+        }
+        if backgrounds || self.text().exact {
+            return;
+        }
+        self.background = Color::TRANSPARENT;
+        if let Some(decor) = &mut self.decor {
+            decor.layers = Vec::new();
+            decor.shadows = Vec::new();
+        }
+        self.color = self.color.on_white();
+        self.line_color = self.line_color.on_white();
+        let text = self.text();
+        if text.fill.is_some() || !text.shadows.is_empty() {
+            let text = self.text_mut();
+            text.shadows = Vec::new();
+            // A background was seen through these letters.
+            text.fill = text.fill.filter(|fill| fill.a > 0).map(Color::on_white);
+        }
     }
 
     fn text_mut(&mut self) -> &mut TextStyle {
@@ -700,6 +757,7 @@ fn is_inherited(name: &str) -> bool {
                 | "direction"
                 | "letter-spacing"
                 | "overflow-wrap"
+                | "print-color-adjust"
                 | "text-indent"
                 | "text-shadow"
                 | "text-transform"
@@ -871,6 +929,7 @@ impl Draft {
             "-webkit-text-fill-color" => style.text_mut().fill = parent.text().fill,
             "word-break" => style.text_mut().word_break = parent.text().word_break,
             "overflow-wrap" => style.text_mut().overflow_wrap = parent.text().overflow_wrap,
+            "print-color-adjust" => style.text_mut().exact = parent.text().exact,
             "visibility" => style.hidden = parent.hidden,
             "white-space" => style.white_space = parent.white_space,
             "vertical-align" => style.vertical_align = parent.vertical_align,
@@ -1055,6 +1114,12 @@ impl Draft {
                     "lowercase" => Case::Lower,
                     "capitalize" => Case::Capitalize,
                     _ => Case::Unchanged,
+                }
+            }
+            "print-color-adjust" => {
+                let exact = value == "exact";
+                if exact != style.text().exact {
+                    style.text_mut().exact = exact;
                 }
             }
             "word-break" => {
@@ -1260,6 +1325,26 @@ impl Draft {
                 if off || self.style.rare.is_some() {
                     self.rare().no_outline = off;
                 }
+            }
+            "break-after" | "break-before" | "break-inside" => {
+                let value = match value {
+                    "auto" => Break::Auto,
+                    "avoid" | "avoid-page" => Break::Avoid,
+                    "always" | "all" | "page" | "left" | "right" | "recto" | "verso" => {
+                        Break::Always
+                    }
+                    // For columns, which are not divided.
+                    _ => return true,
+                };
+                if value == Break::Auto && self.style.rare.is_none() {
+                    return true;
+                }
+                let breaks = &mut self.rare().breaks;
+                *match name {
+                    "break-after" => &mut breaks.after,
+                    "break-before" => &mut breaks.before,
+                    _ => &mut breaks.inside,
+                } = value;
             }
             "z-index" => self.rare().z_index = number(value).map(|n| n as i32),
             "aspect-ratio" => {

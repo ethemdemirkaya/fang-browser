@@ -70,6 +70,9 @@ const PROPERTIES: &[&str] = &[
     "bottom",
     "box-shadow",
     "box-sizing",
+    "break-after",
+    "break-before",
+    "break-inside",
     "caption-side",
     "clear",
     "clip",
@@ -171,6 +174,7 @@ const PROPERTIES: &[&str] = &[
     "place-items",
     "place-self",
     "position",
+    "print-color-adjust",
     "right",
     "rotate",
     "row-gap",
@@ -259,9 +263,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("-webkit-mask-repeat", "mask-repeat"),
     ("-webkit-mask-size", "mask-size"),
     ("-webkit-order", "order"),
+    ("-webkit-print-color-adjust", "print-color-adjust"),
     ("-webkit-transform", "transform"),
     ("-webkit-transform-origin", "transform-origin"),
     ("block-size", "height"),
+    ("color-adjust", "print-color-adjust"),
     ("grid-column-gap", "column-gap"),
     ("grid-gap", "gap"),
     ("grid-row-gap", "row-gap"),
@@ -276,6 +282,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("min-inline-size", "min-width"),
     ("padding-block-end", "padding-bottom"),
     ("padding-block-start", "padding-top"),
+    ("page-break-after", "break-after"),
+    ("page-break-before", "break-before"),
+    ("page-break-inside", "break-inside"),
     ("word-wrap", "overflow-wrap"),
 ];
 
@@ -331,6 +340,8 @@ pub struct Stylesheet {
     pub(crate) registry: Registry,
     /// Full names of the layers, such as "base.links", in the order they were first seen.
     pub(crate) layers: Vec<Box<str>>,
+    /// What stands in `@page`, in a sheet for paper.
+    pub(crate) pages: Vec<Declaration>,
 }
 
 /// Where a list of rules stands.
@@ -338,6 +349,8 @@ pub struct Stylesheet {
 struct Place {
     nesting: usize,
     layer: u16,
+    /// The rules are for paper, and not for a screen.
+    print: bool,
 }
 
 impl Stylesheet {
@@ -351,6 +364,18 @@ impl Stylesheet {
         let css = strip_comments(css);
         let mut sheet = Self::default();
         sheet.rules(&css, viewport, join, Place::default());
+        sheet
+    }
+
+    /// The same with the rules for paper. The viewport is the space on one sheet.
+    pub fn parse_for_print(css: &str, viewport: Viewport, join: Join) -> Self {
+        let css = strip_comments(css);
+        let mut sheet = Self::default();
+        let place = Place {
+            print: true,
+            ..Place::default()
+        };
+        sheet.rules(&css, viewport, join, place);
         sheet
     }
 
@@ -437,7 +462,12 @@ impl Stylesheet {
                         self.register(query.trim(), block);
                         false
                     }
-                    "media" => media_list(query, viewport),
+                    // Rules for only some of the sheets, such as `:first`, are left out.
+                    "page" if place.print && query.trim().is_empty() => {
+                        self.pages.extend(page_declarations(block));
+                        false
+                    }
+                    "media" => media_list(query, viewport, place.print),
                     "supports" => supports(query, 0),
                     "layer" => {
                         inside.layer = self.layer(query, place.layer);
@@ -583,6 +613,23 @@ pub(crate) fn declarations(block: &str) -> Vec<Declaration> {
         .collect()
 }
 
+/// The part of `@page` that Fang uses. `size` is no property of elements.
+fn page_declarations(block: &str) -> Vec<Declaration> {
+    let own = split(block, b';').into_iter().filter_map(|text| {
+        let (name, value) = text.split_once(':')?;
+        let (value, important) = important(value.trim());
+        let name = name.trim().to_ascii_lowercase();
+        let names = ["margin", "margin-bottom", "margin-left", "margin-right"];
+        let mut names = names.into_iter().chain(["margin-top", "size"]);
+        Some(Declaration {
+            property: Property::Known(names.find(|known| *known == name)?),
+            value: value.into(),
+            important,
+        })
+    });
+    own.collect()
+}
+
 /// Splits `!important` from a value.
 pub(crate) fn important(value: &str) -> (&str, bool) {
     match value.rsplit_once('!') {
@@ -647,15 +694,16 @@ pub(crate) fn split(text: &str, separator: u8) -> Vec<&str> {
     }
 }
 
-pub(crate) fn media_list(list: &str, viewport: Viewport) -> bool {
-    list.split(',').any(|query| media(query, viewport))
+pub(crate) fn media_list(list: &str, viewport: Viewport, print: bool) -> bool {
+    list.split(',').any(|query| media(query, viewport, print))
 }
 
-fn media(query: &str, viewport: Viewport) -> bool {
+fn media(query: &str, viewport: Viewport, print: bool) -> bool {
     let query = query.trim().to_ascii_lowercase();
     if let Some(query) = query.strip_prefix("not ") {
-        return !media(query, viewport);
+        return !media(query, viewport, print);
     }
+    let medium = if print { "print" } else { "screen" };
     // Some pages forget the spaces, as in "(a)and (b)".
     let query = query.replace(")and", ") and").replace("and(", "and (");
     query.split(" and ").all(|part| {
@@ -663,7 +711,7 @@ fn media(query: &str, viewport: Viewport) -> bool {
         let part = part.strip_prefix("only ").unwrap_or(part);
         match part.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
             Some(feature) => media_feature(feature, viewport).unwrap_or(false),
-            None => matches!(part, "all" | "screen" | ""),
+            None => matches!(part, "all" | "") || part == medium,
         }
     })
 }

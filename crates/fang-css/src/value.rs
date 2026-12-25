@@ -64,6 +64,21 @@ impl Color {
         color::named(&text)
     }
 
+    /// A darker colour if this one cannot be read on white paper.
+    pub(crate) fn on_white(self) -> Self {
+        let away = |part: u8| u32::from(255 - part).pow(2);
+        if away(self.r) + away(self.g) + away(self.b) > 255 * 255 {
+            return self;
+        }
+        let dark = |part: u8| (f32::from(part) * 0.33) as u8;
+        Self {
+            r: dark(self.r),
+            g: dark(self.g),
+            b: dark(self.b),
+            ..self
+        }
+    }
+
     fn hex(hex: &str) -> Option<Self> {
         let digits: Vec<u8> = hex
             .chars()

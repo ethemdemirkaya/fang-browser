@@ -88,6 +88,23 @@ impl Styles {
         })
     }
 
+    /// Changes the styles for paper, see [`Style::print`]. Elements in `hidden` are left out.
+    pub fn print(&mut self, backgrounds: bool, hidden: &[NodeId]) {
+        let styles = self.list.iter_mut().chain(&mut self.canvas);
+        for style in styles.chain(self.cells.values_mut()) {
+            style.print(backgrounds);
+        }
+        let mut nothing = Style::initial();
+        nothing.display = Display::None;
+        for id in hidden {
+            if let Some(index) = self.index.get_mut(id.index()) {
+                *index = self.list.len() as u32;
+            }
+        }
+        self.list.push(nothing);
+        self.vars.push(None);
+    }
+
     pub fn distinct(&self) -> usize {
         self.list.len()
     }
