@@ -10,6 +10,8 @@
 mod entities;
 mod tokenizer;
 mod tree;
+mod xml;
 
 pub use tokenizer::{DoctypeToken, State, Tag, Token, Tokenizer};
 pub use tree::{MAX_DEPTH, Parser, Progress, parse, parse_fragment, parse_with_scripting};
+pub use xml::from_xml;
