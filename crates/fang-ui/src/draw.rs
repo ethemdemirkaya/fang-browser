@@ -10,11 +10,7 @@ use fang_layout::Rect;
 use fang_paint::Canvas;
 use fang_text::{Font, Fonts};
 
-const STRIP: Color = Color::rgb(0x1f1f23);
-const TOOLBAR: Color = Color::rgb(0x39393b);
-const LINE: Color = Color::rgb(0x303032);
 pub const FIELD: Color = Color::rgb(0x1c1c1d);
-const SEPARATOR: Color = Color::rgb(0x3c3c3f);
 pub const TEXT: Color = Color::rgb(0xe9e9ea);
 /// The cream of the logo.
 pub const ICON: Color = Color::rgb(0xfff6e8);
@@ -168,12 +164,13 @@ pub fn draw(state: &State, fonts: &Fonts, canvas: &mut Canvas, scale: f32) {
         fonts,
         scale,
     };
-    pen.fill(rect(0.0, 0.0, state.width, STRIP_HEIGHT), STRIP);
+    let colors = state.palette();
+    pen.fill(rect(0.0, 0.0, state.width, STRIP_HEIGHT), colors.strip);
     pen.fill(
         rect(0.0, STRIP_HEIGHT, state.width, TOOLBAR_HEIGHT),
-        TOOLBAR,
+        colors.toolbar,
     );
-    pen.fill(rect(0.0, HEIGHT - 1.0, state.width, 1.0), LINE);
+    pen.fill(rect(0.0, HEIGHT - 1.0, state.width, 1.0), colors.line);
     tabs(state, &mut pen);
     controls(state, &mut pen);
     toolbar(state, &mut pen);
@@ -190,12 +187,13 @@ pub fn lit(glow: f32) -> Color {
 }
 
 fn tabs(state: &State, pen: &mut Pen) {
+    let colors = state.palette();
     for closing in state.moving.closing {
         let area = rect(closing.x, crate::TAB_TOP, closing.width, crate::TAB_HEIGHT);
         tab(
             &closing.tab,
             area,
-            closing.active,
+            closing.active.then_some(colors.toolbar),
             0.0,
             None,
             state.spin,
@@ -215,10 +213,11 @@ fn tabs(state: &State, pen: &mut Pen) {
         let close = state
             .tab_close(index)
             .map(|close| (close, state.glow(Hit::CloseTab(index))));
-        tab(view, area, active, glow, close, state.spin, pen);
+        let ground = active.then_some(colors.toolbar);
+        tab(view, area, ground, glow, close, state.spin, pen);
         if !active && index + 1 != state.active {
             let x = area.x + area.width + 2.0;
-            pen.fill(rect(x, area.y + 8.0, 1.0, 16.0), SEPARATOR);
+            pen.fill(rect(x, area.y + 8.0, 1.0, 16.0), colors.separator);
         }
     }
     let new = state.new_tab();
@@ -226,17 +225,18 @@ fn tabs(state: &State, pen: &mut Pen) {
     pen.icon(icons::PLUS, center(new), 15.0, ICON);
 }
 
-/// One tab. `close` is the place of its cross and the light there.
+/// One tab. Only the active one has a `ground`. `close` is the place of its cross and the light there.
 fn tab(
     tab: &TabView,
     area: Rect,
-    active: bool,
+    ground: Option<Color>,
     glow: f32,
     close: Option<(Rect, f32)>,
     spin: f32,
     pen: &mut Pen,
 ) {
-    pen.rounded(area, 8.0, if active { TOOLBAR } else { lit(glow) });
+    let active = ground.is_some();
+    pen.rounded(area, 8.0, ground.unwrap_or(lit(glow)));
     // While it opens or closes, there may be no room for anything.
     if area.width < 32.0 {
         return;
@@ -282,7 +282,7 @@ fn controls(state: &State, pen: &mut Pen) {
             3.0 * CONTROL_WIDTH,
             STRIP_HEIGHT,
         ),
-        STRIP,
+        state.palette().strip,
     );
     for (slot, hit) in [Hit::Close, Hit::Maximize, Hit::Minimize]
         .into_iter()
@@ -358,6 +358,14 @@ fn toolbar(state: &State, pen: &mut Pen) {
             _ => ICON,
         };
         pen.icon(icon, center(area), 19.0, color);
+    }
+    if let (Some(name), Some(area)) = (state.private, state.private_sign(pen.fonts)) {
+        pen.rounded(area, 13.0, state.palette().field);
+        let (x, y) = (area.x + 16.0, area.y + area.height / 2.0);
+        pen.icon(icons::PRIVATE, (x, y), 17.0, ICON);
+        if area.width > crate::PRIVATE_SIGN {
+            pen.text(area.x + 29.0, y + 4.0, name, SMALL, TEXT);
+        }
     }
 }
 
@@ -470,9 +478,9 @@ fn address(state: &State, pen: &mut Pen) {
             area.width + 4.0,
             area.height + 4.0,
         );
-        pen.rounded(ring, 10.0, ACCENT);
+        pen.rounded(ring, 10.0, state.palette().ring);
     }
-    pen.rounded(area, 8.0, FIELD);
+    pen.rounded(area, 8.0, state.palette().field);
     if !state.editing {
         pen.rounded(area, 8.0, lit(state.glow(Hit::Address) * 0.46));
     }
@@ -531,9 +539,11 @@ fn bar(state: &State, pen: &mut Pen) {
     let Some(bar) = &state.bar else {
         return;
     };
-    pen.fill(rect(0.0, HEIGHT - 1.0, state.width, BAR_HEIGHT), TOOLBAR);
+    let colors = state.palette();
+    let ground = rect(0.0, HEIGHT - 1.0, state.width, BAR_HEIGHT);
+    pen.fill(ground, colors.toolbar);
     let bottom = HEIGHT + BAR_HEIGHT - 1.0;
-    pen.fill(rect(0.0, bottom, state.width, 1.0), LINE);
+    pen.fill(rect(0.0, bottom, state.width, 1.0), colors.line);
     if bar.items.is_empty() {
         let room = state.width - 200.0;
         let hint = fit(pen.fonts, SMALL, bar.hint, room);

@@ -140,6 +140,8 @@ pub enum Look<'a> {
         label: Cow<'a, str>,
         kind: Button,
     },
+    /// A round sign with an icon.
+    Sign(Icon, Color),
     /// The shield of the button in the address bar.
     Shield {
         on: bool,
@@ -252,6 +254,11 @@ fn draw_element<A>(element: &Element<A>, glow: f32, pen: &mut Pen) {
         Look::Blank => {}
         Look::Shade(color) => pen.rounded(area, 10.0, *color),
         Look::Colored { text, kind, color } => label(pen, x, text, *kind, area.width, *color),
+        Look::Sign(icon, color) => {
+            let size = area.width.min(area.height);
+            pen.rounded(area, size / 2.0, *color);
+            pen.icon(icon, center(area), size * 0.62, ICON);
+        }
         Look::Shield { on } => {
             let size = area.width.min(area.height);
             crate::shields::shield(pen, center(area), size, *on);

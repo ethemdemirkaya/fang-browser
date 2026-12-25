@@ -9,6 +9,7 @@ mod field;
 pub mod icons;
 mod moon;
 pub mod motion;
+mod palette;
 mod panel;
 mod shields;
 
@@ -42,6 +43,8 @@ const TAB_PINNED: f32 = 36.0;
 const TAB_CLOSE_MIN: f32 = 72.0;
 const CONTROL_WIDTH: f32 = 46.0;
 const BUTTON: f32 = 28.0;
+/// Width of the sign of a private window without its name.
+const PRIVATE_SIGN: f32 = 32.0;
 const BAR_LEFT: f32 = 8.0;
 const BAR_ITEM: f32 = 26.0;
 const BAR_TEXT_MAX: f32 = 130.0;
@@ -144,6 +147,8 @@ pub struct State<'a> {
     /// Shown in the empty address bar.
     pub placeholder: &'a str,
     pub not_secure: &'a str,
+    /// The name of a private window, which also has colors of its own.
+    pub private: Option<&'a str>,
     pub security: Security,
     pub can_back: bool,
     pub can_forward: bool,
@@ -285,6 +290,18 @@ impl State<'_> {
         self.button(self.width - 20.0)
     }
 
+    /// The sign of a private window, left of the buttons at the end. Its words come only if there
+    /// is room for them. `None` if not even the sign fits.
+    fn private_sign(&self, fonts: &Fonts) -> Option<Rect> {
+        let name = self.private?;
+        let address = self.address();
+        let end = self.width - 70.0;
+        let room = end - address.x - address.width - 8.0;
+        let words = PRIVATE_SIGN + text_width(fonts, Type::Small, name).ceil() + 8.0;
+        let width = [words, PRIVATE_SIGN].into_iter().find(|w| *w <= room)?;
+        Some(rect(end - width, STRIP_HEIGHT + 7.0, width, 26.0))
+    }
+
     /// The places on the bookmark bar.
     fn bar_places(&self, fonts: &Fonts) -> Vec<(Rect, Hit)> {
         let Some(bar) = &self.bar else {
@@ -418,6 +435,7 @@ mod tests {
             engine: None,
             placeholder: "",
             not_secure: "",
+            private: None,
             security: Security::Secure,
             can_back: false,
             can_forward: false,
@@ -503,6 +521,29 @@ mod tests {
             let text = draw::address_text(&state, &fonts);
             assert!(text.width < room.width && text.x + text.width <= button.x);
         }
+    }
+
+    #[test]
+    fn the_private_sign_never_covers_anything() {
+        let fonts = Fonts::new();
+        let address = TextField::default();
+        let widths = [330.0, 400.0, 600.0, 1100.0, 3000.0].map(|width| {
+            let mut state = state(&[TAB], width, &address);
+            assert_eq!(state.private_sign(&fonts), None);
+            state.private = Some("Private");
+            let sign = state.private_sign(&fonts)?;
+            assert!(
+                sign.x > state.address().x + state.address().width,
+                "{width}"
+            );
+            assert!(
+                sign.x + sign.width <= width - 50.0 - BUTTON / 2.0,
+                "{width}"
+            );
+            Some(sign.width)
+        });
+        assert_eq!(widths[..2], [None, Some(PRIVATE_SIGN)]);
+        assert!(widths[3] > Some(PRIVATE_SIGN) && widths[3] == widths[4]);
     }
 
     #[test]
