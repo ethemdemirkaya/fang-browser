@@ -177,10 +177,45 @@ fn is_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii()
 }
 
-fn name<'a>(text: &mut &'a str) -> Option<&'a str> {
-    let len = text.find(|c| !is_name(c)).unwrap_or(text.len());
-    let (name, rest) = text.split_at(len);
-    *text = rest;
+/// Reads a name. Characters after a backslash belong to it too, as in `.md\:flex`.
+fn name(text: &mut &str) -> Option<String> {
+    let mut name = String::new();
+    let mut chars = text.char_indices().peekable();
+    let mut end = text.len();
+    while let Some((at, char)) = chars.next() {
+        if char != '\\' {
+            if !is_name(char) {
+                end = at;
+                break;
+            }
+            // A name does not begin with a number.
+            if char.is_ascii_digit() && matches!(name.as_str(), "" | "-") {
+                return None;
+            }
+            name.push(char);
+            continue;
+        }
+        let (mut code, mut digits) = (0, 0);
+        while digits < 6
+            && let Some(digit) = chars.peek().and_then(|(_, char)| char.to_digit(16))
+        {
+            code = code * 16 + digit;
+            digits += 1;
+            chars.next();
+        }
+        if digits > 0 {
+            name.push(
+                char::from_u32(code)
+                    .filter(|c| *c != '\0')
+                    .unwrap_or('\u{fffd}'),
+            );
+            // One space ends the number.
+            chars.next_if(|(_, char)| char.is_ascii_whitespace());
+        } else {
+            name.push(chars.next().map(|(_, char)| char).filter(|c| *c != '\n')?);
+        }
+    }
+    *text = &text[end..];
     (!name.is_empty()).then_some(name)
 }
 
@@ -304,7 +339,7 @@ impl Compound {
         let universal = text.starts_with('*');
         if universal {
             *text = &text[1..];
-        } else if text.starts_with(is_name) {
+        } else if text.starts_with(|c| is_name(c) || c == '\\') {
             out.tag = Some(name(text)?.to_ascii_lowercase().into());
         }
         while let Some(kind) = text.chars().next() {
@@ -516,6 +551,9 @@ fn split_pseudo(text: &str) -> (&str, Option<Pseudo>) {
             "after" => Pseudo::After,
             _ => return (text, None),
         };
+        if left.ends_with('\\') {
+            return (text, None);
+        }
         return (left.strip_suffix(':').unwrap_or(left), Some(pseudo));
     }
     (text, None)
@@ -767,6 +805,30 @@ mod tests {
             "p!",
         ] {
             assert_eq!(Selector::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn reads_escaped_names() {
+        let named = |text| {
+            Selector::parse(text).map(|found| match found.key() {
+                Key::Class(name) | Key::Id(name) | Key::Tag(name) => name.to_string(),
+                Key::Any => String::new(),
+            })
+        };
+        for (text, name) in [
+            (r".md\:flex", "md:flex"),
+            (r".w-1\/2:hover", "w-1/2"),
+            (r".md\:after", "md:after"),
+            (r"#\31 23", "123"),
+            (r"#\31 23 .\000061b", "ab"),
+            (r"\64iv", "div"),
+            (r".top-\[3px\]::before", "top-[3px]"),
+        ] {
+            assert_eq!(named(text).as_deref(), Some(name), "{text}");
+        }
+        for text in [".1a", "#1", ".-1", ".\\"] {
+            assert_eq!(named(text), None, "{text}");
         }
     }
 
