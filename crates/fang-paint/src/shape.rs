@@ -53,9 +53,10 @@ fn covered(area: &Rounded, x: f32, y: f32) -> f32 {
 
 /// The pixels of a rectangle that are on the canvas.
 pub(crate) fn pixels(rect: Rect, canvas: &Canvas) -> (Range<usize>, Range<usize>) {
+    // The last digits differ from one part of the page to the next.
     let range = |start: f32, size: f32, limit: usize| {
-        let from = (start.floor() as usize).min(limit);
-        from..((start + size).ceil() as usize).clamp(from, limit)
+        let from = ((start + 1e-3).floor() as usize).min(limit);
+        from..((start + size - 1e-3).ceil() as usize).clamp(from, limit)
     };
     (
         range(rect.x, rect.width, canvas.width),

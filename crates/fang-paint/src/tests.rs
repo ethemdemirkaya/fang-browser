@@ -274,6 +274,7 @@ fn mix(opacity: f32, matrix: Option<Matrix>, bounds: Rect, inside: Vec<Item>) ->
             filters: [].into(),
             masks: Vec::new(),
         },
+        mover: None,
     }))];
     items.extend(inside);
     items.push(Item::Close);
@@ -581,6 +582,25 @@ fn a_strip_gets_the_same_pixels_as_the_whole_picture() {
                 let wrong = strip.iter().zip(same).position(|(a, b)| a != b);
                 let place = wrong.map(|at| (at % width, row + at / width));
                 assert_eq!(place, None, "scale {scale}, {height} rows from {row}");
+            }
+        }
+        // The same for parts that do not begin at the left.
+        let window = first_row(scroll, scale);
+        for (left, top, columns, rows) in [(1, 3, 40, 200), (77, 90, 131, 77), (130, 41, 9, 300)] {
+            for left in (left..width - columns).step_by(columns.min(37)) {
+                let mut pixels = vec![0; columns * rows];
+                let mut canvas = Canvas {
+                    pixels: &mut pixels,
+                    width: columns,
+                    height: rows,
+                };
+                let corner = (left as f32, window + top as f32);
+                paint_part(&page, &fonts, &Colorful, scale, corner, window, &mut canvas);
+                let wrong = (0..columns * rows).find(|at| {
+                    pixels[*at] != whole[(top + at / columns) * width + left + at % columns]
+                });
+                let place = wrong.map(|at| (left + at % columns, top + at / columns));
+                assert_eq!(place, None, "scale {scale}, from {left}");
             }
         }
     }

@@ -15,6 +15,7 @@ mod image;
 mod inline;
 mod item;
 mod measure;
+mod motion;
 mod order;
 mod position;
 mod table;
@@ -26,7 +27,7 @@ use fang_css::{Color, Style, Styles, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_text::Fonts;
 pub use flow::font;
-pub use item::{Effect, End, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
+pub use item::{Effect, End, Group, Item, Matrix, Mover, Paint, Rounded, Shape, Tile};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -77,7 +78,7 @@ impl Page {
             }
             Item::Open(group) => match &group.effect {
                 Effect::Mix { masks, .. } => masks.iter().any(|(_, tile)| tile.fixed),
-                Effect::Round(_) => false,
+                Effect::Round(_) | Effect::None => false,
             },
             _ => false,
         })

@@ -29,6 +29,7 @@ pub struct Decor {
     /// Of a box as a whole. [`Style::opacity`] has that of inline elements.
     pub opacity: f32,
     pub transform: Vec<Step>,
+    /// `transform-origin`. "auto" is the middle.
     pub origin: (Size, Size),
     /// `backface-visibility: hidden`
     pub no_back: bool,
@@ -50,7 +51,7 @@ pub(crate) static PLAIN: Decor = Decor {
     lines: Edges::all(LineKind::Solid),
     opacity: 1.0,
     transform: Vec::new(),
-    origin: HALF,
+    origin: (Size::Auto, Size::Auto),
     no_back: false,
     filters: Vec::new(),
     fit: Fit::Fill,

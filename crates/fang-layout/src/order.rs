@@ -70,12 +70,17 @@ pub(crate) fn crop_all(items: &mut [Item], area: &Rect, fonts: &Fonts) {
         match item {
             Item::Open(_) if turned > 0 => turned += 1,
             Item::Open(group) => {
-                if let Effect::Mix {
-                    matrix: Some(_), ..
-                } = group.effect
-                {
+                let is_turned = matches!(
+                    group.effect,
+                    Effect::Mix {
+                        matrix: Some(_),
+                        ..
+                    }
+                );
+                // Later there may be more of one that moves.
+                if is_turned || group.effect == Effect::None {
                     group.clip = Some(group.clip.map_or(*area, |clip| clip.intersect(area)));
-                    turned = 1;
+                    turned = i32::from(is_turned);
                 }
             }
             Item::Close => turned -= i32::from(turned > 0),
@@ -85,7 +90,7 @@ pub(crate) fn crop_all(items: &mut [Item], area: &Rect, fonts: &Fonts) {
     }
 }
 
-fn is_visible(item: &Item) -> bool {
+pub(crate) fn is_visible(item: &Item) -> bool {
     match item {
         Item::Fill { rect, color } => color.a > 0 && rect.width > 0.0 && rect.height > 0.0,
         Item::Image { clip, .. } => clip.width > 0.0 && clip.height > 0.0,
@@ -138,7 +143,9 @@ fn finish_groups(items: Vec<Item>) -> Vec<Item> {
             }
             _ if hidden > 0 => continue,
             Item::Open(group) => {
-                if matches!(group.effect, Effect::Mix { opacity, .. } if opacity <= 0.0) {
+                if group.mover.is_none()
+                    && matches!(group.effect, Effect::Mix { opacity, .. } if opacity <= 0.0)
+                {
                     hidden = 1;
                     continue;
                 }
@@ -149,7 +156,9 @@ fn finish_groups(items: Vec<Item>) -> Vec<Item> {
                     continue;
                 };
                 let count = out.len() - start - 1;
-                if count == 0 {
+                let stays =
+                    |item: &Item| matches!(item, Item::Open(own) if own.effect == Effect::None);
+                if count == 0 && !stays(&out[start]) {
                     out.pop();
                     continue;
                 }

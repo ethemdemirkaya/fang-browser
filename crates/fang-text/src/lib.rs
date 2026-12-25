@@ -269,9 +269,12 @@ impl Fonts {
 /// Whole pixel and quarters of a pixel. Without the quarters, the space between small
 /// letters would look uneven.
 fn place(x: f32, size: f32) -> (i32, u8) {
+    // Halves go to the right, also left of the first column. The place is a bit different when
+    // only a part of the page is painted, and must not be rounded differently then.
+    let nearest = |x: f32| (x + 0.501).floor();
     if size >= LARGE {
-        return (x.round() as i32, 0);
+        return (nearest(x) as i32, 0);
     }
-    let quarters = (x * 4.0).round() as i64;
+    let quarters = nearest(x * 4.0) as i64;
     (quarters.div_euclid(4) as i32, quarters.rem_euclid(4) as u8)
 }

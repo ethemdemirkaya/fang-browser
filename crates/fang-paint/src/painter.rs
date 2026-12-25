@@ -292,6 +292,8 @@ impl<'a> Painter<'a> {
             width: canvas.width as f32,
             height: canvas.height as f32,
         };
+        // It is rounded as a whole, so that it ends at the same pixel in every part.
+        let whole = clip;
         let clip = clip.intersect(&window);
         if clip.is_empty() {
             return;
@@ -370,7 +372,7 @@ impl<'a> Painter<'a> {
                     height,
                 };
                 match &source {
-                    Ok(image) => canvas.faint_picture(area, clip, image, opacity),
+                    Ok(image) => canvas.faint_picture(area, whole, image, opacity),
                     Err(sampler) => {
                         let corner = (x + rest_x, y + rest_y);
                         canvas.gradient(area.intersect(&clip), corner, sampler);
@@ -390,6 +392,8 @@ impl<'a> Painter<'a> {
         depth: usize,
     ) {
         let (opacity, matrix, filters, masks) = match &group.effect {
+            Effect::None => return self.items(items, view, canvas, depth),
+            Effect::Mix { opacity, .. } if *opacity <= 0.0 => return,
             Effect::Round(shape) => {
                 return canvas.round(&view.rounded(shape), |canvas| {
                     self.items(items, view, canvas, depth);

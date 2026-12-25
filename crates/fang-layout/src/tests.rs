@@ -1464,3 +1464,58 @@ fn things_in_a_table_without_cells_share_one() {
     let cells = texts("<div>a<b style='display:table-cell'>b</b></div>");
     assert!(cells[0].0 < cells[1].0 && cells[0].1 == cells[1].1);
 }
+
+/// Whether they are the same, apart from how the last digits were rounded.
+fn is_near(one: &[Item], other: &[Item]) -> bool {
+    let words = |items: &[Item]| -> Vec<String> {
+        let text = format!("{items:?}");
+        text.split([' ', '(', '[', ',', ')', ']'])
+            .map(str::to_owned)
+            .collect()
+    };
+    let is_near = |(a, b): (String, String)| match (a.parse::<f32>(), b.parse::<f32>()) {
+        (Ok(a), Ok(b)) => (a - b).abs() < 1e-3,
+        _ => a == b,
+    };
+    let (one, other) = (words(one), words(other));
+    one.len() == other.len() && one.into_iter().zip(other).all(is_near)
+}
+
+/// The page at some moments of its animations. After the first one, boxes only move. They have
+/// to look as if the page had been laid out again.
+#[test]
+fn boxes_move_without_a_new_layout() {
+    let keyframes = "@keyframes a{from{transform:translateX(-8px) scale(.5);opacity:0}\
+                                  to{transform:rotate(90deg);opacity:1}}\
+                     @keyframes b{from{background:#0000;box-shadow:none;border-color:red}\
+                                  to{background:#00f;box-shadow:0 0 8px 4px red;border-color:lime}}\
+                     @keyframes c{to{filter:blur(8px);background-position:64px 0}}";
+    let html = "<div class=a>one<b>two</b></div><div class=o><div class=b>three</div>\
+                <p class=c>four<div class='a i'>five</div></div><i class=b>six</i>";
+    let css = "div,p{width:80px;margin:8px} i{display:inline-block} .o{overflow:hidden;height:64px;width:64px;opacity:.5}\
+               .a{animation:a 1s linear infinite} .b{animation:b 1s linear infinite;\
+               border:2px solid} .c{animation:c 1s linear infinite;\
+               background:linear-gradient(red,blue) 0 0/16px 16px} .i{position:absolute;top:8px}";
+    let doc = fang_html::parse(html);
+    let sheets = [Stylesheet::parse(&format!("{keyframes} {css}"), VIEW)];
+    let mut styles = fang_css::compute(&doc, &sheets, VIEW);
+    let (fonts, mut line) = (Fonts::new(), fang_css::Timeline::default());
+    line.update(&doc, None, &mut styles, 0.0);
+    let mut moved = layout(&doc, &styles, &fonts, VIEW);
+    for time in [0.0, 0.25, 0.5, 0.75, 1.25] {
+        let changed = line.advance(&doc, &mut styles, time);
+        assert!(!changed.layout);
+        let style = |tag| {
+            let mut all = doc.ids().map(|id| styles.get(id));
+            all.find(|style| changed.tags.contains(&tag) && style.moving.tag == tag)
+        };
+        let areas = moved.move_boxes(&style, &NoImages, &fonts, VIEW);
+        assert_eq!(areas.is_empty(), time == 0.0);
+        let new = layout(&doc, &styles, &fonts, VIEW);
+        assert!(is_near(&moved.items, &new.items), "{time}");
+        // The place of each one is known in advance.
+        let places = moved.movers(line.poses(&styles));
+        assert_eq!(places.len(), 5);
+        assert!(places.values().all(|place| !place.is_empty()));
+    }
+}

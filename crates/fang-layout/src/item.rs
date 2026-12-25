@@ -121,6 +121,18 @@ pub struct Group {
     /// Only this part of the result is visible.
     pub clip: Option<Rect>,
     pub effect: Effect,
+    /// The box, if it moves.
+    pub mover: Option<Mover>,
+}
+
+/// A box that changes little by little.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mover {
+    /// That of [`fang_css::Moving`].
+    pub tag: u16,
+    /// Its place without `transform`, and the width that its padding refers to.
+    pub rect: Rect,
+    pub width: f32,
 }
 
 impl Group {
@@ -130,12 +142,14 @@ impl Group {
             bounds: Rect::default(),
             clip: None,
             effect,
+            mover: None,
         }
     }
 
     /// Where the result can paint.
     pub fn outside(&self) -> Rect {
         let rect = match &self.effect {
+            Effect::None => self.bounds,
             Effect::Round(area) => self.bounds.intersect(&area.rect),
             Effect::Mix {
                 matrix, filters, ..
@@ -157,6 +171,8 @@ impl Group {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    /// What lies behind a box that moves. It is only kept together.
+    None,
     /// Round corners cut everything inside.
     Round(Rounded),
     Mix {
@@ -325,7 +341,11 @@ impl Item {
                 if let Some(clip) = &mut group.clip {
                     clip.shift(dx, dy);
                 }
+                if let Some(mover) = &mut group.mover {
+                    mover.rect.shift(dx, dy);
+                }
                 match &mut group.effect {
+                    Effect::None => {}
                     Effect::Round(area) => area.rect.shift(dx, dy),
                     Effect::Mix { matrix, masks, .. } => {
                         if let Some(matrix) = matrix {

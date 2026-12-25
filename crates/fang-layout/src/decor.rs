@@ -2,7 +2,7 @@
 //! groups of items that are changed together.
 
 use crate::flow::{Flow, across, along, fade, sides};
-use crate::{Effect, Group, Item, Matrix, Paint, Rect, Rounded, Shape, Tile};
+use crate::{Effect, Group, Images, Item, Matrix, Mover, Paint, Rect, Rounded, Shape, Tile};
 use fang_css::{
     BoxArea, Color, Edges, Filter, Fit, Layer, LayerSize, LineKind, Overflow, Picture, Repeat,
     Size, Step, Style,
@@ -11,18 +11,25 @@ use std::sync::Arc;
 
 /// Whether a box is painted as one group, and whether round corners cut its content.
 pub(crate) fn groups(style: &Style) -> (bool, bool) {
-    if !style.is_decorated() || !style.display.is_box() {
+    let moves = style.moving.whole;
+    if !style.is_decorated() && !moves || !style.display.is_box() {
         return (false, false);
     }
     let decor = style.decor();
-    let mixed =
-        decor.opacity < 1.0 || !decor.filters.is_empty() || !decor.masks.is_empty() || turns(style);
+    let mixed = moves
+        || decor.opacity < 1.0
+        || !decor.filters.is_empty()
+        || !decor.masks.is_empty()
+        || turns(style);
     let is_round = !decor.radius.iter().all(|corner| is_sharp(*corner));
     (mixed, is_round && style.overflow != Overflow::Visible)
 }
 
 /// Whether `transform` does more than moving the box.
 fn turns(style: &Style) -> bool {
+    if style.moving.turns {
+        return true;
+    }
     let mut steps = style.decor().transform.iter();
     steps.any(|step| step.matrix().is_some())
 }
@@ -31,6 +38,7 @@ fn turns(style: &Style) -> bool {
 pub(crate) fn holds_absolute(style: &Style) -> bool {
     let decor = style.decor();
     style.is_positioned()
+        || style.moving.turns
         || style.display.is_box() && (!decor.transform.is_empty() || !decor.filters.is_empty())
 }
 
@@ -75,7 +83,7 @@ fn layers(style: &Style) -> impl DoubleEndedIterator<Item = &Layer> {
 
 /// Number of items before the content of a box: the start of groups, background and borders.
 pub(crate) fn fill_count(style: &Style) -> usize {
-    let groups = close_count(style);
+    let groups = close_count(style) + 2 * usize::from(style.moving.back);
     if style.hidden {
         return groups;
     }
@@ -175,8 +183,8 @@ pub(crate) fn matrix(style: &Style, rect: Rect) -> Option<Matrix> {
     }
     let decor = style.decor();
     let origin = (
-        rect.x + decor.origin.0.resolve(rect.width).unwrap_or(0.0),
-        rect.y + decor.origin.1.resolve(rect.height).unwrap_or(0.0),
+        rect.x + (decor.origin.0.resolve(rect.width)).unwrap_or(rect.width / 2.0),
+        rect.y + (decor.origin.1.resolve(rect.height)).unwrap_or(rect.height / 2.0),
     );
     let mut matrix = Matrix::moving(origin.0, origin.1);
     for step in &decor.transform {
@@ -324,10 +332,19 @@ impl<'a> Flow<'a> {
         let mut out = Vec::with_capacity(count);
         let (mixed, round) = groups(style);
         if mixed {
-            out.push(self.mix(style, rect));
+            out.push(Item::Open(self.look().mix(style, rect).into()));
+        }
+        let moves = style.moving.back;
+        if moves {
+            let mut group = Group::new(Effect::None);
+            group.mover = self.look().mover(style, rect);
+            out.push(Item::Open(Box::new(group)));
         }
         if !style.hidden {
-            self.box_items(style, rect, &mut out);
+            self.look().box_items(style, rect, &mut out);
+        }
+        if moves {
+            out.push(Item::Close);
         }
         if round {
             let inner = rounded(style, rect).shrink(style.border);
@@ -339,7 +356,52 @@ impl<'a> Flow<'a> {
         }
     }
 
-    fn mix(&self, style: &Style, rect: Rect) -> Item {
+    fn look(&self) -> Look<'_> {
+        Look {
+            images: self.images,
+            window: self.window,
+            width: self.cx.width,
+        }
+    }
+
+    /// The pictures behind the whole page. Their place refers to the outermost box.
+    pub fn canvas_items(&self, style: &Style, rect: Rect, root: Rect) -> Vec<Item> {
+        let whole = Rounded {
+            rect,
+            radii: [(0.0, 0.0); 4],
+        };
+        let layers = layers(style).rev().map(|layer| {
+            let (_, tile) = self.look().layer(layer, self.blank(), root);
+            Item::Shape(Box::new(Shape {
+                clip: rect,
+                paint: Paint::Picture {
+                    area: whole,
+                    tile,
+                    opacity: 1.0,
+                },
+            }))
+        });
+        layers.collect()
+    }
+}
+
+/// What the look of a box depends on, apart from its style and place.
+#[derive(Clone, Copy)]
+pub(crate) struct Look<'a> {
+    pub images: &'a dyn Images,
+    pub window: Rect,
+    /// What the padding refers to.
+    pub width: f32,
+}
+
+impl Look<'_> {
+    fn mover(&self, style: &Style, rect: Rect) -> Option<Mover> {
+        let (tag, width) = (style.moving.tag, self.width);
+        (tag > 0).then_some(Mover { tag, rect, width })
+    }
+
+    /// The group around a box that is changed as a whole.
+    pub fn mix(&self, style: &Style, rect: Rect) -> Group {
         let decor = style.decor();
         let matrix = matrix(style, rect);
         let mut opacity = decor.opacity;
@@ -350,12 +412,16 @@ impl<'a> Flow<'a> {
         let masks = decor.masks.iter();
         let masks = masks.map(|layer| self.layer(layer, style, rect)).collect();
         let filters: Arc<[Filter]> = decor.filters.as_slice().into();
-        Item::Open(Box::new(Group::new(Effect::Mix {
+        let mut group = Group::new(Effect::Mix {
             opacity,
             matrix,
             filters,
             masks,
-        })))
+        });
+        if style.moving.whole {
+            group.mover = self.mover(style, rect);
+        }
+        group
     }
 
     /// A picture behind a box, or a mask over it.
@@ -364,7 +430,7 @@ impl<'a> Flow<'a> {
         let area = |area: BoxArea| match area {
             BoxArea::Border | BoxArea::Text => outer,
             BoxArea::Padding => outer.shrink(style.border),
-            BoxArea::Content => outer.shrink(sides(style, self.cx.width)),
+            BoxArea::Content => outer.shrink(sides(style, self.width)),
         };
         let natural = match &layer.picture {
             Picture::Url(url) => self.images.background(url),
@@ -378,7 +444,8 @@ impl<'a> Flow<'a> {
         (area(layer.clip), tile(layer, origin, natural))
     }
 
-    fn box_items(&self, style: &Style, rect: Rect, out: &mut Vec<Item>) {
+    /// The items behind the content of a box.
+    pub fn box_items(&self, style: &Style, rect: Rect, out: &mut Vec<Item>) {
         let fill = |rect, color| Item::Fill {
             rect,
             color: fade(color, style.opacity),
@@ -417,7 +484,7 @@ impl<'a> Flow<'a> {
         if style.is_decorated() && style.background.a > 0 && decor.color_clip != BoxArea::Text {
             let area = match decor.color_clip {
                 BoxArea::Padding => area.shrink(style.border),
-                BoxArea::Content => area.shrink(sides(style, self.cx.width)),
+                BoxArea::Content => area.shrink(sides(style, self.width)),
                 _ => area,
             };
             out.push(if area.is_round() {
@@ -460,26 +527,6 @@ impl<'a> Flow<'a> {
             };
             out.push(shape(rect, paint));
         }
-    }
-
-    /// The pictures behind the whole page. Their place refers to the outermost box.
-    pub fn canvas_items(&self, style: &Style, rect: Rect, root: Rect) -> Vec<Item> {
-        let whole = Rounded {
-            rect,
-            radii: [(0.0, 0.0); 4],
-        };
-        let layers = layers(style).rev().map(|layer| {
-            let (_, tile) = self.layer(layer, self.blank(), root);
-            Item::Shape(Box::new(Shape {
-                clip: rect,
-                paint: Paint::Picture {
-                    area: whole,
-                    tile,
-                    opacity: 1.0,
-                },
-            }))
-        });
-        layers.collect()
     }
 }
 

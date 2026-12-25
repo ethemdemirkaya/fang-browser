@@ -83,6 +83,22 @@ pub fn paint(
     scale: f32,
     canvas: &mut Canvas,
 ) {
+    let first = first_row(scroll, scale);
+    paint_part(page, fonts, pictures, scale, (0.0, first), first, canvas);
+}
+
+/// Paints the part of `page` that has its left upper corner here, in device pixels from that of
+/// the page. `window` is the first row that can be seen. All parts have the same pixels as the
+/// whole picture.
+pub fn paint_part(
+    page: &Page,
+    fonts: &Fonts,
+    pictures: &dyn Pictures,
+    scale: f32,
+    corner: (f32, f32),
+    window: f32,
+    canvas: &mut Canvas,
+) {
     canvas.pixels.fill(0x00ff_ffff);
     canvas.fill(
         Rect {
@@ -96,8 +112,8 @@ pub fn paint(
     let view = View {
         scale,
         shift: (0.0, 0.0),
-        corner: (0.0, first_row(scroll, scale)),
-        window: first_row(scroll, scale),
+        corner,
+        window,
     };
     Painter::new(fonts, pictures, canvas).items(&page.items, view, canvas, 0);
 }
@@ -349,8 +365,8 @@ impl Canvas<'_> {
             return;
         }
         // Casts from float to integer clamp, so huge and negative values are fine.
-        let left = (rect.x.round() as usize).min(self.width);
-        let right = ((rect.x + rect.width).round() as usize).min(self.width);
+        let left = (nearest(rect.x) as usize).min(self.width);
+        let right = (nearest(rect.x + rect.width) as usize).min(self.width);
         let top = (nearest(rect.y) as usize).min(self.height);
         let mut bottom = (nearest(rect.y + rect.height) as usize).min(self.height);
         // Thin lines must not disappear.

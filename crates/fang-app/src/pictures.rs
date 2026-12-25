@@ -178,7 +178,7 @@ impl Pictures {
                 },
                 Item::Open(group) => match &group.effect {
                     Effect::Mix { masks, .. } => &mut masks.iter().map(|(_, tile)| tile),
-                    Effect::Round(_) => continue,
+                    Effect::Round(_) | Effect::None => continue,
                 },
                 _ => continue,
             };
