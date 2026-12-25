@@ -5,7 +5,7 @@
 use crate::dom::{self, is_named};
 use crate::host::random;
 use crate::world::{doc, node_arg, node_of, page, text_arg, touch, world};
-use crate::{Touch, act, document, timers};
+use crate::{Touch, act, document, net, timers};
 use fang_dom::NodeId;
 use fang_forms::Kind;
 use fang_js::{Args, NativeFn, ObjId, Res, Value, Vm};
@@ -18,6 +18,9 @@ pub(crate) enum File {
     Ranges,
     Sheets,
     Watch,
+    Blob,
+    Stream,
+    Net,
 }
 
 /// The files, and what they add to the window.
@@ -40,10 +43,29 @@ const FILES: &[(File, &str, &str, &[&str])] = &[
         "IntersectionObserver", "IntersectionObserverEntry", "ResizeObserver",
         "ResizeObserverEntry",
     ]),
+    (File::Blob, "fang:blob", include_str!("js/blob.js"), &[
+        "Blob", "File", "FileList", "FileReader",
+    ]),
+    (File::Stream, "fang:stream", include_str!("js/stream.js"), &[
+        "ReadableStream", "WritableStream", "TransformStream", "TextDecoderStream",
+        "TextEncoderStream",
+    ]),
+    (File::Net, "fang:net", include_str!("js/net.js"), &[
+        "Headers", "Request", "Response", "fetch", "XMLHttpRequest", "XMLHttpRequestEventTarget",
+        "XMLHttpRequestUpload", "EventSource",
+    ]),
 ];
 
 /// Functions for these files only.
 const NATIVES: &[(&str, NativeFn)] = &[
+    // What another file gives out.
+    ("use", |vm, a| {
+        let name = text_arg(vm, a, 0)?;
+        match FILES.iter().position(|(_, own, ..)| *own == name) {
+            Some(n) => read(vm, n).map(Value::obj),
+            None => vm.type_error("there is no such file"),
+        }
+    }),
     ("url", |vm, a| {
         let (text, base) = (text_arg(vm, a, 0)?, vm.arg(a, 1));
         let url = if base.is_undefined() {
@@ -175,7 +197,7 @@ fn read(vm: &mut Vm, n: usize) -> Res<ObjId> {
         return Ok(found);
     }
     let natives = vm.object();
-    for (name, f) in NATIVES {
+    for (name, f) in NATIVES.iter().chain(net::NATIVES) {
         let f = vm.closure(name, 0, *f, Vec::new());
         vm.put_name(natives, name, Value::obj(f))?;
     }
@@ -218,6 +240,8 @@ fn form_entries(vm: &mut Vm, a: &Args) -> Res<Value> {
     let page = page(vm);
     let (doc, controls) = (page.doc(), page.controls());
     let mut found: Vec<(String, String)> = Vec::new();
+    // The place in the list, and the field with the files.
+    let mut files = Vec::new();
     for id in fang_forms::members(doc, form) {
         let Some(element) = doc.element(id) else {
             continue;
@@ -243,7 +267,10 @@ fn form_entries(vm: &mut Vm, a: &Args) -> Res<Value> {
                     }
                 }
             }
-            Kind::File => {}
+            Kind::File => {
+                files.push((2 * found.len() + 1, id));
+                found.push((name, String::new()));
+            }
             kind if kind.is_button() => {
                 if button == Some(id) {
                     found.push((name, written("")));
@@ -254,8 +281,24 @@ fn form_entries(vm: &mut Vm, a: &Args) -> Res<Value> {
         }
     }
     let texts = found.into_iter().flat_map(|(name, value)| [name, value]);
-    let texts: Vec<_> = texts.map(|text| vm.string(&text)).collect();
+    let mut texts: Vec<_> = texts.map(|text| vm.string(&text)).collect();
+    for (at, id) in files {
+        texts[at] = chosen_files(vm, id)?;
+    }
     Ok(Value::obj(vm.array(texts)))
+}
+
+/// The files of a field as a `FileList`.
+pub(crate) fn chosen_files(vm: &mut Vm, id: NodeId) -> Res<Value> {
+    let files = page(vm).controls().files(id).to_vec();
+    let mut flat = Vec::new();
+    for file in files {
+        flat.push(Value::num(file.number.into()));
+        flat.push(vm.string(&file.name));
+        flat.push(Value::num(file.size as f64));
+    }
+    let flat = Value::obj(vm.array(flat));
+    call(vm, File::Blob, "chosen", &[flat])
 }
 
 /// The rules of a `<style>` element as texts.

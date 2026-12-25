@@ -12,6 +12,7 @@
 //! `compile`.
 
 mod app;
+mod asks;
 mod backdrop;
 mod compile;
 mod content;

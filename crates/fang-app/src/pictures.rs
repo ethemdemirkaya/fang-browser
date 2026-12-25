@@ -186,7 +186,7 @@ impl Pictures {
                 if let Picture::Url(address) = &tile.picture
                     && tile.rect.is_empty()
                     && let Some(url) = self.address(address)
-                    && matches!(url.scheme(), "http" | "https")
+                    && matches!(url.scheme(), "http" | "https" | "blob")
                     && self.asked.insert(url.clone())
                 {
                     wanted.push(url);
@@ -375,7 +375,7 @@ fn address(doc: &Document, base: &Url, id: NodeId) -> Option<Url> {
         .or_else(|| first("srcset"));
     let address = address.filter(|address| address.len() <= MAX_DATA_URL)?;
     let url = base.join(address).ok()?;
-    matches!(url.scheme(), "http" | "https" | "data").then_some(url)
+    matches!(url.scheme(), "http" | "https" | "data" | "blob").then_some(url)
 }
 
 impl Images for Pictures {

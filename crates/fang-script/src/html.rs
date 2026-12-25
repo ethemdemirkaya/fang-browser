@@ -1028,19 +1028,7 @@ pub(crate) const INPUT: &[Member] = &[
         if kind(doc(vm), id) != Some(Kind::File) {
             return Ok(Value::NULL);
         }
-        // Only their names, until files can be read.
-        let files: Vec<_> = page(vm).controls().files(id).to_vec();
-        let mut list = Vec::new();
-        for file in files {
-            let object = vm.object();
-            let name = vm.string(&file.name);
-            vm.put_name(object, "name", name)?;
-            vm.put_name(object, "size", Value::num(file.size as f64))?;
-            let kind = vm.string("");
-            vm.put_name(object, "type", kind)?;
-            list.push(Value::obj(object));
-        }
-        Ok(Value::obj(vm.array(list)))
+        crate::bits::chosen_files(vm, id)
     }),
     method("stepUp", 0, step),
     method("stepDown", 0, step),

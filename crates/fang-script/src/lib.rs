@@ -14,6 +14,7 @@ mod host;
 mod html;
 mod lists;
 mod loading;
+mod net;
 mod node;
 mod observe;
 mod run;
@@ -27,11 +28,13 @@ mod world;
 
 pub use bits::percent_decoded;
 pub use loading::Wish;
+pub use net::Blobs;
 pub use run::{Press, Scripts, Stroke};
 
 use fang_css::States;
 use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
+use fang_sandbox::web::{Ask, Head};
 use std::any::Any;
 use std::collections::HashMap;
 use url::Url;
@@ -129,6 +132,22 @@ pub trait Page: Any {
 
     /// Asks for a file. The answer goes to [`Scripts::file`].
     fn load(&mut self, number: u32, wish: Wish, url: Url);
+    /// Sends a request. The answer goes to [`Scripts::news`], with the same number.
+    fn fetch(&mut self, number: u32, ask: Ask);
+    /// Sends a request and waits for the whole answer, but not for long.
+    fn fetch_now(&mut self, number: u32, ask: Ask) -> Option<(Head, Vec<u8>)>;
+    /// Reads a file that the person chose. The answer comes like that of [`Page::fetch`].
+    fn read_file(&mut self, number: u32, file: u32, start: u64, length: u64);
+    /// Nobody waits for the answer with this number any more.
+    fn abort(&mut self, number: u32);
+    /// What a `data:` or `blob:` address holds, with its type.
+    fn inside(&self, url: &str) -> Option<(Vec<u8>, String)>;
+    fn blobs(&mut self) -> &mut Blobs;
+    /// Bytes as text, and whether all of them were valid. `kind` can name the encoding, as in
+    /// `Content-Type`. If it starts with `raw`, a byte order mark stays.
+    fn decode(&self, bytes: &[u8], kind: &str) -> (String, bool);
+    /// The real name of an encoding.
+    fn encoding(&self, label: &str) -> Option<String>;
     /// Whether style sheets are on the way that scripts have to wait for.
     fn waits_for_styles(&self) -> bool;
     /// Whether anything is on the way that belongs to the page.

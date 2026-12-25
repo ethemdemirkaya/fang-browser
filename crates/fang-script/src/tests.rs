@@ -1,9 +1,10 @@
 use crate::loading::Wish;
 use crate::world::{doc, world};
-use crate::{Look, Page, Press, Rect, Rules, Scripts, Stroke, Touch};
+use crate::{Blobs, Look, Page, Press, Rect, Rules, Scripts, Stroke, Touch};
 use fang_css::{State, States};
 use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
+use fang_sandbox::web::{Ask, Credentials, Head, Mode, News, Part, Shape};
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,6 +23,9 @@ struct Seen {
     touched: Vec<Touch>,
     arrived: Vec<(NodeId, bool)>,
     waits_for_styles: bool,
+    asked: Vec<(u32, Ask)>,
+    read: Vec<(u32, u32, u64, u64)>,
+    aborted: Vec<u32>,
 }
 
 struct TestPage {
@@ -29,6 +33,7 @@ struct TestPage {
     doc: Document,
     controls: Controls,
     rules: Rules,
+    blobs: Blobs,
     focus: Option<NodeId>,
     look: Look,
     seen: Rc<RefCell<Seen>>,
@@ -156,6 +161,41 @@ impl Page for TestPage {
             .loads
             .push((number, wish, url.into()));
     }
+    fn fetch(&mut self, number: u32, ask: Ask) {
+        self.seen.borrow_mut().asked.push((number, ask));
+    }
+    fn fetch_now(&mut self, _: u32, ask: Ask) -> Option<(Head, Vec<u8>)> {
+        let head = Head {
+            status: 200,
+            url: ask.url,
+            ..Head::default()
+        };
+        Some((head, b"now".into()))
+    }
+    fn read_file(&mut self, number: u32, file: u32, start: u64, length: u64) {
+        self.seen
+            .borrow_mut()
+            .read
+            .push((number, file, start, length));
+    }
+    fn abort(&mut self, number: u32) {
+        self.seen.borrow_mut().aborted.push(number);
+    }
+    fn inside(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        let plain = url.strip_prefix("data:,");
+        let plain = plain.map(|text| (text.as_bytes().to_vec(), "text/plain".into()));
+        plain.or_else(|| self.blobs.get(url).cloned())
+    }
+    fn blobs(&mut self) -> &mut Blobs {
+        &mut self.blobs
+    }
+    fn decode(&self, bytes: &[u8], _: &str) -> (String, bool) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        (text, std::str::from_utf8(bytes).is_ok())
+    }
+    fn encoding(&self, label: &str) -> Option<String> {
+        (label != "x").then(|| "utf-8".into())
+    }
     fn waits_for_styles(&self) -> bool {
         self.seen.borrow().waits_for_styles
     }
@@ -184,6 +224,7 @@ impl Browser {
             doc: Document::new(),
             controls: Controls::default(),
             rules: Rules::new(),
+            blobs: Blobs::new(),
             focus: None,
             look: Look {
                 width: 800.0,
@@ -612,10 +653,6 @@ fn documents_tell_about_themselves() {
                 "800x6001",
             ),
             ("new URL('a?b=c', location).searchParams.get('b')", "c"),
-            (
-                "typeof fetch + typeof XMLHttpRequest + typeof localStorage",
-                "undefinedundefinedundefined",
-            ),
         ],
     );
 }
@@ -939,4 +976,214 @@ fn hostile_pages_have_limits() {
         try { for (;;) { let c = document.createElement('div'); c.append(d); d = c; n++; if (n > 1e5) break } } catch (e) {}
         document.body.append(d); d.outerHTML.length > 0 && d.textContent.length";
     assert_eq!(browser.eval(text), "0");
+}
+
+/// The answer that a site gives: status, type and pieces of the body.
+fn reply(browser: &mut Browser, status: u16, kind: &str, pieces: &[&[u8]]) -> Ask {
+    let (number, ask) = browser.seen.borrow_mut().asked.remove(0);
+    let head = Head {
+        status,
+        url: ask.url.clone(),
+        headers: vec![("Content-Type".into(), kind.into())],
+        shape: Shape::Basic,
+    };
+    browser.scripts.news(number, News::Head(head));
+    for piece in pieces {
+        let piece = News::Piece(piece.to_vec());
+        browser.scripts.news(number, piece);
+        browser.work();
+    }
+    browser.scripts.news(number, News::End(Ok(())));
+    browser.work();
+    ask
+}
+
+#[test]
+fn scripts_can_fetch() {
+    let mut browser = Browser::open("");
+    let start = "fetch('../a?b#c', { method: 'post', body: new URLSearchParams({ x: 'ı' }), \
+        credentials: 'include', headers: { 'X-A': ' b ' } }).then(async r => { \
+        console.log(r.status, r.ok, r.type, r.url, r.headers.get('content-TYPE'), r.bodyUsed); \
+        console.log((await r.clone().json()).a, await r.text(), r.bodyUsed); \
+        await r.text().catch(e => console.log(e.name)); })";
+    browser.eval(start);
+    let ask = reply(
+        &mut browser,
+        404,
+        "a/b",
+        &[b"{\"a\"", b":\"\xc4", b"\xb1\"}"],
+    );
+    assert_eq!(ask.method, "POST");
+    assert_eq!(ask.url, "https://example.com/a?b#c");
+    assert_eq!(ask.body, [Part::Bytes(b"x=%C4%B1".to_vec())]);
+    assert_eq!(
+        (ask.mode, ask.credentials),
+        (Mode::Cors, Credentials::Include)
+    );
+    let kind = "application/x-www-form-urlencoded;charset=UTF-8";
+    let headers = [("x-a", "b"), ("content-type", kind)];
+    assert_eq!(
+        ask.headers,
+        headers.map(|(a, b)| (a.to_owned(), b.to_owned()))
+    );
+    assert_eq!(
+        browser.log(),
+        "404 false basic https://example.com/a?b a/b false|ı {\"a\":\"ı\"} true|TypeError"
+    );
+    // A failed request, and one that nobody wants any more.
+    browser.eval(
+        "fetch('/x').catch(e => console.log(e.name, e.message)); var stop = new AbortController(); \
+         fetch('/y', { signal: stop.signal }).catch(e => console.log(e.name)); stop.abort()",
+    );
+    let (number, _) = browser.seen.borrow().asked[0].clone();
+    browser
+        .scripts
+        .news(number, News::End(Err("no way".into())));
+    browser.work();
+    assert_eq!(
+        browser.log(),
+        "AbortError|fetch GET https://example.com/x failed: no way|TypeError Failed to fetch"
+    );
+    assert_eq!(browser.seen.borrow().aborted, [number + 1]);
+    assert_eq!(browser.scripts.requests(), 0);
+}
+
+#[test]
+fn bodies_can_be_read_in_parts() {
+    let mut browser = Browser::open("");
+    browser.eval(
+        "fetch('/a').then(async r => { const reader = r.body.pipeThrough(new TextDecoderStream()) \
+         .getReader(); for (;;) { const { done, value } = await reader.read(); if (done) break; \
+         console.log(value); } console.log('end'); }); \
+         fetch('/b').then(async r => { for await (const part of r.body) console.log(part.length); })",
+    );
+    reply(&mut browser, 200, "", &[b"a\xc4", b"\xb1b"]);
+    assert_eq!(browser.log(), "a|ıb|end");
+    reply(&mut browser, 200, "", &[b"abc", b"d"]);
+    assert_eq!(browser.log(), "3|1");
+}
+
+#[test]
+fn requests_and_answers_are_objects() {
+    check(
+        "<form><input name=a value=1><input type=file name=f></form>",
+        &[
+            (
+                "var h = new Headers([['B', '1'], ['a', '2']]); h.append('b', '3'); [...h].join(';')",
+                "a,2;b,1, 3",
+            ),
+            (
+                "try { h.set('a b', 'c') } catch (e) { e.name }",
+                "TypeError",
+            ),
+            (
+                "var r = new Request('/x', { method: 'put', body: 'a' }); \
+                 [r.method, r.url, r.headers.get('content-type'), r.mode, r.redirect].join()",
+                "PUT,https://example.com/x,text/plain;charset=UTF-8,cors,follow",
+            ),
+            ("new Request(r).method + r.bodyUsed", "PUTtrue"),
+            (
+                "try { new Request('/x', { body: '' }) } catch (e) { e.name }",
+                "TypeError",
+            ),
+            (
+                "var a = new Response('x', { status: 201, headers: { q: 1 } }); \
+                 a.status + a.type + a.headers.get('q') + a.headers.get('none')",
+                "201default1null",
+            ),
+            (
+                "Response.json({ a: 1 }).headers.get('content-type')",
+                "application/json",
+            ),
+            ("Response.error().type + Response.error().status", "error0"),
+            (
+                "var b = new Blob(['aı', new Uint8Array([1, 2]), new Blob(['c'])], { type: 'A/B' }); \
+                 b.size + b.type + b.slice(1, 3).size + (b instanceof Blob)",
+                "6a/b2true",
+            ),
+            (
+                "var f = new File([b], 'n', { lastModified: 5 }); f.name + f.size + f.lastModified",
+                "n65",
+            ),
+            (
+                "var d = new FormData(document.forms[0]); d.append('b', b, 'x.png'); \
+                 [...d].map(([n, v]) => n + ':' + (v.name ?? v)).join()",
+                "a:1,f:,b:x.png",
+            ),
+            ("document.forms[0].elements.f.files.length", "0"),
+        ],
+    );
+    let mut browser = Browser::open("");
+    browser.eval(
+        "var d = new FormData(); d.append('a\"', 'x\\ny'); d.append('f', new Blob(['z'], { type: 'q/r' }));\
+         new Response(d).formData().then(d => console.log(d.get('a%22'), d.get('f').name, \
+         d.get('f').type, d.get('f').size));\
+         const r = new FileReader(); r.onload = () => console.log(r.result, r.readyState);\
+         r.onloadend = () => console.log('end'); r.readAsDataURL(new Blob(['ab'], { type: 'a/b' }));\
+         const url = URL.createObjectURL(new Blob(['in'], { type: 'x/y' }));\
+         fetch(url).then(async r => console.log(r.headers.get('content-type'), await r.text()));\
+         fetch('data:,hey').then(r => r.arrayBuffer()).then(b => console.log(b.byteLength))",
+    );
+    browser.work();
+    let log = browser.log();
+    for part in [
+        "x\r\ny blob q/r 1",
+        "data:a/b;base64,YWI= 2|end",
+        "x/y in",
+        "|3",
+    ] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+}
+
+#[test]
+fn old_requests_work() {
+    let mut browser = Browser::open("");
+    browser.eval(
+        "var x = new XMLHttpRequest(); const say = e => console.log(e.type, x.readyState, e.loaded ?? '');\
+         for (const n of ['readystatechange', 'loadstart', 'progress', 'load', 'loadend', 'error', 'abort', \
+         'timeout']) x['on' + n] = say; x.open('GET', '/a'); x.setRequestHeader('X-B', '1'); \
+         x.responseType = 'json'; x.send()",
+    );
+    let ask = reply(&mut browser, 200, "application/json", &[b"[1,", b"2]"]);
+    assert_eq!(ask.credentials, Credentials::SameOrigin);
+    assert_eq!(ask.headers[0], ("x-b".into(), "1".into()));
+    assert_eq!(
+        browser.log(),
+        "readystatechange 1 |loadstart 1 0|readystatechange 2 |readystatechange 3 |progress 3 3|\
+         readystatechange 3 |progress 3 5|readystatechange 4 |load 4 5|loadend 4 5"
+    );
+    let result = "x.response.length + x.status + x.getResponseHeader('Content-Type') \
+        + x.getAllResponseHeaders() + x.responseURL";
+    assert_eq!(
+        browser.eval(result),
+        "202application/jsoncontent-type: application/json\r\nhttps://example.com/a"
+    );
+    assert_eq!(
+        browser.eval("x.open('GET', '/a'); x.send(); x.abort(); x.readyState"),
+        "0"
+    );
+    assert!(browser.log().ends_with("|abort 4 0|loadend 4 0"));
+    browser.eval("x.open('GET', '/a'); x.timeout = 20; x.send()");
+    browser.work();
+    assert!(browser.log().ends_with("|timeout 4 0|loadend 4 0"));
+    let now =
+        "x = new XMLHttpRequest(); x.open('GET', '/b', false); x.send(); x.responseText + x.status";
+    assert_eq!(browser.eval(now), "now200");
+}
+
+#[test]
+fn servers_can_send_events() {
+    let mut browser = Browser::open("");
+    browser.eval(
+        "var s = new EventSource('/s'); s.onmessage = e => console.log(e.data, e.lastEventId); \
+         s.addEventListener('x', e => console.log('x', e.data)); s.onerror = () => s.close()",
+    );
+    let text: [&[u8]; 2] = [
+        b"id: 4\ndata: a\ndata:b\n\neve",
+        b"nt: x\r\ndata: c\r\n\r\n",
+    ];
+    reply(&mut browser, 200, "text/event-stream", &text);
+    assert_eq!(browser.log(), "a\nb 4|x c");
+    assert_eq!(browser.eval("s.readyState"), "2");
 }

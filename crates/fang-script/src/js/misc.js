@@ -198,11 +198,7 @@ function postMessage(data, options) {
 
 class TextEncoder {
     get encoding() { return "utf-8"; }
-    encode(text = "") {
-        text = String(text);
-        const out = new Uint8Array(text.length * 3);
-        return out.slice(0, this.encodeInto(text, out).written);
-    }
+    encode(text = "") { return new Uint8Array(fang.encode(String(text))); }
     encodeInto(text, out) {
         text = String(text);
         let read = 0, at = 0;
@@ -224,14 +220,12 @@ class TextEncoder {
     }
 }
 class TextDecoder {
-    #kind; #fatal; #keep; #rest = [];
+    #kind; #fatal; #keep; #rest = []; #first = true;
     constructor(label = "utf-8", options = {}) {
-        label = String(label).trim().toLowerCase();
-        this.#kind = { "utf-8": "utf-8", utf8: "utf-8", "utf-16le": "utf-16le",
-            "utf-16": "utf-16le", ascii: "windows-1252", "us-ascii": "windows-1252",
-            latin1: "windows-1252", "iso-8859-1": "windows-1252",
-            "windows-1252": "windows-1252" }[label];
-        if (!this.#kind) throw new RangeError("The encoding '" + label + "' is not supported");
+        this.#kind = fang.encoding(String(label).trim());
+        if (this.#kind === null) {
+            throw new RangeError("The encoding '" + label + "' is not supported");
+        }
         this.#fatal = Boolean(options?.fatal);
         this.#keep = Boolean(options?.ignoreBOM);
     }
@@ -244,60 +238,29 @@ class TextDecoder {
             : ArrayBuffer.isView(input)
                 ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
                 : new Uint8Array(input);
-        if (this.#rest.length) {
-            const all = new Uint8Array(this.#rest.length + bytes.length);
-            all.set(this.#rest);
-            all.set(bytes, this.#rest.length);
-            bytes = all;
+        if (this.#rest.length) bytes = new Uint8Array(fang.join([new Uint8Array(this.#rest), bytes]));
+        // The start of a sign at the end waits for the rest.
+        let end = bytes.length;
+        if (more && this.#kind.startsWith("utf-16")) end -= end % 2;
+        if (more && this.#kind == "utf-8") {
+            for (let n = 1; n < 4 && n <= bytes.length; n++) {
+                const byte = bytes[bytes.length - n];
+                if (byte < 0x80) break;
+                if (byte < 0xC0) continue;
+                if (n < (byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4)) end -= n;
+                break;
+            }
+        }
+        this.#rest = Array.from(bytes.subarray(end));
+        const text = fang.text([bytes.subarray(0, end)], "raw;charset=" + this.#kind, this.#fatal);
+        if (text === null) {
             this.#rest = [];
+            this.#first = true;
+            throw new TypeError("The data is not valid");
         }
-        const parts = [];
-        let units = [];
-        const put = c => {
-            if (c > 0xFFFF) {
-                units.push(0xD800 + (c - 0x10000 >> 10), 0xDC00 + (c - 0x10000 & 0x3FF));
-            } else {
-                units.push(c);
-            }
-            if (units.length > 4000) { parts.push(String.fromCharCode(...units)); units = []; }
-        };
-        const wrong = () => {
-            if (this.#fatal) throw new TypeError("The data is not valid");
-            put(0xFFFD);
-        };
-        const length = bytes.length;
-        let at = 0;
-        if (this.#kind == "windows-1252") {
-            while (at < length) put(bytes[at++]);
-        } else if (this.#kind == "utf-16le") {
-            while (at + 1 < length) { units.push(bytes[at] | bytes[at + 1] << 8); at += 2; }
-            if (at < length) { if (more) this.#rest = [bytes[at]]; else wrong(); }
-        } else {
-            while (at < length) {
-                const first = bytes[at];
-                if (first < 0x80) { put(first); at++; continue; }
-                const size = first >= 0xC2 && first < 0xE0 ? 2 : first >= 0xE0 && first < 0xF0 ? 3
-                    : first >= 0xF0 && first < 0xF5 ? 4 : 0;
-                if (!size) { wrong(); at++; continue; }
-                let c = first & 0x7F >> size, n = 1;
-                for (; n < size && at + n < length; n++) {
-                    const next = bytes[at + n];
-                    const low = n > 1 ? 0x80 : { 0xE0: 0xA0, 0xF0: 0x90 }[first] ?? 0x80;
-                    const high = n > 1 ? 0xBF : { 0xED: 0x9F, 0xF4: 0x8F }[first] ?? 0xBF;
-                    if (next < low || next > high) break;
-                    c = c << 6 | next & 63;
-                }
-                if (n == size) { put(c); at += n; continue; }
-                if (at + n >= length && more) { this.#rest = Array.from(bytes.slice(at)); break; }
-                wrong();
-                at += n;
-            }
-        }
-        for (let n = 0; n < units.length; n += 4000) {
-            parts.push(String.fromCharCode(...units.slice(n, n + 4000)));
-        }
-        const text = parts.join("");
-        return !this.#keep && text[0] == "\uFEFF" ? text.slice(1) : text;
+        const first = this.#first;
+        this.#first = !more || first && !text;
+        return first && !this.#keep && text[0] == "\uFEFF" ? text.slice(1) : text;
     }
 }
 
@@ -432,7 +395,7 @@ const all = {
 all.ready = Promise.resolve(all);
 function fonts() { return all; }
 
-return { DOMException, AbortController, AbortSignal, MessageChannel, MessagePort, TextEncoder,
+return { handler, DOMException, AbortController, AbortSignal, MessageChannel, MessagePort, TextEncoder,
     TextDecoder, structuredClone, matchMedia, MediaQueryList, performance, CSS,
     requestIdleCallback, cancelIdleCallback, postMessage, fonts };
 })

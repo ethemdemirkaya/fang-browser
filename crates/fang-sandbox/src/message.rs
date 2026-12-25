@@ -5,12 +5,16 @@
 
 use crate::forms::{Input, MAX_SUBMISSION, Pick, Private, Status, Submission};
 use crate::target::{MAX_SAVE, Target, put, take};
+use crate::web::{
+    Ask, Change, MAX_AREA, MAX_ASK, News, Pairs, read_changes, read_pairs, write_changes,
+    write_pairs,
+};
 use crate::wire::{Broken, Reader, Result, Writer};
 use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -22,6 +26,8 @@ const MAX_KIND: usize = 1 << 10;
 /// The tags of the messages from a page that may be longer.
 const SUBMIT: u8 = 7;
 const COPY: u8 = 9;
+const FETCH: u8 = 19;
+const KEEP: u8 = 22;
 /// Text that is copied at once. A whole book fits.
 pub const MAX_COPY: usize = 16 << 20;
 /// Text to find in the page.
@@ -31,6 +37,8 @@ pub const MAX_FONT_NAME: usize = 256;
 /// What a script can write into `document.cookie` at once, and lines for developers.
 pub const MAX_COOKIE: usize = 8 << 10;
 pub const MAX_LOG: usize = 8 << 10;
+/// What a script can keep with a step of the history.
+pub const MAX_STATE: usize = 512 << 10;
 /// Larger windows than any screen are refused. This also limits the shared memory.
 pub const MAX_SIDE: u32 = 16_384;
 
@@ -128,6 +136,9 @@ pub enum ToPage {
         scripts: bool,
         /// Somebody reads [`FromPage::Log`].
         log: bool,
+        /// How many steps the history of the tab has, and what a script kept with this one.
+        steps: u32,
+        state: Option<String>,
     },
     /// The next piece of the document.
     Body(Vec<u8>),
@@ -164,6 +175,14 @@ pub enum ToPage {
     Cookies(String),
     /// The person does something with the page.
     Input(Input),
+    /// The next part of the answer to [`FromPage::Fetch`] with this number.
+    News(u32, News),
+    /// The answer to [`FromPage::Area`]. `None`: this page may keep nothing.
+    Area(Option<Pairs>),
+    /// Another page of the same origin changed `localStorage`. The address is that of the page.
+    Kept(Vec<Change>, String),
+    /// The person or a script went to another step of the history that has the same page.
+    Travel { url: String, state: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +270,38 @@ pub enum FromPage {
     Scroll(f32),
     /// A line for developers.
     Log(String),
+    /// A script asks for something. Answered with [`ToPage::News`] and the same number.
+    Fetch(u32, Ask),
+    /// Asks for a part of a file that the person chose on this page. Answered with
+    /// [`ToPage::News`] too.
+    Read {
+        id: u32,
+        file: u32,
+        start: u64,
+        length: u64,
+    },
+    /// The answer to this number is not wanted any more.
+    Abort(u32),
+    /// Asks for everything that the origin keeps, for this tab or for always. The page waits
+    /// for the answer.
+    Area {
+        always: bool,
+    },
+    /// Changes what the origin keeps.
+    Keep {
+        always: bool,
+        changes: Vec<Change>,
+    },
+    /// The page has another address now, without having been loaded again. It must be of the
+    /// same origin.
+    Step {
+        url: String,
+        state: Option<String>,
+        /// It takes the place of the current step.
+        replace: bool,
+    },
+    /// A script wants to go so many steps back or forward.
+    Go(i32),
 }
 
 impl Look {
@@ -320,6 +371,8 @@ impl ToPage {
                 from,
                 scripts,
                 log,
+                steps,
+                state,
             } => {
                 out.u8(0);
                 out.text(url);
@@ -328,6 +381,8 @@ impl ToPage {
                 out.text(from);
                 out.u8((*scripts).into());
                 out.u8((*log).into());
+                out.u32(*steps);
+                write_state(&mut out, state.as_deref());
             }
             Self::Body(bytes) => {
                 out.u8(5);
@@ -400,6 +455,28 @@ impl ToPage {
                 out.u8(9);
                 input.write(&mut out);
             }
+            Self::News(id, news) => {
+                out.u8(11);
+                out.u32(*id);
+                rest = news.write(&mut out);
+            }
+            Self::Area(pairs) => {
+                out.u8(12);
+                out.u8(pairs.is_some().into());
+                if let Some(pairs) = pairs {
+                    write_pairs(&mut out, pairs);
+                }
+            }
+            Self::Kept(changes, url) => {
+                out.u8(13);
+                write_changes(&mut out, changes);
+                out.text(url);
+            }
+            Self::Travel { url, state } => {
+                out.u8(14);
+                out.text(url);
+                write_state(&mut out, state.as_deref());
+            }
         }
         send(to, out, rest)
     }
@@ -418,6 +495,8 @@ impl ToPage {
                 from: from.text(MAX_URL)?,
                 scripts: from.bool()?,
                 log: from.bool()?,
+                steps: from.u32()?,
+                state: read_state(&mut from)?,
             },
             1 => Self::File {
                 id: from.u32()?,
@@ -471,11 +550,32 @@ impl ToPage {
                 let text = std::mem::take(&mut from.0).to_vec();
                 Self::Cookies(String::from_utf8(text).map_err(|_| Broken::Value)?)
             }
+            11 => Self::News(from.u32()?, News::read(&mut from)?),
+            12 => Self::Area(match from.bool()? {
+                true => Some(read_pairs(&mut from)?),
+                false => None,
+            }),
+            13 => Self::Kept(read_changes(&mut from)?, from.text(MAX_URL)?),
+            14 => Self::Travel {
+                url: from.text(MAX_URL)?,
+                state: read_state(&mut from)?,
+            },
             _ => return Err(Broken::Value),
         };
         from.end()?;
         Ok(message)
     }
+}
+
+fn write_state(out: &mut Writer, state: Option<&str>) {
+    out.u8(state.is_some().into());
+    if let Some(state) = state {
+        out.text(state);
+    }
+}
+
+fn read_state(from: &mut Reader) -> Result<Option<String>> {
+    from.bool()?.then(|| from.text(MAX_STATE)).transpose()
 }
 
 /// As many names as fit into the message. The rest only means that some empty ad places stay.
@@ -670,6 +770,50 @@ impl FromPage {
                 out.u8(18);
                 out.text(text);
             }
+            Self::Fetch(id, ask) => {
+                out.u8(FETCH);
+                out.u32(*id);
+                ask.write(&mut out);
+            }
+            Self::Abort(id) => {
+                out.u8(20);
+                out.u32(*id);
+            }
+            Self::Area { always } => {
+                out.u8(21);
+                out.u8((*always).into());
+            }
+            Self::Keep { always, changes } => {
+                out.u8(KEEP);
+                out.u8((*always).into());
+                write_changes(&mut out, changes);
+            }
+            Self::Step {
+                url,
+                state,
+                replace,
+            } => {
+                out.u8(23);
+                out.text(url);
+                write_state(&mut out, state.as_deref());
+                out.u8((*replace).into());
+            }
+            Self::Go(by) => {
+                out.u8(24);
+                out.u32(by.cast_unsigned());
+            }
+            Self::Read {
+                id,
+                file,
+                start,
+                length,
+            } => {
+                out.u8(25);
+                out.u32(*id);
+                out.u32(*file);
+                out.u64(*start);
+                out.u64(*length);
+            }
         }
         send(to, out, &[])
     }
@@ -678,6 +822,8 @@ impl FromPage {
         let max = |tag| match tag {
             SUBMIT => MAX_SUBMISSION,
             COPY => MAX_COPY + 5,
+            FETCH => MAX_ASK,
+            KEEP => 2 * MAX_AREA,
             _ => MAX_FROM_PAGE,
         };
         Self::parse(&receive(from, max)?).map_err(io::Error::other)
@@ -767,6 +913,27 @@ impl FromPage {
             },
             17 => Self::Scroll(read_height(&mut from)?),
             18 => Self::Log(from.text(MAX_LOG)?),
+            FETCH => Self::Fetch(from.u32()?, Ask::read(&mut from, MAX_URL)?),
+            20 => Self::Abort(from.u32()?),
+            21 => Self::Area {
+                always: from.bool()?,
+            },
+            KEEP => Self::Keep {
+                always: from.bool()?,
+                changes: read_changes(&mut from)?,
+            },
+            23 => Self::Step {
+                url: from.text(MAX_URL)?,
+                state: read_state(&mut from)?,
+                replace: from.bool()?,
+            },
+            24 => Self::Go(from.u32()?.cast_signed()),
+            25 => Self::Read {
+                id: from.u32()?,
+                file: from.u32()?,
+                start: from.u64()?,
+                length: from.u64()?,
+            },
             _ => return Err(Broken::Value),
         };
         from.end()?;
@@ -779,6 +946,7 @@ mod tests {
     use super::*;
     use crate::forms::{Key, Wants};
     use crate::target::Field;
+    use crate::web::{Credentials, Freshness, Head, Mode, Part, Redirects, Shape};
     use fang_forms::{Encoding, Entry, File, Value};
 
     const LOOK: Look = Look {
@@ -798,6 +966,27 @@ mod tests {
                 from: "https://b.test/".into(),
                 scripts: true,
                 log: false,
+                steps: 3,
+                state: Some("{ı}".into()),
+            },
+            ToPage::News(
+                4,
+                News::Head(Head {
+                    status: 404,
+                    url: "https://a.test/ı".into(),
+                    headers: vec![("X-A".into(), "ü".into())],
+                    shape: Shape::Shared,
+                }),
+            ),
+            ToPage::News(4, News::Piece(b"\xff\0".into())),
+            ToPage::News(4, News::End(Ok(()))),
+            ToPage::News(5, News::End(Err("no".into()))),
+            ToPage::Area(None),
+            ToPage::Area(Some(vec![(b"a".into(), b"\xed\xa0\x80".into())])),
+            ToPage::Kept(vec![Change::Clear], "https://a.test/".into()),
+            ToPage::Travel {
+                url: "https://a.test/x".into(),
+                state: None,
             },
             ToPage::Cookies("a=ı; b=".into()),
             ToPage::Body(b"<p>\xff\0".into()),
@@ -1007,6 +1196,48 @@ mod tests {
             },
             FromPage::Scroll(12.5),
             FromPage::Log("Uncaught ı".into()),
+            FromPage::Fetch(
+                8,
+                Ask {
+                    method: "PUT".into(),
+                    url: "https://a.test/ı".into(),
+                    headers: vec![("X-A".into(), "b".into())],
+                    body: vec![
+                        Part::Bytes(b"\0\xff".into()),
+                        Part::File {
+                            number: 2,
+                            start: 5,
+                            length: 1 << 40,
+                        },
+                    ],
+                    mode: Mode::NoCors,
+                    credentials: Credentials::Include,
+                    redirects: Redirects::Manual,
+                    freshness: Freshness::Nothing,
+                },
+            ),
+            FromPage::Read {
+                id: 9,
+                file: 1,
+                start: 7,
+                length: 1 << 40,
+            },
+            FromPage::Abort(8),
+            FromPage::Area { always: true },
+            FromPage::Keep {
+                always: false,
+                changes: vec![
+                    Change::Clear,
+                    Change::Set(b"a".into(), b"b".into()),
+                    Change::Remove(b"a".into()),
+                ],
+            },
+            FromPage::Step {
+                url: "https://a.test/y".into(),
+                state: Some(String::new()),
+                replace: true,
+            },
+            FromPage::Go(-2),
         ]
     }
 

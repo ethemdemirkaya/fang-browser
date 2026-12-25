@@ -4,6 +4,7 @@
 //! Nothing here parses the bytes of a page. Every message from a page process is treated as
 //! hostile. The address of the page and all rights come from this side, never from a message.
 
+use crate::asks::{self, Asks, Place, Wish};
 use crate::content::{is_html, mime};
 use crate::downloads::{Starter, Turned, name::is_attachment};
 use crate::fonts::{self, MAX_DOWNLOADS, MAX_INSTALLED};
@@ -49,7 +50,7 @@ pub fn turn_sandbox_off() {
 }
 
 /// Whether lines that scripts write for developers are printed.
-fn has_console() -> bool {
+pub fn has_console() -> bool {
     static CONSOLE: OnceLock<bool> = OnceLock::new();
     *CONSOLE.get_or_init(|| std::env::var_os("FANG_CONSOLE").is_some())
 }
@@ -245,6 +246,8 @@ struct State {
     notified: bool,
     /// As much of the log as the window was told about.
     logged: usize,
+    /// The files that the person chose on this page. The page only knows their numbers.
+    files: Vec<PathBuf>,
 }
 
 /// What the threads of a page share with the window.
@@ -256,6 +259,7 @@ struct Link {
     closed: AtomicBool,
     /// Stops the downloads of files for the page.
     files: Cancel,
+    asks: Asks,
     state: Mutex<State>,
     /// Signals a new `answered` or `problem`.
     answer: Condvar,
@@ -280,6 +284,7 @@ impl Link {
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.files.cancel();
+        self.asks.close();
         // If it is being started right now, `serve` sees `closed`.
         if let Some(process) = self.process.get() {
             process.stop();
@@ -330,6 +335,29 @@ impl Link {
     }
 }
 
+impl Place for Link {
+    fn asks(&self) -> &Asks {
+        &self.asks
+    }
+
+    fn url(&self) -> Url {
+        self.state().url.clone()
+    }
+
+    fn log(&self) -> &Log {
+        &self.log
+    }
+
+    fn file(&self, number: u32) -> Option<PathBuf> {
+        let at = (number as usize).checked_sub(1)?;
+        self.state().files.get(at).cloned()
+    }
+
+    fn tell_blocked(&self) {
+        Link::tell_blocked(self);
+    }
+}
+
 /// A page that is being loaded. Dropping it stops the download. The part that is already
 /// shown stays.
 pub struct Loading {
@@ -373,6 +401,7 @@ fn load_with(
         log,
         closed: AtomicBool::new(false),
         files: Cancel::new(),
+        asks: Asks::default(),
         state: Mutex::new(State {
             url: order.url.clone(),
             title: String::new(),
@@ -394,6 +423,7 @@ fn load_with(
             reported: false,
             notified: false,
             logged: 0,
+            files: Vec::new(),
         }),
         answer: Condvar::new(),
         notify,
@@ -648,6 +678,8 @@ impl Feed<'_> {
                         .unwrap_or_default(),
                     scripts,
                     log: has_console(),
+                    steps: 1,
+                    state: None,
                 });
                 0
             }
@@ -713,9 +745,9 @@ fn serve(
     link.fail(Problem::Crashed);
 }
 
-type Pipe = Arc<Mutex<Box<dyn Write + Send>>>;
+pub type Pipe = Arc<Mutex<Box<dyn Write + Send>>>;
 
-fn write(to: &Pipe, message: &ToPage) -> io::Result<()> {
+pub fn write(to: &Pipe, message: &ToPage) -> io::Result<()> {
     message.send(&mut *to.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
@@ -874,6 +906,29 @@ impl Files {
                 let text = text.replace(|c: char| c.is_control() && c != '\n', " ");
                 let _ = writeln!(io::stderr(), "page {}: {text}", self.link.id);
             }
+            FromPage::Fetch(id, ask) => {
+                self.page_with_scripts()?;
+                asks::start(&self.link, self.loader, &self.to, id, Wish::Ask(ask))?;
+            }
+            FromPage::Read {
+                id,
+                file,
+                start,
+                length,
+            } => {
+                self.page_with_scripts()?;
+                let wish = Wish::Read {
+                    file,
+                    start,
+                    length,
+                };
+                asks::start(&self.link, self.loader, &self.to, id, wish)?;
+            }
+            FromPage::Abort(id) => self.link.asks.abort(id),
+            FromPage::Area { .. }
+            | FromPage::Keep { .. }
+            | FromPage::Step { .. }
+            | FromPage::Go(_) => return None,
             FromPage::Found { number, found } => {
                 self.link.change(|state| state.found = (number, found));
             }
@@ -1227,6 +1282,9 @@ impl Loaded {
             self.files.push(path);
             let number = self.files.len() as u32;
             files.push(File { number, name, size });
+        }
+        if let Some(side) = &self.side {
+            side.owner.0.state().files.clone_from(&self.files);
         }
         self.input(Input::Files(files));
     }

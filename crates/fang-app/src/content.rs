@@ -204,7 +204,7 @@ fn linked(element: &Element, base: &Url) -> Option<(Url, bool)> {
         .attr("href")
         .filter(|href| !href.trim().is_empty())?;
     let url = base.join(href.trim()).ok()?;
-    matches!(url.scheme(), "http" | "https" | "data").then_some((url, used))
+    matches!(url.scheme(), "http" | "https" | "data" | "blob").then_some((url, used))
 }
 
 fn data(url: &Url) -> Option<String> {

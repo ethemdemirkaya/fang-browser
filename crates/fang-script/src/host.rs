@@ -43,7 +43,7 @@ impl Shared {
                 return Ok(format!("{to}{rest}"));
             }
         }
-        match url.filter(|url| matches!(url.scheme(), "http" | "https")) {
+        match url.filter(|url| matches!(url.scheme(), "http" | "https" | "blob" | "data")) {
             Some(url) => Ok(url.into()),
             None => Err(format!("cannot find the module \"{name}\"")),
         }

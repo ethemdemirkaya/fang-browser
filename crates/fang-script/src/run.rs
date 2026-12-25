@@ -8,6 +8,7 @@ use crate::world::{KEEPER, Target, World, page, world, wrap_some};
 use crate::{Page, act, bits, observe, timers};
 use fang_dom::NodeId;
 use fang_js::{Abrupt, Interrupter, Limits, Res, Runtime, ScriptError, Value, Vm};
+use fang_sandbox::web::News;
 use std::time::{Duration, Instant};
 
 /// One task may take this long. Then it is stopped.
@@ -178,6 +179,16 @@ impl Scripts {
         self.world().file(number, text);
     }
 
+    /// Part of the answer to [`Page::fetch`] or [`Page::read_file`].
+    pub fn news(&mut self, number: u32, news: News) {
+        self.world().net.push(number, news);
+    }
+
+    /// Requests of scripts that have no whole answer yet.
+    pub fn requests(&mut self) -> usize {
+        self.world().net.running()
+    }
+
     /// Whether the page is still being read.
     pub fn is_parsing(&mut self) -> bool {
         self.world().loading.is_parsing()
@@ -280,7 +291,11 @@ impl Scripts {
                     self.task(|vm| loading::ended(vm, id, worked));
                 }
             }
-            Todo::Wait => return self.run_timer(wake),
+            Todo::Wait => {
+                let pause = std::mem::take(&mut self.world().net.pause);
+                let ran = !pause && self.run_news();
+                return ran || self.run_timer(wake) || pause && self.run_news();
+            }
         }
         true
     }
@@ -311,6 +326,17 @@ impl Scripts {
                 fire_plain(vm, Target::Node(root), "readystatechange")
             });
         }
+    }
+
+    /// Tells about a part of the answer to a request.
+    fn run_news(&mut self) -> bool {
+        let net = &mut self.world().net;
+        let Some((id, news)) = net.next() else {
+            return false;
+        };
+        net.pause = true;
+        self.task(|vm| crate::net::tell(vm, id, news));
+        true
     }
 
     fn run_timer(&mut self, wake: &mut Option<Instant>) -> bool {

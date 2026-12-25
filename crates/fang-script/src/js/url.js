@@ -31,6 +31,17 @@ const need = (args, count) => {
     if (args.length < count) throw new TypeError(count + " arguments are needed");
 };
 
+// Forms can have files, and everything else is text.
+function held(own, value, name) {
+    if (!(own instanceof FormData) || typeof value != "object" || value === null) {
+        return String(value);
+    }
+    const { Blob, File } = fang.use("fang:blob");
+    if (!(value instanceof Blob)) return String(value);
+    if (value instanceof File && name === undefined) return value;
+    return new File([value], name ?? "blob", { type: value.type });
+}
+
 // What lists of names and values have in common.
 class Pairs {
     #list = [];
@@ -46,8 +57,7 @@ const { list, fill, change } = Pairs;
 const shared = {
     append(name, value) {
         need(arguments, 2);
-        change(this, [...list(this), [String(name), this.constructor === FormData
-            && typeof value == "object" && value ? value : String(value)]]);
+        change(this, [...list(this), [String(name), held(this, value, arguments[2])]]);
     },
     delete(name, value) {
         need(arguments, 1);
@@ -66,13 +76,14 @@ const shared = {
     set(name, value) {
         need(arguments, 2);
         name = String(name);
+        value = held(this, value, arguments[2]);
         let done = false;
         const made = list(this).filter(pair => {
             if (pair[0] != name) return true;
             if (done) return false;
             return done = true;
-        }).map(pair => pair[0] == name ? [name, String(value)] : pair);
-        change(this, done ? made : [...made, [name, String(value)]]);
+        }).map(pair => pair[0] == name ? [name, value] : pair);
+        change(this, done ? made : [...made, [name, value]]);
     },
     forEach(f, self) { for (const [name, value] of list(this)) f.call(self, value, name, this); },
     *entries() { for (let n = 0; n < list(this).length; n++) yield [...list(this)[n]]; },
@@ -113,7 +124,17 @@ class FormData extends Pairs {
         if (form === undefined) return;
         if (!(form instanceof HTMLFormElement)) throw new TypeError("this is not a form");
         const flat = fang.entries(form, button), pairs = [];
-        for (let n = 0; n < flat.length; n += 2) pairs.push([flat[n], flat[n + 1]]);
+        for (let n = 0; n < flat.length; n += 2) {
+            const name = flat[n], value = flat[n + 1];
+            if (typeof value == "string") {
+                pairs.push([name, value]);
+            } else if (value.length) {
+                for (const file of value) pairs.push([name, file]);
+            } else {
+                const { File } = fang.use("fang:blob");
+                pairs.push([name, new File([], "", { type: "application/octet-stream" })]);
+            }
+        }
         fill(this, pairs);
         form.dispatchEvent(new FormDataEvent("formdata", { bubbles: true, formData: this }));
     }
@@ -165,6 +186,8 @@ class URL {
         }
         return this.#params;
     }
+    static createObjectURL(blob) { return fang.use("fang:blob").createObjectURL(blob); }
+    static revokeObjectURL(url) { fang.use("fang:blob").revokeObjectURL(url); }
     toString() { return this.#href; }
     toJSON() { return this.#href; }
 }
@@ -182,5 +205,5 @@ for (const name of ["protocol", "username", "password", "host", "hostname", "por
 Object.defineProperty(URL.prototype, "origin",
     { get() { return part(this, "origin"); }, configurable: true, enumerable: true });
 Object.defineProperty(URL.prototype, Symbol.toStringTag, { value: "URL", configurable: true });
-return { URL, URLSearchParams, FormData };
+return { URL, URLSearchParams, FormData, list };
 })

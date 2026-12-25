@@ -10,7 +10,7 @@ use crate::fonts::finder;
 use crate::forms::Deed;
 use crate::page::MAX_FILES;
 use crate::select;
-use crate::stage::{Cookies, Out, Stage, viewport};
+use crate::stage::{Ask, Browser, Out, Stage, viewport};
 use crate::strings::{language, strings};
 use crate::zone;
 use data_url::DataUrl;
@@ -21,6 +21,7 @@ use fang_sandbox::forms::{Input, Key, Status};
 use fang_sandbox::message::{
     Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
 };
+use fang_sandbox::web::{self, Head, News};
 use fang_sandbox::{Canvas, lock_down, pipes};
 use fang_script::{Page, Press, Scripts, Stroke};
 use fang_text::{Fonts, unpack};
@@ -29,7 +30,8 @@ use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,9 @@ const UNSEEN: Duration = Duration::from_secs(5);
 /// For a picture of the page, timers of scripts are waited for that end soon.
 const SOON: Duration = Duration::from_secs(1);
 const SETTLE: Duration = Duration::from_secs(5);
+/// Scripts can wait so long for an answer in the middle of their work. This is less than a task
+/// may take, so that only the request fails.
+const PATIENCE: Duration = Duration::from_secs(4);
 /// Questions about names in the page, and how often scripts may cause one.
 const MAX_NAMES: usize = 60;
 const BETWEEN_NAMES: Duration = Duration::from_secs(1);
@@ -81,6 +86,9 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
     let (send, messages) = mpsc::channel();
     let (send_font, fonts) = mpsc::channel();
     let (send_cookies, cookies) = mpsc::channel();
+    let (send_news, news) = mpsc::channel();
+    let awaited = Arc::new(AtomicU32::new(0));
+    let number = awaited.clone();
     // Reads all the time, so the browser process never has to wait for a busy page.
     std::thread::spawn(move || {
         let mut from = BufReader::new(from);
@@ -89,6 +97,9 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
                 // The page is waiting for these in the middle of its work.
                 ToPage::Font(font) => send_font.send(font).is_ok(),
                 ToPage::Cookies(text) => send_cookies.send(text).is_ok(),
+                ToPage::News(id, news) if number.load(Ordering::SeqCst) == id => {
+                    send_news.send((id, news)).is_ok()
+                }
                 message => send.send(message).is_ok(),
             };
             if !sent {
@@ -97,22 +108,15 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
         }
     });
     let to = Arc::new(Mutex::new(to));
-    let pipe = to.clone();
-    let ask_cookies = move |new: Option<&str>| {
-        let message = match new {
-            Some(text) => FromPage::SetCookie(text.to_owned()),
-            None => FromPage::Cookies,
-        };
-        let sent = message.send(&mut *pipe.lock().unwrap_or_else(PoisonError::into_inner));
-        match (sent, new) {
-            (Ok(()), None) => cookies.recv().unwrap_or_default(),
-            _ => String::new(),
-        }
+    let questions = Questions {
+        to: to.clone(),
+        cookies,
+        awaited,
+        news,
     };
-    let ask_cookies: Cookies = Rc::new(RefCell::new(ask_cookies));
     let mut page = Renderer {
         fonts: Fonts::asking(finder(to.clone(), fonts)),
-        cookies: ask_cookies,
+        browser: Rc::new(RefCell::new(questions)),
         to,
         stage: None,
         scripts: Scripts::new(false, zone::offset),
@@ -163,10 +167,66 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
     }
 }
 
+/// Asks the browser process and waits for the answer.
+struct Questions<W> {
+    to: Arc<Mutex<W>>,
+    cookies: Receiver<String>,
+    /// The number of the request that somebody waits for, and what is known about it.
+    awaited: Arc<AtomicU32>,
+    news: Receiver<(u32, News)>,
+}
+
+impl<W: Write> Questions<W> {
+    fn tell(&self, message: &FromPage) -> bool {
+        let mut to = self.to.lock().unwrap_or_else(PoisonError::into_inner);
+        message.send(&mut *to).is_ok()
+    }
+
+    fn wait(&self, number: u32) -> Option<(Head, Vec<u8>)> {
+        let end = Instant::now() + PATIENCE;
+        let (mut head, mut body) = (None, Vec::new());
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.news.recv_timeout(left).ok()? {
+                // What an earlier request has left here.
+                (id, _) if id != number => {}
+                (_, News::Head(new)) => head = Some(new),
+                (_, News::Piece(piece)) => body.extend(piece),
+                (_, News::End(Ok(()))) => return Some((head?, body)),
+                (_, News::End(Err(_))) => return None,
+            }
+        }
+    }
+}
+
+impl<W: Write> Ask for Questions<W> {
+    fn cookies(&mut self) -> String {
+        match self.tell(&FromPage::Cookies) {
+            true => self.cookies.recv().unwrap_or_default(),
+            false => String::new(),
+        }
+    }
+
+    fn set_cookie(&mut self, text: &str) {
+        self.tell(&FromPage::SetCookie(text.to_owned()));
+    }
+
+    fn fetch(&mut self, number: u32, ask: web::Ask) -> Option<(Head, Vec<u8>)> {
+        self.awaited.store(number, Ordering::SeqCst);
+        let found = self
+            .tell(&FromPage::Fetch(number, ask))
+            .then(|| self.wait(number));
+        if found.as_ref().is_some_and(Option::is_none) {
+            self.tell(&FromPage::Abort(number));
+        }
+        found.flatten()
+    }
+}
+
 struct Renderer<W> {
     to: Arc<Mutex<W>>,
     fonts: Fonts,
-    cookies: Cookies,
+    browser: Browser,
     /// The page. `None` before the first message, and while scripts have it.
     stage: Option<Box<Stage>>,
     scripts: Scripts,
@@ -251,13 +311,14 @@ impl<W: Write> Renderer<W> {
                 from,
                 scripts,
                 log,
+                ..
             } => {
                 let url = Url::parse(&url).map_err(io::Error::other)?;
                 self.heard = Some(look);
                 let mut content = Content::new(url, kind, viewport(&look));
                 content.has_scripts = scripts;
-                let ask = self.cookies.clone();
-                let mut stage = Stage::new(content, self.fonts.clone(), look, ask);
+                let browser = self.browser.clone();
+                let mut stage = Stage::new(content, self.fonts.clone(), look, browser);
                 stage.from = from;
                 if log {
                     stage.allow_log();
@@ -325,6 +386,16 @@ impl<W: Write> Renderer<W> {
             }
             // They go to those who wait for them instead.
             ToPage::Font(_) | ToPage::Cookies(_) => {}
+            ToPage::News(id, news) => {
+                if let Some(stage) = &mut self.stage
+                    && !matches!(news, News::Piece(_))
+                {
+                    // The server can have changed them.
+                    stage.cookies = None;
+                }
+                self.scripts.news(id, news);
+            }
+            ToPage::Area(_) | ToPage::Kept(..) | ToPage::Travel { .. } => {}
             ToPage::Input(input) => self.input(input)?,
             ToPage::Rest => {
                 self.find = None;
@@ -613,7 +684,8 @@ impl<W: Write> Renderer<W> {
                     matches!(kind, Wanted::Style | Wanted::Script | Wanted::Module)
                 })
                 .count();
-            count += usize::from(settles && (soon || !self.scripts.is_complete()));
+            let asks = self.scripts.requests() > 0;
+            count += usize::from(settles && (soon || asks || !self.scripts.is_complete()));
         }
         count
     }
@@ -690,6 +762,14 @@ impl<W: Write> Renderer<W> {
         for out in out {
             match out {
                 Out::Load(kind, url, number) => has_answer |= !self.ask(kind, url, number)?,
+                Out::Fetch(id, ask) if ask.fits(MAX_URL) => {
+                    self.tell(&FromPage::Fetch(id, ask))?;
+                }
+                Out::Fetch(id, _) => {
+                    has_answer = true;
+                    let end = News::End(Err("the request is too large".into()));
+                    self.scripts.news(id, end);
+                }
                 Out::Say(message) => {
                     if matches!(message, FromPage::Scroll(_)) {
                         self.tell_height()?;
@@ -914,6 +994,12 @@ impl<W: Write> Renderer<W> {
     /// Asks for a file. Returns `false` if the answer is already known, because the browser
     /// process would take the question for an attack.
     fn ask(&mut self, kind: Wanted, url: Url, number: u32) -> io::Result<bool> {
+        if url.scheme() == "blob" {
+            let stage = self.stage.as_ref();
+            let file = stage.and_then(|stage| stage.inside(url.as_str()));
+            self.arrive(kind, url, number, file)?;
+            return Ok(false);
+        }
         if url.as_str().len() > MAX_URL || self.next_id as usize >= MAX_FILES {
             self.arrive(kind, url, number, None)?;
             return Ok(false);

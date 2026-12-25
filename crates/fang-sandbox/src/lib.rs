@@ -16,6 +16,7 @@ mod process;
 #[cfg(windows)]
 mod shared;
 pub mod target;
+pub mod web;
 mod wire;
 
 #[cfg(windows)]

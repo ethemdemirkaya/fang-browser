@@ -28,7 +28,8 @@ fn decode_as(bytes: &[u8], known: Option<&'static Encoding>, other: &'static Enc
     encoding.decode(bytes).0.into_owned()
 }
 
-fn charset(text: &str) -> Option<&'static Encoding> {
+/// The encoding that a `Content-Type` names.
+pub fn charset(text: &str) -> Option<&'static Encoding> {
     let lower = text.to_ascii_lowercase();
     let at = lower.find("charset=")? + "charset=".len();
     let name = lower[at..].trim_start_matches(['"', '\'']);

@@ -640,6 +640,7 @@ dependencies = [
  "fang-forms",
  "fang-html",
  "fang-js",
+ "fang-sandbox",
  "getrandom 0.4.4",
  "url",
 ]

@@ -390,7 +390,7 @@ impl World {
         }
         let is_file = src.is_some();
         let url = match src {
-            Some(Some(url)) if matches!(url.scheme(), "http" | "https" | "data") => Some(url),
+            Some(Some(url)) if can_be_at(&url) => Some(url),
             Some(_) => {
                 self.loading.events.push_back((id, false));
                 return None;
@@ -677,4 +677,9 @@ fn write_now(vm: &mut Vm, text: &str) -> Res<()> {
             world.loading.blocking = Some(job);
         }
     }
+}
+
+/// Whether a script can be there.
+fn can_be_at(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "data" | "blob")
 }

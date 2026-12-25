@@ -2,7 +2,7 @@
 //! the browser process for. Scripts take it over while they run.
 
 use crate::content::Content;
-use crate::decode::decode_script;
+use crate::decode::{charset, decode_script};
 use crate::forms::{Deed, Desk};
 use data_url::DataUrl;
 use fang_css::{States, Viewport, computed};
@@ -10,7 +10,8 @@ use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
 use fang_net::Url;
 use fang_sandbox::message::{FromPage, Look, MAX_COOKIE, MAX_LOG, MAX_URL, Wanted};
-use fang_script::{Page, Rect, Rules, Touch, Wish};
+use fang_sandbox::web::{self, Head};
+use fang_script::{Blobs, Page, Rect, Rules, Touch, Wish};
 use fang_text::Fonts;
 use std::any::Any;
 use std::cell::RefCell;
@@ -27,11 +28,20 @@ pub enum Out {
     /// A file. The number is that of a script.
     Load(Wanted, Url, u32),
     Say(FromPage),
+    /// A request of a script.
+    Fetch(u32, web::Ask),
 }
 
-/// Asks the browser process for the cookies of the page, or changes one.
-pub type AskCookies = dyn FnMut(Option<&str>) -> String;
-pub type Cookies = Rc<RefCell<AskCookies>>;
+/// Questions to the browser process for which scripts wait in the middle of their work.
+pub trait Ask {
+    /// The cookies of the page.
+    fn cookies(&mut self) -> String;
+    fn set_cookie(&mut self, text: &str);
+    /// Sends a request and waits for the whole answer, but not for long.
+    fn fetch(&mut self, number: u32, ask: web::Ask) -> Option<(Head, Vec<u8>)>;
+}
+
+pub type Browser = Rc<RefCell<dyn Ask>>;
 
 pub struct Stage {
     pub content: Content,
@@ -53,10 +63,11 @@ pub struct Stage {
     pub moved: bool,
     /// The page with the link that led here.
     pub from: String,
+    blobs: Blobs,
     /// How many lines for developers may still be written.
     lines: usize,
-    ask_cookies: Cookies,
-    cookies: Option<(String, Instant)>,
+    browser: Browser,
+    pub cookies: Option<(String, Instant)>,
 }
 
 pub fn viewport(look: &Look) -> Viewport {
@@ -67,7 +78,7 @@ pub fn viewport(look: &Look) -> Viewport {
 }
 
 impl Stage {
-    pub fn new(content: Content, fonts: Fonts, look: Look, cookies: Cookies) -> Self {
+    pub fn new(content: Content, fonts: Fonts, look: Look, browser: Browser) -> Self {
         Self {
             content,
             layout: None,
@@ -81,8 +92,9 @@ impl Stage {
             inside: Vec::new(),
             moved: false,
             from: String::new(),
+            blobs: Blobs::new(),
             lines: 0,
-            ask_cookies: cookies,
+            browser,
             cookies: None,
         }
     }
@@ -351,14 +363,14 @@ impl Page for Stage {
         let known = self.cookies.take();
         let (text, at) = known
             .filter(|(_, at)| at.elapsed() < COOKIE_TIME)
-            .unwrap_or_else(|| (self.ask_cookies.borrow_mut()(None), Instant::now()));
+            .unwrap_or_else(|| (self.browser.borrow_mut().cookies(), Instant::now()));
         self.cookies = Some((text.clone(), at));
         text
     }
 
     fn set_cookie(&mut self, text: &str) {
         if text.len() <= MAX_COOKIE {
-            self.ask_cookies.borrow_mut()(Some(text));
+            self.browser.borrow_mut().set_cookie(text);
             self.cookies = None;
         }
     }
@@ -375,6 +387,67 @@ impl Page for Stage {
             Wish::Module => Wanted::Module,
         };
         self.out.push(Out::Load(kind, url, number));
+    }
+
+    fn fetch(&mut self, number: u32, ask: web::Ask) {
+        self.out.push(Out::Fetch(number, ask));
+    }
+
+    fn fetch_now(&mut self, number: u32, ask: web::Ask) -> Option<(Head, Vec<u8>)> {
+        self.cookies = None;
+        let mut browser = self.browser.borrow_mut();
+        ask.fits(MAX_URL).then(|| browser.fetch(number, ask))?
+    }
+
+    fn read_file(&mut self, id: u32, file: u32, start: u64, length: u64) {
+        self.out.push(Out::Say(FromPage::Read {
+            id,
+            file,
+            start,
+            length,
+        }));
+    }
+
+    fn abort(&mut self, number: u32) {
+        let waiting = |out: &Out| matches!(out, Out::Fetch(own, _) if *own == number);
+        match self.out.iter().position(waiting) {
+            // The browser process has not heard of it.
+            Some(at) => {
+                self.out.remove(at);
+            }
+            None => self.out.push(Out::Say(FromPage::Abort(number))),
+        }
+    }
+
+    fn inside(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        // The part after this sign is for the page.
+        let url = url.split('#').next()?;
+        if url.starts_with("blob:") {
+            return self.blobs.get(url).cloned();
+        }
+        let file = DataUrl::process(url).ok()?;
+        let kind = file.mime_type().to_string();
+        Some((file.decode_to_vec().ok()?.0, kind))
+    }
+
+    fn blobs(&mut self) -> &mut Blobs {
+        &mut self.blobs
+    }
+
+    fn decode(&self, bytes: &[u8], kind: &str) -> (String, bool) {
+        let encoding = charset(kind).unwrap_or(encoding_rs::UTF_8);
+        let (text, wrong) = if kind.starts_with("raw") {
+            encoding.decode_without_bom_handling(bytes)
+        } else {
+            let (text, _, wrong) = encoding.decode(bytes);
+            (text, wrong)
+        };
+        (text.into_owned(), !wrong)
+    }
+
+    fn encoding(&self, label: &str) -> Option<String> {
+        let encoding = encoding_rs::Encoding::for_label_no_replacement(label.as_bytes())?;
+        Some(encoding.name().to_ascii_lowercase())
     }
 
     fn waits_for_styles(&self) -> bool {

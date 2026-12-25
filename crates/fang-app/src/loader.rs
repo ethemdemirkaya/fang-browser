@@ -258,6 +258,11 @@ impl Loader {
         self.client.set_network(network);
     }
 
+    /// Sends a request of a script. It has the page and the rules in it.
+    pub fn ask(&self, request: &Request, to: &mut dyn Receiver) -> Result<Response, Error> {
+        self.client.send_to(request, to)
+    }
+
     pub fn close_idle(&self) {
         self.client.close_idle();
     }

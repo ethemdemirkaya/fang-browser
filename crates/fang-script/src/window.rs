@@ -6,7 +6,7 @@ use crate::table::Class;
 use crate::world::{
     PLAIN, Thing, add_thing, fail, page, root, text_arg, this_element, world, wrap,
 };
-use crate::{act, custom, element, html, style, timers};
+use crate::{act, bits, custom, element, html, style, timers};
 use fang_js::{Args, Member, Res, Value, Vm, accessor, getter, method};
 use url::Url;
 
@@ -145,6 +145,10 @@ pub(crate) const NAVIGATOR: &[Member] = &[
     getter("plugins", |vm, _| Ok(Value::obj(vm.array(Vec::new())))),
     getter("mimeTypes", |vm, _| Ok(Value::obj(vm.array(Vec::new())))),
     method("javaEnabled", 0, |_, _| Ok(Value::FALSE)),
+    method("sendBeacon", 1, |vm, a| {
+        let args = vm.args(a).to_vec();
+        bits::call(vm, bits::File::Net, "sendBeacon", &args)
+    }),
 ];
 
 /// The size of the window, because the real one of the screen is nobody's business.

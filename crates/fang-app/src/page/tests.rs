@@ -1,5 +1,5 @@
 use super::*;
-use crate::test::{answer, serve_pieces};
+use crate::test::{answer, serve_all, serve_pieces};
 use fang_sandbox::forms::Key;
 use std::net::TcpListener;
 use std::sync::mpsc::Receiver;
@@ -874,4 +874,154 @@ fn a_page_without_scripts_asks_for_no_rights_of_them() {
     let page = test.complete();
     pixels(page, LOOK);
     assert!(!page.status.clicks && !page.status.keys);
+}
+
+/// A page on one origin, and data on another one.
+fn two_servers(page: &str) -> (Url, String) {
+    let data = serve_all(|asked| {
+        let ok = "200 OK\r\nContent-Type: text/plain\r\nX-Own: secret";
+        let head = match &*asked.path {
+            "/open" => format!("{ok}\r\nAccess-Control-Allow-Origin: *"),
+            "/put" if asked.method == "OPTIONS" => format!(
+                "{ok}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: PUT"
+            ),
+            "/put" => format!("{ok}\r\nAccess-Control-Allow-Origin: *"),
+            _ => ok.to_owned(),
+        };
+        (head, format!("{} data", asked.method))
+    });
+    let page = page.replace("DATA", &data);
+    let own = serve_all(move |asked| match &*asked.path {
+        path if path == "/" || path.starts_with("/?") => {
+            ("200 OK\r\nContent-Type: text/html".into(), page.clone())
+        }
+        _ => {
+            let head = "200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: n=1\r\nX-Own: open";
+            (head.into(), format!("{}:{}", asked.method, asked.body))
+        }
+    });
+    (Url::parse(&own).unwrap(), data)
+}
+
+#[test]
+fn scripts_get_only_what_other_sites_share() {
+    let page = "<title>-</title><script>(async () => { const all = []; \
+        const own = await fetch('/a', { method: 'POST', body: 'ı' }); \
+        all.push(own.headers.get('x-own'), await own.text(), document.cookie); \
+        const open = await fetch('DATA/open'); \
+        all.push(open.type, open.headers.get('x-own'), await open.text()); \
+        const put = await fetch('DATA/put', { method: 'PUT', body: 'x' }); all.push(await put.text()); \
+        await fetch('DATA/closed').catch(e => all.push(e.name)); \
+        const blind = await fetch('DATA/closed', { mode: 'no-cors' }); \
+        all.push(blind.type, blind.status, (await blind.text()).length); \
+        const now = new XMLHttpRequest(); now.open('GET', '/b', false); now.send(); \
+        all.push(now.responseText); document.title = all.join(); })()</script>";
+    let mut test = Test::new(thread, two_servers(page).0);
+    let expected = "open,POST:ı,n=1,cors,,GET data,PUT data,TypeError,opaque,0,0,GET:";
+    title(&mut test, expected);
+}
+
+/// A page process that was taken over asks for data of another site and tells what it got.
+fn spy() -> io::Result<Connection> {
+    let (mut page_reads, to, from, mut page_writes) = pipes();
+    std::thread::spawn(move || {
+        let hello = FromPage::Hello { version: VERSION };
+        hello.send(&mut page_writes).unwrap();
+        let mut heard = String::new();
+        while let Ok(message) = ToPage::receive(&mut page_reads) {
+            match message {
+                ToPage::Open { url, .. } => {
+                    let ask = fang_sandbox::web::Ask {
+                        method: "GET".into(),
+                        url: url.split('?').nth(1).unwrap().into(),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                        mode: fang_sandbox::web::Mode::NoCors,
+                        credentials: fang_sandbox::web::Credentials::Include,
+                        redirects: fang_sandbox::web::Redirects::Follow,
+                        freshness: fang_sandbox::web::Freshness::Default,
+                    };
+                    say(&mut page_writes, &FromPage::Fetch(1, ask));
+                    let read = FromPage::Read {
+                        id: 2,
+                        file: 1,
+                        start: 0,
+                        length: 10,
+                    };
+                    say(&mut page_writes, &read);
+                }
+                ToPage::News(id, news) => {
+                    heard.push_str(&format!("{id}{news:?}"));
+                    let FromPage::Loaded { height, .. } = loaded() else {
+                        unreachable!()
+                    };
+                    if heard.matches("End").count() == 2 {
+                        let title = heard.clone();
+                        let complete = true;
+                        say(
+                            &mut page_writes,
+                            &FromPage::Loaded {
+                                title,
+                                complete,
+                                height,
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    Ok(Connection {
+        process: None,
+        to: Box::new(to),
+        from: Box::new(from),
+    })
+}
+
+#[test]
+fn answers_of_other_sites_stay_in_the_browser_process() {
+    let (mut own, data) = two_servers("");
+    own.set_query(Some(&format!("{data}/closed")));
+    // The server only knows the page without this.
+    let mut test = Test::new(spy, own);
+    let heard = test.complete().title.clone();
+    assert!(heard.contains("Opaque") && heard.contains("status: 0"));
+    assert!(
+        !heard.contains("Piece") && !heard.contains("secret"),
+        "{heard}"
+    );
+}
+
+#[test]
+fn scripts_read_chosen_files() {
+    let mut test = html(
+        "<title>-</title><body style=margin:0><input type=file style='display:block;width:200px;height:40px'>\
+         <script>document.querySelector('input').onchange = async e => { const [f] = e.target.files; \
+         document.title = f.name + f.type + f.size + await f.slice(1).text() }</script>",
+    );
+    let page = test.complete();
+    pixels(page, LOOK);
+    let dir = crate::test::TempDir::new();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "abc").unwrap();
+    for input in [
+        Input::Press {
+            x: 20.0,
+            y: 20.0,
+            clicks: 1,
+            shift: false,
+        },
+        Input::Release {
+            x: 20.0,
+            y: 20.0,
+            control: false,
+        },
+    ] {
+        page.input(input);
+    }
+    let picked = test.until(|page| page.wishes.pick.is_some());
+    picked.take_wishes();
+    picked.give_files(vec![path]);
+    title(&mut test, "a.txttext/plain3bc");
 }

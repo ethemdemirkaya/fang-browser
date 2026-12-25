@@ -7,6 +7,7 @@ use crate::events::{Event, Listener};
 use crate::host::Link;
 use crate::lists::List;
 use crate::loading::Loading;
+use crate::net::Net;
 use crate::observe::{Mutation, Watch};
 use crate::style::Styled;
 use crate::table::{self, Class};
@@ -103,6 +104,7 @@ pub(crate) struct World {
     pub timers: Timers,
     pub watch: Watch,
     pub loading: Loading,
+    pub net: Net,
     pub custom: Customs,
     /// Values that stay until the page goes away.
     pub kept: Vec<Value>,
@@ -213,6 +215,7 @@ impl World {
             timers: Timers::default(),
             watch: Watch::default(),
             loading: Loading::default(),
+            net: Net::default(),
             custom: Customs::default(),
             kept: Vec::new(),
             event: Value::UNDEFINED,
@@ -262,6 +265,7 @@ impl World {
         base.values
             .extend(self.singles.values().chain(self.files.values()));
         base.values.extend(&self.frame_hook);
+        base.values.extend(&self.net.hook);
         base.values.extend(
             self.shared
                 .borrow()
