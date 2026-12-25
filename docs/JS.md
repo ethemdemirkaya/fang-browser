@@ -21,7 +21,7 @@
 
 - Düz döngüde anlamlı fark yoktur. Diğerlerinde kendi motorumuz 2–25 kat hızlıdır.
 - Boa'nın süreci çöp toplanmadan ölçüldü; 4,0 MB ile doğrudan karşılaştırılmamalıdır.
-- Çöp 1 MB'a kadar toplanmaz. Tarayıcı, sekme boşta kalınca `collect_garbage` çağırmalıdır.
+- Çöp 1 MB'a kadar toplanmaz. Tarayıcı, sayfa boşta kalınca ya da gizlenince `collect_garbage` çağırır.
 
 ## test262
 Sürüm `3bdf15a6e2`. Sıkı ve gevşek kip gereken testler ikisinde de geçerse bir test sayılır.
@@ -51,6 +51,15 @@ Sürüm `3bdf15a6e2`. Sıkı ve gevşek kip gereken testler ikisinde de geçerse
 - Nesneler dizilerde numarayla tutulur, bu yüzden `unsafe` kod yoktur. Bir hata yanlış belleği okuyamaz, ama süreci durdurabilir; motor bu yüzden sekme sürecinde çalışmalıdır.
 - Çöp toplayıcı işaretler ve süpürür, döngüsel çöpü de bulur.
 
+## Sayfada
+Bağlar `crates/fang-script` içindedir. Motor yalnızca betiği ya da `onclick` gibi bir özniteliği olan sayfada açılır.
+
+- Az kullanılan sınıflar JavaScript ile yazılıdır (`src/js`) ve ilk kullanımda okunur.
+- `fetch`, `XMLHttpRequest`, `EventSource` ve `sendBeacon` isteği tarayıcı sürecinden ister. Başka sitenin izin vermediği yanıt sayfa sürecine hiç gelmez, bkz. [GUVENLIK.md](GUVENLIK.md).
+- `localStorage` profilde `storage.db` dosyasındadır, `sessionStorage` yalnızca sekmenin belleğindedir. Her kaynağa 5 MB, bir sitenin bütün kaynaklarına (ya da bir sekmeye) 20 MB.
+- `history.pushState` sayfayı yeniden yüklemeden adım ekler. Adımla saklanan nesne en çok 512 KB metin olur, bir sekmede toplam 2 MB kalır.
+- `FANG_CONSOLE=1` ortam değişkeni, betiklerin yazdığı satırları gösterir.
+
 ## Sınırlar
 | Sınır | Aşılınca |
 |---|---|
@@ -67,4 +76,6 @@ RegExp aynı bütçeyi kullanır. Bellek sınırı bir hedeftir: tek bir yerleş
 - Gevşek kipteki bir fonksiyonun içinde, sınıfın `extends` ifadesi ve hesaplanan adları sıkı kipte çalışmaz.
 - `fonksiyon.caller` ve `fonksiyon.arguments` yok.
 - Çöp toplama tek seferde yapılır; çok büyük yığında duraklama olur. Ölçülmedi.
-- DOM bağları yok; onlar paket 15'in işidir. Gerçek sitelerin betikleri henüz denenmedi.
+- Sayfada: iframe, WebSocket, IndexedDB, Cache ve Worker yok. İçerik güvenliği kuralları (CSP) uygulanmaz.
+- `sendBeacon` ve `keepalive` istekleri sayfayla birlikte biter. Betiğin ürettiği (`blob:`) dosyalar indirilemez.
+- `history.length` en çok 100'dür. Eski yerine kaydırmayı her zaman tarayıcı yapar; `scrollRestoration` değiştirilemez.

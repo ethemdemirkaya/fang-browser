@@ -36,9 +36,9 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 
 | No | Paket | Maddeler | Gerek | Önce bitmeli | Durum |
 |---|---|---|---|---|---|
-| 14 | JavaScript: Boa ile kendi yorumlayıcımızı ölçüp karar verme, sonra motor | ENG-09 | Şart | 12, 13 | Motor bitti, henüz sayfaya bağlı değil (15). Eksikler: [JS.md](JS.md) |
-| 15 | DOM bağları ve olaylar | ENG-10 | Şart | 14 | Bekliyor |
-| 16 | fetch, WebSocket, zamanlayıcı, History, site depolaması | ENG-11…12 | Şart | 15 | Bekliyor |
+| 14 | JavaScript: Boa ile kendi yorumlayıcımızı ölçüp karar verme, sonra motor | ENG-09 | Şart | 12, 13 | Bitti. Eksikler: [JS.md](JS.md) |
+| 15 | DOM bağları ve olaylar | ENG-10 | Şart | 14 | Bitti. Eksikler (iframe, tekerlek olayları, web platform testleri): [JS.md](JS.md) |
+| 16 | fetch, WebSocket, zamanlayıcı, History, site depolaması | ENG-11…12 | Şart | 15 | Sürüyor. Bitti: fetch, XMLHttpRequest, EventSource, zamanlayıcı, History, localStorage, sessionStorage. Kalan: WebSocket, IndexedDB, Cache |
 | 17 | GPU ile çizim, animasyon, canvas | ENG-06, ENG-13…14 | Şart | 15 | Bekliyor |
 | 18 | Worker ve WebAssembly | ENG-15, ENG-19 | Önemli | 16 | Bekliyor |
 | 19 | Ses ve video, otomatik oynatma denetimi | ENG-16, SHD-36 | Şart | 16 | Bekliyor |

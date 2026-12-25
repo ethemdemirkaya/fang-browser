@@ -36,13 +36,25 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 ## Mesajlara güvenilmez
 - Boyut, sayı, metin ve adres sınırlıdır. Kuralı bozan sayfa süreci kapatılır.
 - Sayfanın adresini tarayıcı kendisi bilir, mesajdan almaz. Engelleme, çerez ve karışık içerik kararları ona göre verilir.
-- Çerezler sayfa sürecine hiç gönderilmez.
-- Sayfa yalnızca CSS, resim ve yazı tipi isteyebilir. Gelen yanıt gerçekten bunlardan biri değilse verilmez. Böylece ele geçirilmiş bir sayfa, başka sitedeki e-postanı "resim" diye okuyamaz.
+- Sayfa süreci yalnızca `document.cookie` ile görülebilen çerezleri, yalnızca kendi adresi için alır. `HttpOnly` çerezler ona hiç gönderilmez.
+- Sayfanın istediği CSS, betik, resim ve yazı tipi gerçekten bunlardan biri değilse verilmez. Böylece ele geçirilmiş bir sayfa, başka sitedeki e-postanı "resim" diye okuyamaz.
 - Bilgisayardaki yazı tiplerini yalnızca adıyla isteyebilir (en çok 500 kez, en çok 256 bayt). Ad hiçbir zaman dosya yolu sayılmaz, yalnızca kurulu yazı tiplerinin adlarıyla karşılaştırılır. Sayfa, dosyayı yalnızca okunabilen paylaşılan bellek olarak alır. Windows'un yazı tipi klasöründe olmayan dosyaların yolu kullanıcı adını içerebilir; bu yüzden onların yolsuz bir kopyası verilir.
 - Sayfanın getirdiği yazı tipleri (`@font-face`) yalnızca sayfa sürecinde açılır ve yorumlanır.
 - Site simgesini de sayfa süreci çözer. Tarayıcıya en çok 32×32 piksel gönderir, sayfa başına bir kez. Tarayıcı bunu kendi yazdığı küçük bir PNG olarak saklar ve sonra yalnızca o dosyayı okur.
 - Yalnızca `http` ve `https` bağlantıları açılır. Sayfa, `fang://` sayfalarını açamaz.
 - Mesaj yağmuru pencereyi kilitlemez.
+
+## Betikler
+- Betikler yalnızca sayfa sürecinde çalışır. Kalkanlarda betikleri kapalı olan sayfa çerez, istek ya da depolama mesajı gönderirse kapatılır.
+- **İstekler.** `fetch` ve `XMLHttpRequest` isteğini tarayıcı süreci kurar. `Origin`, `Referer`, `Cookie` ve `Host` gibi başlıkları sayfa yazamaz. Kalkanlar ve üçüncü taraf çerez kuralları aynen geçerlidir.
+- Başka kaynağa giden istekte CORS kuralı tarayıcı sürecinde denetlenir, gerekiyorsa önce sorulur (`OPTIONS`). İzin yoksa sayfa süreci yalnızca "olmadı" bilgisini alır. `no-cors` yanıtından da durum, başlık ya da içerik gelmez. `Set-Cookie` hiçbir zaman gösterilmez.
+- Aynı anda en çok 16 istek çalışır, sayfa başına 1000 istek bekleyebilir.
+- **Depolama.** Sayfa hangi kaynağın verisini istediğini söyleyemez; tarayıcı kendi bildiği adrese bakar. Veriler üst siteye göre ayrıdır. Çerezler tamamen engelliyse depolama da kapalıdır. Boyutlar tarayıcı sürecinde yeniden denetlenir.
+- "Çerezler" silinince, site balonundaki "Sil" ile ve "Siteyi kapatınca beni unut" ile depolama da silinir; açık sayfalar da boşaltılır. Gizli pencerede her şey bellekte kalır.
+- **Adres çubuğu.** Betik adresi yalnızca aynı şema, site, kapı ve kullanıcı adı içinde değiştirebilir. Başka bir adres gönderen sayfa süreci kapatılır. Adımla saklanan nesne, başka kaynağa yönlenen sayfaya verilmez.
+- **Gitmek.** Kişi dokunmadan betik, 10 saniyede en çok 10 kez başka sayfaya gidebilir, yeni pencere açamaz, sorulmadan dosya indiremez. Geri düğmesi, sayfanın kişi dokunmadan eklediği adımları atlar; böylece geri yolu kapatılamaz.
+- Bitmeyen betik adım bütçesiyle durdurulur, pencere donmaz.
+- Eksik: CSP uygulanmaz. Bir siteye kod sokulursa sitenin kendi CSP koruması Fang'de işlemez.
 
 ## Formlar
 - Yazılanlar sayfa sürecinde durur. Neyin, nereye gönderileceğine tarayıcı süreci karar verir: isteği kendisi kurar, sayfa başlık yazamaz.
@@ -151,6 +163,7 @@ Pencere boyundaki paylaşılan piksel belleği (yaklaşık 3 MB) bu sayılara da
 - **Yerel ağa istek.** Sayfa, evdeki cihazlara resim isteği gönderebilir; yanıtı yalnızca gerçekten resimse görür.
 
 ## Eksikler
+- İçerik güvenliği kuralları (CSP) uygulanmaz.
 - Ağ kodu ayrı bir süreçte değil.
 - Sayfa sürecinin bütünlük düzeyi "düşük"; "güvenilmez" değil. Kısıtlı kimlik nedeniyle pratik farkı küçüktür.
 - Fang'in kendi kodunda CFG yok; Rust'ın standart kütüphanesinin de öyle derlenmesi gerekir.
