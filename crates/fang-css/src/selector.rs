@@ -54,6 +54,7 @@ struct Nth {
 pub(crate) enum Pseudo {
     Before,
     After,
+    FirstLetter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -607,12 +608,13 @@ enum Found {
     Nowhere,
 }
 
-/// Splits `::before` or `::after` from the end. The old form has one colon.
+/// Splits `::before` and similar from the end. The old form has one colon.
 fn split_pseudo(text: &str) -> (&str, Option<Pseudo>) {
     if let Some((left, word)) = text.rsplit_once(':') {
         let pseudo = match word.to_ascii_lowercase().as_str() {
             "before" => Pseudo::Before,
             "after" => Pseudo::After,
+            "first-letter" => Pseudo::FirstLetter,
             _ => return (text, None),
         };
         if left.ends_with('\\') {

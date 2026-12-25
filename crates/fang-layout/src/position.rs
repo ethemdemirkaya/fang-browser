@@ -4,7 +4,7 @@ use crate::Rect;
 use crate::decor::{close_count, groups, holds_absolute, matrix, moved};
 use crate::flow::{Context, Elem, Flow, Mark, Waiting, across, along, fill_count, margins};
 use crate::order::Layer;
-use fang_css::{Edges, Float, Overflow, Position, Size, Style};
+use fang_css::{Edges, Float, Position, Size, Style};
 
 /// Position of a box in the stack. Normal content is below 0, and floats are at 0.
 fn level(style: &Style) -> Option<i32> {
@@ -33,7 +33,7 @@ impl<'a> Flow<'a> {
             elem,
             link: self.link,
             x,
-            from_right: self.cx.block.rtl,
+            share: (f32::from(u8::from(self.cx.block.rtl)), 0.0),
             y: self.cx.y + self.cx.margin,
         });
     }
@@ -63,6 +63,7 @@ impl<'a> Flow<'a> {
     /// moves it if it is relative, and puts it above its neighbours if needed.
     pub fn finish_box(&mut self, elem: Elem<'a>, from: Mark, fills: usize, rect: Rect) {
         let style = elem.style;
+        let content = self.content_end.take();
         let moves = !style.decor().transform.is_empty();
         if holds_absolute(style) && self.waiting.len() > from.waiting {
             let border = style.border;
@@ -75,9 +76,10 @@ impl<'a> Flow<'a> {
             // Fixed boxes move together with a box that is transformed.
             self.place_waiting(from.waiting, area, moves);
         }
-        if elem.overflow() == Overflow::Hidden {
-            self.clip(style, fills, from.links, rect);
+        if moves {
+            self.hold_fixed(from);
         }
+        self.cut_box(elem, from, fills, rect, content);
         self.close(style);
         if let Some(matrix) = matrix(style, rect) {
             for (area, _) in &mut self.page.links[from.links..] {
@@ -86,7 +88,9 @@ impl<'a> Flow<'a> {
             for (area, _) in &mut self.page.boxes[from.boxes..] {
                 *area = matrix.bounds(*area);
             }
+            self.turn_panes(from, matrix);
         }
+        self.stick_box(elem, from, rect);
         let ((dx, dy), moved) = (self.offset(style), moved(style, rect));
         self.shift(from, self.mark(), dx + moved.0, dy + moved.1);
         let end = self.page.items.len();
@@ -177,8 +181,7 @@ impl<'a> Flow<'a> {
                 area.x + left + margin.left + push
             }
             (None, Some(right)) => area.x + area.width - right - margin.right - width,
-            (None, None) if waiting.from_right => waiting.x - margin.right - width,
-            (None, None) => waiting.x + margin.left,
+            (None, None) => waiting.x + margin.left - waiting.share.0 * (width + across(margin)),
         };
 
         let room = inset
@@ -196,7 +199,10 @@ impl<'a> Flow<'a> {
             (None, Some(bottom)) => {
                 area.y + area.height - bottom - margin.bottom - placed.rect.height
             }
-            (None, None) => waiting.y + margin.top,
+            (None, None) => {
+                let outer = placed.rect.height + along(margin);
+                waiting.y + margin.top - waiting.share.1 * outer
+            }
         };
         self.move_box(&mut placed, 0.0, y);
         self.link = link;

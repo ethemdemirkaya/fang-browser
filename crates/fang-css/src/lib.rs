@@ -3,6 +3,7 @@
 mod cascade;
 mod color;
 mod computed;
+mod counters;
 mod decor;
 mod font;
 mod gradient;

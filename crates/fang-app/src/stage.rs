@@ -100,8 +100,33 @@ impl Stage {
             self.layout = None;
             self.layouts += 1;
         }
-        self.layout
-            .get_or_insert_with(|| self.content.layout(&self.fonts, self.viewport))
+        if self.layout.is_none() {
+            self.layout = Some(self.content.layout(&self.fonts, self.viewport));
+        }
+        self.place();
+        self.layout.as_ref().expect("it was just made")
+    }
+
+    /// The same with the boxes of all elements. The first script of a page may ask for them
+    /// before anybody else knows that there are scripts.
+    fn lay_out_boxes(&mut self) -> &fang_layout::Page {
+        self.content.scripted = true;
+        self.lay_out()
+    }
+
+    /// Moves what stays in the window, or scrolls on its own, to its place in the last layout.
+    pub fn place(&mut self) {
+        let Some(layout) = &mut self.layout else {
+            return;
+        };
+        let end = (layout.height - self.look.height).max(0.0);
+        // Whole rows, so that what stays in the window does not tremble.
+        let first = fang_paint::first_row(self.look.scroll.clamp(0.0, end), self.look.scale);
+        let look = Look {
+            scroll: first / self.look.scale,
+            ..self.look
+        };
+        self.content.place(layout, look);
     }
 
     /// Uses the page in the last layout. Lays it out if there is none.
@@ -238,7 +263,7 @@ impl Page for Stage {
     }
 
     fn areas(&mut self, id: NodeId) -> Vec<Rect> {
-        let boxes = self.lay_out().boxes.iter();
+        let boxes = self.lay_out_boxes().boxes.iter();
         let own = boxes.filter(|(_, node)| *node == id);
         own.map(|(area, _)| Rect {
             x: area.x,
@@ -270,7 +295,7 @@ impl Page for Stage {
 
     fn hit(&mut self, x: f32, y: f32) -> Option<NodeId> {
         let y = y + self.look.scroll;
-        let mut boxes = self.lay_out().boxes.iter();
+        let mut boxes = self.lay_out_boxes().seen_boxes();
         Some(boxes.rfind(|(area, _)| area.contains(x, y))?.1)
     }
 

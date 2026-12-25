@@ -26,12 +26,17 @@ impl Cell<'_> {
     }
 }
 
+/// A row and its group, and the cells if no element is the row.
+type Row<'a> = (Option<Elem<'a>>, Option<Elem<'a>>, Vec<Elem<'a>>);
+
 #[derive(Default)]
 struct Grid<'a> {
     cells: Vec<Cell<'a>>,
     /// The rows and the group that each one belongs to.
     rows: Vec<(Option<Elem<'a>>, Option<Elem<'a>>)>,
     captions: Vec<Elem<'a>>,
+    /// What is inside the table, but placed by `position`.
+    absolute: Vec<Elem<'a>>,
     /// `<col>` elements by column.
     cols: Vec<Elem<'a>>,
     columns: Vec<Column>,
@@ -112,13 +117,19 @@ impl<'a> Flow<'a> {
     /// Sorts the parts of a table into rows and columns.
     fn grid_of(&mut self, table: Elem<'a>) -> Grid<'a> {
         let mut grid = Grid::default();
-        let mut groups: [Vec<(Option<Elem<'a>>, Option<Elem<'a>>)>; 3] = Default::default();
-        // Cells that stand directly in the table share one unnamed row.
-        let mut loose: Vec<Elem<'a>> = Vec::new();
-        let mut loose_at = None;
+        let mut groups: [Vec<Row<'a>>; 3] = Default::default();
+        // Whether the last thing was a cell without a row. All of these in a run share one.
+        let mut run = false;
         for kid in self.parts(table) {
             let display = kid.style.display;
             match display {
+                _ if kid.style.is_absolute() => {
+                    // It can already be in the cell for what is no part of the table.
+                    if self.styles.cell(table.id).is_none() {
+                        grid.absolute.push(kid);
+                    }
+                    continue;
+                }
                 Display::TableCaption => grid.captions.push(kid),
                 Display::TableColumn => self.add_cols(kid, &mut grid),
                 Display::TableColumnGroup => {
@@ -138,37 +149,36 @@ impl<'a> Flow<'a> {
                         Display::TableBody => 1,
                         _ => 2,
                     };
-                    let rows = self.kids(kid);
-                    let rows = rows.into_iter().filter(|row| is_row(row.style.display));
-                    groups[place].extend(rows.map(|row| (Some(row), Some(kid))));
-                }
-                _ if is_row(display) => groups[1].push((Some(kid), None)),
-                _ if self.is_blank(kid) => {}
-                _ => {
-                    if loose_at.is_none() {
-                        loose_at = Some(groups[1].len());
-                        groups[1].push((None, None));
+                    let rows = &mut groups[place];
+                    let mut run = false;
+                    for row in self.kids(kid) {
+                        if row.style.is_absolute() {
+                            grid.absolute.push(row);
+                        }
+                        self.add_row(rows, row, Some(kid), &mut run);
                     }
-                    loose.push(kid);
+                }
+                _ => {
+                    self.add_row(&mut groups[1], kid, None, &mut run);
+                    continue;
                 }
             }
+            run = false;
         }
-        let loose_row = loose_at.map(|at| groups[0].len() + at);
 
         // First free row of every column, because of cells that span rows.
         let mut free: Vec<usize> = Vec::new();
         let mut row = 0;
         for group in groups {
             let end = row + group.len();
-            for (elem, parent) in group {
-                let cells = match elem {
-                    Some(elem) => self.kids(elem),
-                    None if loose_row == Some(row) => std::mem::take(&mut loose),
-                    None => Vec::new(),
-                };
+            for (elem, parent, loose) in group {
+                let cells = elem.map_or(loose, |elem| self.kids(elem));
                 let mut column = 0;
                 for cell in cells {
                     if self.is_blank(cell) {
+                        if cell.style.is_absolute() {
+                            grid.absolute.push(cell);
+                        }
                         continue;
                     }
                     while free.get(column).is_some_and(|free| *free > row) {
@@ -208,6 +218,26 @@ impl<'a> Flow<'a> {
         grid.gaps = gaps(table.style, &grid.cells);
         self.measure_columns(table, &mut grid);
         grid
+    }
+
+    /// Adds a row, or a cell that has none.
+    fn add_row(
+        &self,
+        rows: &mut Vec<Row<'a>>,
+        kid: Elem<'a>,
+        group: Option<Elem<'a>>,
+        run: &mut bool,
+    ) {
+        if is_row(kid.style.display) {
+            *run = false;
+            rows.push((Some(kid), group, Vec::new()));
+        } else if !self.is_blank(kid) {
+            match rows.last_mut().filter(|_| *run) {
+                Some((_, _, cells)) => cells.push(kid),
+                None => rows.push((None, group, vec![kid])),
+            }
+            *run = true;
+        }
     }
 
     /// White space between the parts of a table is not a cell.
@@ -382,6 +412,10 @@ impl<'a> Flow<'a> {
         let fills = self.reserve(style);
         let edge = grid.gaps.edge;
         top += edges.top + edge.0;
+        self.cx.y = top;
+        for kid in &grid.absolute {
+            self.absolute(*kid);
+        }
         let baseline = self.rows(&grid, top, own_height.map(|h| h - along(edges)));
         let bottom = self.cx.y + edge.2 + edges.bottom;
         let bottom = bottom.max(start + own_height.unwrap_or(0.0));

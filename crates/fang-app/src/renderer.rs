@@ -931,10 +931,12 @@ impl<W: Write> Renderer<W> {
 
     /// Makes sure that there is a layout. `current`: it must not be older than the document.
     fn lay_out(&mut self, current: bool) -> io::Result<()> {
-        if let Some(stage) = &mut self.stage
-            && (current || stage.layout.is_none())
-        {
-            stage.lay_out();
+        if let Some(stage) = &mut self.stage {
+            if current || stage.layout.is_none() {
+                stage.lay_out();
+            } else {
+                stage.place();
+            }
         }
         self.ask_fonts()
     }
@@ -1067,7 +1069,7 @@ impl<W: Write> Renderer<W> {
                     scroll: first,
                     ..*old
                 };
-                same == place && !content.has_popup() && !layout.has_fixed_pictures()
+                same == place && !content.has_popup() && !layout.moves_with_view()
             });
             // Only the rows that come into view are painted.
             let rows = match old {

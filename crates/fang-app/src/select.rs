@@ -52,6 +52,8 @@ fn visible(char: char) -> bool {
 }
 
 struct Line<'a> {
+    page: &'a Page,
+    item: usize,
     x: f32,
     baseline: f32,
     text: &'a str,
@@ -60,7 +62,8 @@ struct Line<'a> {
 }
 
 fn lines(page: &Page) -> impl Iterator<Item = Line<'_>> {
-    page.items.iter().filter_map(|item| match item {
+    let items = page.items.iter().enumerate();
+    items.filter_map(move |(at, item)| match item {
         Item::Text {
             x,
             baseline,
@@ -69,6 +72,8 @@ fn lines(page: &Page) -> impl Iterator<Item = Line<'_>> {
             end,
             ..
         } => Some(Line {
+            page,
+            item: at,
             x: *x,
             baseline: *baseline,
             text,
@@ -84,14 +89,20 @@ impl Line<'_> {
         self.text.chars().filter(|char| visible(*char)).count()
     }
 
+    /// Where the text can be seen. In a box that scrolls it can be hidden.
     fn area(&self, fonts: &Fonts) -> Rect {
+        self.seen(fonts, self.x, fonts.width(self.font, self.text))
+    }
+
+    fn seen(&self, fonts: &Fonts, x: f32, width: f32) -> Rect {
         let metrics = fonts.metrics(self.font);
-        Rect {
-            x: self.x,
+        let area = Rect {
+            x,
             y: self.baseline - metrics.ascent,
-            width: fonts.width(self.font, self.text),
+            width,
             height: metrics.ascent + metrics.descent,
-        }
+        };
+        area.intersect(&self.page.clip_of(self.item))
     }
 
     /// The byte of the visible character with this number, or the end.
@@ -150,6 +161,9 @@ pub fn at(page: &Page, fonts: &Fonts, (x, y): (f32, f32)) -> Option<usize> {
             continue;
         }
         let area = line.area(fonts);
+        if area.height <= 0.0 && !line.text.is_empty() {
+            continue;
+        }
         let (dx, dy) = (
             away(x, area.x, area.width),
             away(y, area.y, area.height.max(1.0)),
@@ -309,11 +323,7 @@ fn areas(page: &Page, fonts: &Fonts, range: Range<usize>, view: Range<f32>) -> V
             part.end = line.text.len();
         }
         let place = fonts.place(line.font, line.text, part);
-        areas.push(Rect {
-            x: line.x + place.start,
-            width: place.end - place.start,
-            ..line.area(fonts)
-        });
+        areas.push(line.seen(fonts, line.x + place.start, place.end - place.start));
     }
     areas
 }
@@ -454,6 +464,26 @@ mod tests {
         assert_eq!(word(100), "");
         let all = copy(&page, &fonts, paragraph(&page, &fonts, 6));
         assert_eq!(all, "Işık güzel-dir, ok");
+    }
+
+    #[test]
+    fn selects_only_what_a_box_shows() {
+        let html = "<div style='overflow:auto; height:20px; line-height:20px'>\
+                    one<br>two<br>three</div><p>below";
+        let fonts = Fonts::new();
+        let mut page = page(html, &fonts);
+        let area = lines(&page).next().unwrap().area(&fonts);
+        let place = (area.x + 1.0, area.y + 5.0);
+        assert_eq!(at(&page, &fonts, place), Some(0));
+        assert!(!is_text(&page, &fonts, (place.0, place.1 + 20.0)));
+        let (node, _) = page.wheel(place.0, place.1, 1.0).unwrap();
+        page.scroll_box(node, (0.0, 20.0));
+        assert_eq!(at(&page, &fonts, place), Some(3));
+        // All of it is copied, but nothing is painted over the text below.
+        let seen = areas(&page, &fonts, 0..11, 0.0..300.0);
+        let seen: Vec<_> = seen.iter().filter(|area| !area.is_empty()).collect();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(copy(&page, &fonts, 0..11), "one\ntwo\nthree");
     }
 
     #[test]

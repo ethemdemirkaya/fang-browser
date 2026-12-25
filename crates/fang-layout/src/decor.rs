@@ -18,7 +18,7 @@ pub(crate) fn groups(style: &Style) -> (bool, bool) {
     let mixed =
         decor.opacity < 1.0 || !decor.filters.is_empty() || !decor.masks.is_empty() || turns(style);
     let is_round = !decor.radius.iter().all(|corner| is_sharp(*corner));
-    (mixed, is_round && style.overflow != Overflow::Visible)
+    (mixed, is_round && style.overflow() != Overflow::Visible)
 }
 
 /// Whether `transform` does more than moving the box.

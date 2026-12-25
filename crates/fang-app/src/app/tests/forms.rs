@@ -584,3 +584,29 @@ fn the_shields_note_no_password() {
     browser.close();
     assert_nothing_kept(&dir, "parolam");
 }
+
+#[test]
+fn the_wheel_scrolls_the_box_under_the_mouse() {
+    let page = "<style>nav { height: 100px; width: 200px; overflow: auto } nav a { display: \
+        block; height: 100px } header { position: fixed; top: 0; right: 0 }</style>\
+        <nav><a href='/one'>one</a><a href='/two'>two</a><a href='/three'>three</a></nav>\
+        <header>x</header><p style='height: 3000px'>";
+    let (dir, (site, _)) = (TempDir::new(), server(page));
+    let mut browser = Browser::start(dir.path(), Some(&site));
+    let (x, y) = (12.0, browser.app.top() + 50.0);
+    let link = |browser: &mut Browser, (x, y): (f32, f32), steps: f32| {
+        browser.app.mouse_moved(x, y);
+        browser.settle();
+        browser.app.wheel(steps);
+        browser.settle();
+        let link = browser.app.link().map(|link| link.path().to_string());
+        link.unwrap_or_default()
+    };
+    assert_eq!(link(&mut browser, (x, y), 0.0), "/one");
+    assert_eq!(link(&mut browser, (x, y), -1.0), "/two");
+    assert_eq!(link(&mut browser, (x, y), -1.0), "/three");
+    assert_eq!(browser.app.tabs.current().scroll, 0.0);
+    // At its end the page goes on. Small steps are shown at once.
+    link(&mut browser, (x, y), -0.2);
+    assert_eq!(browser.app.tabs.current().scroll, 20.0);
+}

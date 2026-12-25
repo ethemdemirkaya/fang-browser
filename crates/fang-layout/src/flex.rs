@@ -10,6 +10,7 @@ use fang_css::{Edges, ItemAlign, Justify, Overflow, Size, Style};
 /// thousands of limited items must not take quadratic time.
 const MAX_ROUNDS: usize = 32;
 
+#[derive(Clone, Copy)]
 struct FlexItem<'a> {
     elem: Elem<'a>,
     margin: Edges<f32>,
@@ -56,6 +57,15 @@ pub(crate) fn align_offset(align: ItemAlign, start: Size, end: Size, free: f32) 
             ItemAlign::Center => Some(free / 2.0),
             ItemAlign::End => Some(free),
         },
+    }
+}
+
+/// The part of the free space before an item with this alignment.
+pub(crate) fn share(align: ItemAlign) -> f32 {
+    match align {
+        ItemAlign::Center => 0.5,
+        ItemAlign::End => 1.0,
+        _ => 0.0,
     }
 }
 
@@ -193,10 +203,55 @@ impl<'a> Flow<'a> {
         all
     }
 
+    /// Puts the absolutely positioned boxes between two places of the list where they would be
+    /// if each one were the only item. `shares` tells where that is.
+    pub fn align_absolute(
+        &mut self,
+        range: std::ops::Range<usize>,
+        area: Rect,
+        shares: impl Fn(&Style) -> (f32, f32),
+    ) {
+        for waiting in &mut self.waiting[range] {
+            waiting.share = shares(waiting.elem.style);
+            waiting.x = area.x + area.width * waiting.share.0;
+            waiting.y = area.y + area.height * waiting.share.1;
+        }
+    }
+
     /// Lays out the content of a flex box.
     pub fn flex(&mut self, elem: Elem<'a>) {
         let mut items = self.items(elem);
+        let first = self.waiting.len();
         self.split_absolute(&mut items);
+        let absolute = first..self.waiting.len();
+        let top = self.cx.y;
+        self.flex_items(elem, items);
+        let area = Rect {
+            x: self.cx.left,
+            y: top,
+            width: self.cx.width,
+            height: self.cx.y - top,
+        };
+        let container = elem.style;
+        self.align_absolute(absolute, area, |style| {
+            let rare = container.rare();
+            let flip = |share: f32, flip: bool| if flip { 1.0 - share } else { share };
+            let main = match rare.justify_content {
+                Justify::Center | Justify::Around | Justify::Evenly => 0.5,
+                Justify::End => 1.0,
+                _ => 0.0,
+            };
+            let main = flip(main, rare.flex_reverse);
+            let cross = share(cross_align(style, container));
+            if rare.flex_column {
+                (flip(cross, container.rtl), main)
+            } else {
+                (flip(main, container.rtl), cross)
+            }
+        });
+    }
+
+    fn flex_items(&mut self, elem: Elem<'a>, items: Vec<Elem<'a>>) {
         if elem.style.rare().flex_column {
             self.flex_column(elem.style, items);
         } else {
@@ -225,7 +280,7 @@ impl<'a> Flow<'a> {
         let min = match self.css_width(elem, style.min_width, base, free) {
             Some(min) => min,
             // Items do not get narrower than their longest word, unless they may hide it.
-            None if elem.overflow() != Overflow::Visible => sides,
+            None if elem.overflow() > Overflow::Clip => sides,
             None => {
                 let content = self.content_widths(elem).min;
                 own.map_or(content, |own| own.min(content)).min(max)
@@ -268,7 +323,23 @@ impl<'a> Flow<'a> {
             let edges: f32 = items.iter().map(|item| across(item.margin)).sum();
             let gaps = gap * items.len().saturating_sub(1) as f32;
             resolve(items, width - edges - gaps);
-            rows.push(self.flex_line(style, items, gap, known));
+            let attempt = self.attempt();
+            let mut row = self.flex_line(style, items, gap, known);
+            if known.is_none() {
+                let mut height = row.height;
+                if lines.len() == 1 {
+                    height = height.max(self.cx.height.unwrap_or(self.cx.min_height));
+                }
+                let changes = row.placed.iter().any(|(placed, margin, _, stretches)| {
+                    *stretches
+                        && height - along(*margin) - placed.rect.height > 0.5
+                        && self.uses_height(placed.elem)
+                });
+                if changes && self.undo(&attempt) {
+                    row = self.flex_line(style, items, gap, Some(height));
+                }
+            }
+            rows.push(row);
         }
 
         let gaps = row_gap * (rows.len() - 1) as f32;
@@ -341,7 +412,7 @@ impl<'a> Flow<'a> {
                 && align_offset(align, own.margin.top, own.margin.bottom, 0.0).is_none();
             let height = known
                 .filter(|_| stretches)
-                .map(|height| (height - along(item.margin)).max(0.0));
+                .map(|height| self.limited(own, (height - along(item.margin)).max(0.0)));
             let placed = self.boxed(item.elem, self.cx.left + left, 0.0, item.size, height);
             x += item.size + after + gap + between;
             x += auto * is_auto(autos.1) as f32;
@@ -379,12 +450,19 @@ impl<'a> Flow<'a> {
         self.cx.last_baseline = self.cx.baseline;
     }
 
-    /// Makes a finished item higher, within its own limits.
-    pub fn stretch_item(&mut self, placed: &mut Placed<'a>, height: f32) {
-        let style = placed.elem.style;
+    /// Applies `min-height` and `max-height` to the height of a border box.
+    pub fn limited(&self, style: &Style, height: f32) -> f32 {
         let sides = along(sides(style, self.cx.width));
         let max = self.css_height(style, style.max_height, sides);
-        let height = height.min(max.map_or(f32::INFINITY, |max| max + sides));
+        let min = self.css_height(style, style.min_height, sides);
+        height
+            .min(max.map_or(f32::INFINITY, |max| max + sides))
+            .max(min.map_or(0.0, |min| min + sides))
+    }
+
+    /// Makes a finished item higher, within its own limits.
+    pub fn stretch_item(&mut self, placed: &mut Placed<'a>, height: f32) {
+        let height = self.limited(placed.elem.style, height);
         if height > placed.rect.height {
             let rect = Rect {
                 height,
@@ -395,44 +473,127 @@ impl<'a> Flow<'a> {
     }
 
     fn flex_column(&mut self, style: &'a Style, elems: Vec<Elem<'a>>) {
-        let rare = style.rare();
         let (_, gap) = self.gaps(style);
-        let mut placed = Vec::with_capacity(elems.len());
-        let (mut used, mut grow, mut autos) = (-gap, 0.0, 0.0);
-        for elem in elems {
-            let own = elem.style;
-            let margin = margins(own, self.cx.width);
-            let free = self.cx.width - across(margin);
-            let align = cross_align(own, style);
-            let fixed = align_offset(align, own.margin.left, own.margin.right, 0.0).is_some();
-            let width = self.item_width(elem, free, fixed);
-            let room = free - width;
-            let own_ends = ends(own.margin, style.rtl);
-            let shift = align_offset(align, own_ends.0, own_ends.1, room).unwrap_or(0.0);
-            let x = self.cx.left + margin.left + if style.rtl { room - shift } else { shift };
-            let mut item = self.boxed(elem, x, 0.0, width, None);
-            let sides = along(sides(own, self.cx.width));
-            if let Some(basis) = self.css_height(own, own.rare().flex_basis, sides) {
-                self.stretch_item(&mut item, basis + sides);
-            }
-            used += item.rect.height + along(margin) + gap;
-            grow += own.rare().flex_grow;
-            for side in [own.margin.top, own.margin.bottom] {
-                autos += if side == Size::Auto { 1.0 } else { 0.0 };
-            }
-            placed.push((item, margin));
-        }
-        let used = used.max(0.0);
+        let attempt = self.attempt();
+        // The content decides the height of most items, so these are laid out first.
+        let mut columns: Vec<ColumnItem> = elems
+            .into_iter()
+            .map(|elem| self.column_item(style, elem))
+            .collect();
+        let gaps = gap * columns.len().saturating_sub(1) as f32;
+        let edges: f32 = columns.iter().map(|item| along(item.item.margin)).sum();
+        let used: f32 = columns.iter().map(|item| item.item.size).sum();
+        let used = used + gaps + edges;
         let wanted = self.cx.height.unwrap_or(used.max(self.cx.min_height));
-        let mut free = (wanted - used).max(0.0);
-        let mut share = 0.0;
-        if grow > 0.0 {
-            share = free / grow.max(1.0);
-            free -= share * grow;
+        let mut items: Vec<_> = columns.iter().map(|item| item.item).collect();
+        resolve(&mut items, wanted - gaps - edges);
+
+        let changes =
+            |item: &FlexItem, placed: &Placed| (item.size - placed.rect.height).abs() > 0.5;
+        let mut again = false;
+        for (item, column) in items.iter().zip(&columns) {
+            again |= match &column.placed {
+                Some(placed) => {
+                    changes(item, placed)
+                        && (item.size < placed.rect.height || self.uses_height(item.elem))
+                }
+                None => true,
+            };
         }
+        let known = columns.iter().any(|column| column.placed.is_some());
+        if again && (!known || self.undo(&attempt)) {
+            for (item, column) in items.iter().zip(&mut columns) {
+                let same = column
+                    .placed
+                    .as_ref()
+                    .is_some_and(|placed| !changes(item, placed));
+                let height = (!same).then_some(item.size);
+                column.placed = Some(self.boxed(item.elem, column.x, 0.0, column.width, height));
+            }
+        }
+        let mut placed = Vec::with_capacity(columns.len());
+        for (item, column) in items.iter().zip(columns) {
+            let done = match column.placed {
+                Some(mut done) => {
+                    self.stretch_item(&mut done, item.size);
+                    done
+                }
+                None => self.boxed(item.elem, column.x, 0.0, column.width, Some(item.size)),
+            };
+            placed.push((done, item.margin));
+        }
+        self.place_column(style, placed, gap, wanted);
+    }
+
+    /// Finds the width of an item in a column, and how high it wants to be.
+    fn column_item(&mut self, style: &'a Style, elem: Elem<'a>) -> ColumnItem<'a> {
+        let own = elem.style;
+        let margin = margins(own, self.cx.width);
+        let free = self.cx.width - across(margin);
+        let align = cross_align(own, style);
+        let fixed = align_offset(align, own.margin.left, own.margin.right, 0.0).is_some();
+        let width = self.item_width(elem, free, fixed);
+        let room = free - width;
+        let own_ends = ends(own.margin, style.rtl);
+        let shift = align_offset(align, own_ends.0, own_ends.1, room).unwrap_or(0.0);
+        let x = self.cx.left + margin.left + if style.rtl { room - shift } else { shift };
+
+        let sides = along(sides(own, self.cx.width));
+        let basis = self.css_height(own, own.rare().flex_basis, sides);
+        let basis = basis.map(|basis| basis + sides);
+        let min = self.css_height(own, own.min_height, sides);
+        // An item that hides or scrolls its content can get lower than that.
+        let min = min.map(|min| min + sides).or_else(|| {
+            let hides = elem.overflow_y() > Overflow::Clip && own.min_height == Size::Auto;
+            hides.then_some(sides)
+        });
+        let max = self.css_height(own, own.max_height, sides);
+        let max = max.map_or(f32::INFINITY, |max| max + sides);
+        let placed = match (basis, min) {
+            (Some(_), Some(_)) if self.cx.height.is_some() => None,
+            _ => Some(self.boxed(elem, x, 0.0, width, None)),
+        };
+        let natural = placed.as_ref().map_or(0.0, |placed| placed.rect.height);
+        let base = basis.unwrap_or(natural);
+        let min = min.unwrap_or(natural).min(max);
+        ColumnItem {
+            item: FlexItem {
+                elem,
+                margin,
+                base,
+                min,
+                max,
+                size: base.min(max).max(min),
+                settled: false,
+            },
+            x,
+            width,
+            placed,
+        }
+    }
+
+    /// Moves the finished items of a column to their places.
+    fn place_column(
+        &mut self,
+        style: &'a Style,
+        mut placed: Vec<(Placed<'a>, Edges<f32>)>,
+        gap: f32,
+        wanted: f32,
+    ) {
+        let rare = style.rare();
+        let heights = placed
+            .iter()
+            .map(|(item, margin)| item.rect.height + along(*margin));
+        let used = heights.sum::<f32>() + gap * placed.len().saturating_sub(1) as f32;
+        let mut free = (wanted - used).max(0.0);
+        let sides = placed.iter().flat_map(|(item, _)| {
+            let margin = item.elem.style.margin;
+            [margin.top, margin.bottom]
+        });
+        let autos = sides.filter(|side| *side == Size::Auto).count();
         let mut auto = 0.0;
-        if autos > 0.0 {
-            auto = free / autos;
+        if autos > 0 {
+            auto = free / autos as f32;
             free = 0.0;
         }
         let (first, between) = distribute(rare.justify_content, free, placed.len());
@@ -440,10 +601,6 @@ impl<'a> Flow<'a> {
         let mut y = first;
         for (item, margin) in &mut placed {
             let own = item.elem.style;
-            let extra = share * own.rare().flex_grow;
-            if extra > 0.0 {
-                self.stretch_item(item, item.rect.height + extra);
-            }
             let height = item.rect.height;
             y += margin.top;
             if own.margin.top == Size::Auto {
@@ -466,6 +623,15 @@ impl<'a> Flow<'a> {
         self.cx.last_baseline = self.cx.baseline;
         self.cx.y += end;
     }
+}
+
+/// An item of a column. Its sizes are heights.
+struct ColumnItem<'a> {
+    item: FlexItem<'a>,
+    x: f32,
+    width: f32,
+    /// The finished box, if its content was needed to find the height.
+    placed: Option<Placed<'a>>,
 }
 
 struct FlexLine<'a> {

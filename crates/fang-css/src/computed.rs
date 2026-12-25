@@ -161,11 +161,9 @@ pub fn computed(style: &Style, property: &str, area: Option<(f32, f32)>) -> Opti
             Clear::Right => "right",
             Clear::Both => "both",
         },
-        "overflow" | "overflow-x" | "overflow-y" => match style.overflow {
-            Overflow::Visible => "visible",
-            Overflow::Hidden => "hidden",
-            Overflow::Scroll => "auto",
-        },
+        "overflow" => overflow(style.overflow()),
+        "overflow-x" => overflow(style.overflow_x),
+        "overflow-y" => overflow(style.overflow_y),
         "box-sizing" => match style.border_box {
             true => "border-box",
             false => "content-box",
@@ -345,6 +343,15 @@ pub fn computed(style: &Style, property: &str, area: Option<(f32, f32)>) -> Opti
             }
         }
     })
+}
+
+fn overflow(overflow: Overflow) -> &'static str {
+    match overflow {
+        Overflow::Visible => "visible",
+        Overflow::Clip => "clip",
+        Overflow::Hidden => "hidden",
+        Overflow::Scroll => "auto",
+    }
 }
 
 #[cfg(test)]

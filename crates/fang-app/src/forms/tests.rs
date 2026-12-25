@@ -37,7 +37,9 @@ impl Sheet {
             width: LOOK.width,
             height: LOOK.height,
         };
-        self.content.layout(&self.fonts, view)
+        let mut page = self.content.layout(&self.fonts, view);
+        self.content.place(&mut page, LOOK);
+        page
     }
 
     fn input(&mut self, input: Input) {
@@ -200,6 +202,45 @@ fn text_areas_have_lines_and_scroll() {
     sheet.click_at(3.0, 8.0, 3);
     sheet.text("new");
     assert!(sheet.value("a").starts_with("new"));
+}
+
+#[test]
+fn boxes_of_the_page_scroll() {
+    let mut sheet = Sheet::new(
+        "<div style='height:60px; overflow:auto'><input id=a><input id=b><input id=c><input id=d>\
+         </div>",
+    );
+    let at = |sheet: &mut Sheet| {
+        let status = sheet.status(Some((20.0, 15.0)));
+        (status.up, status.down)
+    };
+    assert_eq!(at(&mut sheet), (false, true));
+    let (x, y) = (20.0, 15.0);
+    sheet.input(Input::Wheel { x, y, by: 30.0 });
+    assert_eq!(at(&mut sheet), (true, true));
+    sheet.click(0);
+    assert_eq!(sheet.content.forms.focus, Some(sheet.node("b")));
+    // The focus is always scrolled into view.
+    sheet.key(Key::Tab);
+    sheet.key(Key::Tab);
+    assert_eq!(at(&mut sheet), (true, false));
+    assert!(sheet.out.is_empty());
+    // The bar at the right is pulled up again.
+    let (x, clicks, shift) = (LOOK.width - 3.0, 1, false);
+    sheet.input(Input::Press {
+        x,
+        y: 45.0,
+        clicks,
+        shift,
+    });
+    sheet.input(Input::Drag { x: 0.0, y: -50.0 });
+    assert_eq!(at(&mut sheet), (false, true));
+    sheet.input(Input::Release {
+        x: 0.0,
+        y: 15.0,
+        control: false,
+    });
+    assert_eq!(sheet.content.forms.focus, Some(sheet.node("d")));
 }
 
 #[test]

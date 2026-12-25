@@ -20,6 +20,7 @@ use fang_css::{State, States, Style, Styles};
 use fang_dom::{Document, NodeId};
 use fang_forms::{Controls, Fault, Kind, is_disabled};
 use fang_layout::{Control, Page, Rect, font, line};
+use fang_sandbox::message::Look;
 use fang_text::Fonts;
 use popup::Popup;
 use std::collections::HashMap;
@@ -82,6 +83,10 @@ pub struct Forms {
     bubble: Option<(NodeId, String)>,
     /// How far text and lists are scrolled.
     scrolls: HashMap<NodeId, f32>,
+    /// The same for boxes of the page with `overflow`, to the side and down.
+    boxes: HashMap<NodeId, (f32, f32)>,
+    /// The scroll bar that is pulled: its box, whether it goes down, and where it is held.
+    bar: Option<(NodeId, bool, f32)>,
     /// Where the cursor wants to be when it moves up and down.
     goal: Option<f32>,
     /// Letters that were typed to find an option, and when.
@@ -107,6 +112,8 @@ impl Default for Forms {
             popup: None,
             bubble: None,
             scrolls: HashMap::new(),
+            boxes: HashMap::new(),
+            bar: None,
             goal: None,
             typed: None,
             picking: None,
@@ -264,6 +271,7 @@ impl Forms {
         });
         self.bubble.take_if(|(id, _)| !doc.contains(*id));
         self.scrolls.retain(|id, _| doc.contains(*id));
+        self.boxes.retain(|id, _| doc.contains(*id));
     }
 
     /// The nodes that must stay.
@@ -271,6 +279,15 @@ impl Forms {
         let popup = self.popup.as_ref().map(|popup| popup.select);
         let own = [self.focus, self.active, self.picking, popup];
         own.into_iter().flatten()
+    }
+
+    /// Puts everything that scrolls on its own to where it belongs, for a page that is scrolled
+    /// to `look`.
+    pub fn place(&self, layout: &mut Page, look: Look) {
+        for (node, at) in &self.boxes {
+            layout.scroll_box(*node, *at);
+        }
+        layout.follow(look.scroll, look.width, look.height);
     }
 }
 
@@ -404,12 +421,12 @@ fn inside(layout: &Page, id: NodeId) -> Option<Rect> {
 
 /// All areas of an element on the page.
 fn areas(layout: &Page, id: NodeId) -> impl Iterator<Item = Rect> + '_ {
-    let own = layout.links.iter().filter(move |(_, node)| *node == id);
-    own.map(|(area, _)| *area)
+    let own = layout.areas().filter(move |(_, node)| *node == id);
+    own.map(|(area, _)| area)
 }
 
 /// The clickable element at this place of the page.
 fn hit(layout: &Page, x: f32, y: f32) -> Option<NodeId> {
-    let mut links = layout.links.iter();
-    Some(links.rfind(|(area, _)| area.contains(x, y))?.1)
+    let mut areas = layout.areas();
+    Some(areas.rfind(|(area, _)| area.contains(x, y))?.1)
 }

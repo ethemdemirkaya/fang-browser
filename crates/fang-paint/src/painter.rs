@@ -6,9 +6,10 @@ use crate::shape::pixels;
 use crate::{Canvas, Pictures, Place, blur, nearest};
 use fang_css::{Color, Edges, Filter, Picture, Shadow};
 use fang_image::Image;
-use fang_layout::{Effect, Group, Item, Matrix, Paint, Rect, Rounded, Shape, Tile};
+use fang_layout::{Effect, Group, Item, Matrix, Page, Paint, Rect, Rounded, Shape, Tile};
 use fang_text::{Font, Fonts};
 use std::cell::Cell;
+use std::ops::Range;
 
 /// Deeper groups are left out.
 const MAX_DEPTH: usize = 64;
@@ -19,6 +20,16 @@ const MAX_EFFORT: usize = 60;
 const MAX_COPIES: usize = 6;
 /// Repeated pictures with fewer pixels are put on the canvas pixel by pixel.
 const SMALL_TILE: f32 = 1024.0;
+
+/// Places of rectangles are exact to one part of a pixel in so many.
+const STEPS: f32 = 64.0;
+const FAR: f32 = 1e9;
+pub(crate) const EVERYWHERE: Rect = Rect {
+    x: -FAR,
+    y: -FAR,
+    width: 2.0 * FAR,
+    height: 2.0 * FAR,
+};
 
 /// Where a canvas lies on the page.
 #[derive(Clone, Copy)]
@@ -31,9 +42,49 @@ pub(crate) struct View {
     pub corner: (f32, f32),
     /// The first row of the window.
     pub window: f32,
+    /// Nothing outside is painted. It is counted like `corner`, and in whole numbers as well.
+    pub clip: Rect,
+}
+
+/// The part of `rect` in `clip`. What is not cut keeps exactly its numbers.
+fn cut(rect: Rect, clip: &Rect) -> Rect {
+    let is_inside = rect.x >= clip.x
+        && rect.y >= clip.y
+        && rect.x + rect.width <= clip.x + clip.width
+        && rect.y + rect.height <= clip.y + clip.height;
+    if is_inside {
+        rect
+    } else {
+        rect.intersect(clip)
+    }
 }
 
 impl View {
+    /// Allows to paint only in this part of the page.
+    fn within(&self, area: Rect) -> Self {
+        let edge = |at: f32, shift: f32| nearest(at * self.scale + shift).clamp(-FAR, FAR);
+        let (x, y) = (edge(area.x, self.shift.0), edge(area.y, self.shift.1));
+        let area = Rect {
+            x,
+            y,
+            width: edge(area.x + area.width, self.shift.0) - x,
+            height: edge(area.y + area.height, self.shift.1) - y,
+        };
+        Self {
+            clip: self.clip.intersect(&area),
+            ..*self
+        }
+    }
+
+    /// Where something can be painted, in pixels of the canvas. It can reach over its edges.
+    fn seen(&self) -> Rect {
+        Rect {
+            x: self.clip.x - self.corner.0,
+            y: self.clip.y - self.corner.1,
+            ..self.clip
+        }
+    }
+
     fn at(&self, x: f32, y: f32) -> (f32, f32) {
         (
             x * self.scale + self.shift.0 - self.corner.0,
@@ -42,12 +93,15 @@ impl View {
     }
 
     fn rect(&self, rect: Rect) -> Rect {
-        let (x, y) = self.at(rect.x, rect.y);
+        // In steps that can be added without an error. Otherwise an edge in the middle of a
+        // pixel could be rounded differently on another part of the page.
+        let edge = |at: f32, shift: f32| nearest((at * self.scale + shift) * STEPS) / STEPS;
+        let (x, y) = (edge(rect.x, self.shift.0), edge(rect.y, self.shift.1));
         Rect {
-            x,
-            y,
-            width: rect.width * self.scale,
-            height: rect.height * self.scale,
+            x: x - self.corner.0,
+            y: y - self.corner.1,
+            width: edge(rect.x + rect.width, self.shift.0) - x,
+            height: edge(rect.y + rect.height, self.shift.1) - y,
         }
     }
 
@@ -68,6 +122,7 @@ impl View {
 }
 
 pub(crate) struct Painter<'a> {
+    page: &'a Page,
     pub fonts: &'a Fonts,
     pub pictures: &'a dyn Pictures,
     /// Pixels that may still be painted with effects, and that may still be copied.
@@ -76,9 +131,15 @@ pub(crate) struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(fonts: &'a Fonts, pictures: &'a dyn Pictures, canvas: &Canvas) -> Self {
+    pub fn new(
+        page: &'a Page,
+        fonts: &'a Fonts,
+        pictures: &'a dyn Pictures,
+        canvas: &Canvas,
+    ) -> Self {
         let size = (canvas.width * canvas.height).max(1 << 18);
         Self {
+            page,
             fonts,
             pictures,
             effort: Cell::new(size * MAX_EFFORT),
@@ -107,27 +168,58 @@ impl<'a> Painter<'a> {
         true
     }
 
-    pub fn items(&self, items: &[Item], view: View, canvas: &mut Canvas, depth: usize) {
+    /// Paints some items. `group` is the item that opens the group around them.
+    pub fn items(
+        &self,
+        range: Range<usize>,
+        group: Option<usize>,
+        view: View,
+        canvas: &mut Canvas,
+        depth: usize,
+    ) {
         let window = Rect {
             x: 0.0,
             y: 0.0,
             width: canvas.width as f32,
             height: canvas.height as f32,
         };
-        let height = window.height;
-        let mut at = 0;
-        while let Some(item) = items.get(at) {
+        let (outer, all) = (view, window.height);
+        let (mut view, mut clip) = (view, Rect::default());
+        let (mut at, mut run) = (range.start, range.start);
+        while at < range.end {
+            if at >= run {
+                let (area, end) = self.page.cut(at, group);
+                view = outer.within(area);
+                (clip, run) = (view.seen(), end);
+            }
+            if clip.intersect(&window).is_empty() {
+                // What is in a group is cut by the boxes around it too.
+                match &self.page.items[at] {
+                    Item::Open(group) => at += group.count + 1,
+                    _ => at += 1,
+                }
+                continue;
+            }
+            let item = &self.page.items[at];
             at += 1;
             match item {
                 Item::Fill { rect, color } => {
                     let rect = view.rect(*rect);
-                    if rect.y < height && rect.y + rect.height > 0.0 {
-                        canvas.fill(rect, *color);
+                    if rect.y < all && rect.y + rect.height > 0.0 {
+                        let rect = cut(rect, &clip);
+                        if !rect.is_empty() {
+                            canvas.fill(rect, *color);
+                        }
                     }
                 }
-                Item::Image { rect, clip, node } => {
-                    let (rect, clip) = (view.rect(*rect), view.rect(*clip));
-                    if clip.y >= height || clip.y + clip.height <= 0.0 {
+                Item::Image {
+                    rect,
+                    clip: own,
+                    node,
+                } => {
+                    let (rect, own) = (view.rect(*rect), view.rect(*own));
+                    let clip = cut(own, &clip);
+                    if clip.intersect(&window).is_empty() {
                         continue;
                     }
                     let scale = view.scale;
@@ -155,20 +247,28 @@ impl<'a> Painter<'a> {
                 } => {
                     let (x, y) = view.at(*x, *baseline);
                     let font = font.scaled(view.scale);
-                    if y > -font.size && y < height + 2.0 * font.size {
-                        canvas.run(self.fonts, (x, y), text, font, *color, canvas.columns());
+                    if y > -font.size && y < all + 2.0 * font.size {
+                        let area = canvas.pixels_in(clip);
+                        canvas.run(self.fonts, (x, y), text, font, *color, area);
                     }
                 }
                 Item::Shape(shape) => {
-                    if !view.rect(shape.clip).intersect(&window).is_empty() {
-                        self.shape(shape, view, canvas);
+                    let own = view.rect(shape.clip);
+                    let own = match shape.paint {
+                        // Waves reach a little over their place.
+                        Paint::Line { .. } => own.grow(1.0),
+                        _ => own,
+                    };
+                    let clip = cut(own, &clip);
+                    if !clip.intersect(&window).is_empty() {
+                        self.shape(shape, clip, view, canvas);
                     }
                 }
                 Item::Open(group) => {
-                    let end = (at + group.count).min(items.len());
-                    let inside = &items[at..end];
-                    at = end;
-                    let area = view.rect(group.outside()).intersect(&window);
+                    let inside = at..(at + group.count).min(range.end);
+                    at = inside.end;
+                    let area = view.rect(group.outside()).intersect(&clip);
+                    let area = area.intersect(&window);
                     if !area.is_empty() && depth < MAX_DEPTH {
                         self.group(group, inside, area, view, canvas, depth + 1);
                     }
@@ -178,8 +278,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn shape(&self, shape: &Shape, view: View, canvas: &mut Canvas) {
-        let clip = view.rect(shape.clip);
+    fn shape(&self, shape: &Shape, clip: Rect, view: View, canvas: &mut Canvas) {
         match &shape.paint {
             Paint::Fill { area, color } => {
                 canvas.round(&view.rounded(area), |canvas| canvas.fill(clip, *color));
@@ -229,6 +328,7 @@ impl<'a> Painter<'a> {
             } => {
                 let (place, font) = (view.at(*x, *baseline), font.scaled(view.scale));
                 let radius = blur * view.scale / 2.0;
+                let clip = (view.rect(shape.clip), clip);
                 self.text_shadow((place, text, font), *color, radius, clip, canvas);
             }
         }
@@ -239,13 +339,13 @@ impl<'a> Painter<'a> {
         (place, text, font): ((f32, f32), &str, Font),
         color: Color,
         radius: f32,
-        clip: Rect,
+        (own, clip): (Rect, Rect),
         canvas: &mut Canvas,
     ) {
         if radius < 0.3 {
             return canvas.inside(clip, |canvas, (x, y)| {
                 let place = (place.0 - x, place.1 - y);
-                canvas.run(self.fonts, place, text, font, color, canvas.columns());
+                canvas.run(self.fonts, place, text, font, color, canvas.whole());
             });
         }
         let window = Rect {
@@ -254,8 +354,9 @@ impl<'a> Painter<'a> {
             width: canvas.width as f32,
             height: canvas.height as f32,
         };
-        // Letters just outside throw their shadow into the window too.
-        let area = clip.intersect(&window.grow(3.0 * radius + 3.0));
+        // Letters just outside throw their shadow into the visible part too.
+        let around = window.intersect(&clip).grow((3.0 * radius).ceil() + 3.0);
+        let area = own.intersect(&around);
         let (left, top) = (area.x.floor(), area.y.floor());
         let width = (area.x + area.width).ceil() - left;
         let height = (area.y + area.height).ceil() - top;
@@ -269,10 +370,11 @@ impl<'a> Painter<'a> {
             };
             let place = (place.0 - left, place.1 - top);
             let white = Color::WHITE;
-            layer.run(self.fonts, place, text, font, white, 0..width);
+            let whole = layer.whole();
+            layer.run(self.fonts, place, text, font, white, whole);
             let mut mask: Vec<u8> = black.iter().map(|pixel| *pixel as u8).collect();
             let corner = (left as i64, top as i64);
-            canvas.soft(&mut mask, corner, width, radius, color);
+            canvas.soft(&mut mask, corner, width, radius, color, clip);
         });
     }
 
@@ -383,16 +485,17 @@ impl<'a> Painter<'a> {
     fn group(
         &self,
         group: &Group,
-        items: &[Item],
+        items: Range<usize>,
         area: Rect,
         view: View,
         canvas: &mut Canvas,
         depth: usize,
     ) {
+        let opener = items.start.checked_sub(1);
         let (opacity, matrix, filters, masks) = match &group.effect {
             Effect::Round(shape) => {
                 return canvas.round(&view.rounded(shape), |canvas| {
-                    self.items(items, view, canvas, depth);
+                    self.items(items, opener, view, canvas, depth);
                 });
             }
             Effect::Mix {
@@ -418,9 +521,9 @@ impl<'a> Painter<'a> {
         };
         if let (Some(inner), true, true) = (direct, filters.is_empty(), masks.is_empty()) {
             let paint = |canvas: &mut Canvas, corner| {
-                self.items(items, inner.inside(corner), canvas, depth);
+                self.items(items.clone(), opener, inner.inside(corner), canvas, depth);
             };
-            if opacity >= 1.0 && group.clip.is_none() {
+            if opacity >= 1.0 {
                 return paint(canvas, (0.0, 0.0));
             }
             let part = (opacity * 255.0).round() as u8;
@@ -437,7 +540,9 @@ impl<'a> Painter<'a> {
                 let left = columns.start;
                 canvas.mixed(
                     area,
-                    |canvas, corner| self.items(items, inner.inside(corner), canvas, depth),
+                    |canvas, corner| {
+                        self.items(items.clone(), opener, inner.inside(corner), canvas, depth)
+                    },
                     |x, y| {
                         let mask = cover[(y - rows.start) * columns.len() + x - left];
                         (f32::from(mask) * opacity + 0.5) as u8
@@ -453,7 +558,7 @@ impl<'a> Painter<'a> {
     fn separate(
         &self,
         group: &Group,
-        items: &[Item],
+        items: Range<usize>,
         area: Rect,
         view: View,
         canvas: &mut Canvas,
@@ -480,6 +585,7 @@ impl<'a> Painter<'a> {
             shift: (0.0, 0.0),
             corner: (0.0, 0.0),
             window: view.window,
+            clip: EVERYWHERE,
         };
         let on_page = Rect {
             x: (area.x + view.corner.0 - view.shift.0) / view.scale,
@@ -507,7 +613,13 @@ impl<'a> Painter<'a> {
         self.with_copy(4 * width * height, || {
             let inner = inner.inside((left, top));
             let mut image = layer(width, height, |canvas| {
-                self.items(items, inner, canvas, depth);
+                self.items(
+                    items.clone(),
+                    items.start.checked_sub(1),
+                    inner,
+                    canvas,
+                    depth,
+                );
             });
             for filter in filters.iter() {
                 apply(filter, &mut image, inner.scale);
@@ -535,8 +647,8 @@ impl<'a> Painter<'a> {
         &self,
         masks: &[(Rounded, Tile)],
         view: View,
-        columns: &std::ops::Range<usize>,
-        rows: &std::ops::Range<usize>,
+        columns: &Range<usize>,
+        rows: &Range<usize>,
     ) -> Vec<u8> {
         let view = view.inside((columns.start as f32, rows.start as f32));
         let image = layer(columns.len(), rows.len(), |canvas| {

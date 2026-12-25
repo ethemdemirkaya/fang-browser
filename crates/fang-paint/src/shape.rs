@@ -256,7 +256,7 @@ impl Canvas<'_> {
             height: 5.0 * width,
             ..rect
         };
-        let (columns, rows) = pixels(around.intersect(&clip.grow(1.0)), self);
+        let (columns, rows) = pixels(around.intersect(&clip), self);
         for row in rows {
             for column in columns.clone() {
                 let (x, y) = (column as f32 + 0.5 - rect.x, row as f32 + 0.5 - rect.y);
@@ -283,7 +283,7 @@ impl Canvas<'_> {
         }
     }
 
-    /// Paints `color` where `mask` is white, after making it less sharp.
+    /// Paints `color` where `mask` is white, after making it less sharp, and only in `clip`.
     pub(crate) fn soft(
         &mut self,
         mask: &mut [u8],
@@ -291,18 +291,24 @@ impl Canvas<'_> {
         width: usize,
         radius: f32,
         color: Color,
+        clip: Rect,
     ) {
         let height = mask.len() / width.max(1);
+        let (columns, rows) = pixels(clip, self);
+        let (columns, rows) = (
+            columns.start as i64..columns.end as i64,
+            rows.start as i64..rows.end as i64,
+        );
         blur::blur(mask, width, 1, radius);
         for y in 0..height {
             let row = corner.1 + y as i64;
-            if row < 0 || row >= self.height as i64 {
+            if !rows.contains(&row) {
                 continue;
             }
             for x in 0..width {
                 let column = corner.0 + x as i64;
                 let part = mask[y * width + x];
-                if part > 0 && column >= 0 && column < self.width as i64 {
+                if part > 0 && columns.contains(&column) {
                     let place = row as usize * self.width + column as usize;
                     blend(&mut self.pixels[place], color, part);
                 }

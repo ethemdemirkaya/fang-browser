@@ -152,7 +152,7 @@ impl<'a> Flow<'a> {
         if let Some(alt) = self.alt(elem) {
             return self.measure_text(alt, elem.style, meter);
         }
-        for kid in self.kids(elem) {
+        for kid in self.boxes(elem) {
             self.measure_kid(kid, meter);
         }
     }

@@ -355,14 +355,192 @@ fn hides_overflow() {
                b{display:block; height:100px; width:100px; background:red}";
     let found = page("<div>one<br>two<br>three</div><p>next", css);
     assert_eq!(texts(&found).iter().filter(|text| text.2 < 40.0).count(), 2);
-    let area = fills(&page("<div><b></b></div>", css))[0];
-    assert_eq!((area.width, area.height), (50.0, 36.0));
-    let found = page("<div style='white-space:nowrap'>one two three four", css);
-    assert!(texts(&found)[0].0.len() < 12);
-    // A box that would scroll grows, because there are no scroll bars yet.
-    let found = page("<div style='overflow:auto'>one<br>two<br>three", css);
-    assert_eq!(texts(&found).len(), 3);
-    assert!(found.height >= 60.0);
+    let seen = |html: &str| seen(&page(html, css));
+    assert_eq!(seen("<div><b></b></div>"), [(0.0, 0.0, 50.0, 36.0)]);
+    // Also what is positioned inside, but not what belongs to a box outside.
+    let html = "<div POS><b style='position:absolute; top:30px'></b></div>";
+    let inside = html.replace("POS", "style='position:relative'");
+    assert_eq!(seen(&inside), [(0.0, 30.0, 50.0, 6.0)]);
+    assert_eq!(seen(html), [(0.0, 30.0, 100.0, 100.0)]);
+    // In one direction only.
+    let html = "<div style='overflow:visible; overflow-x:clip'><b></b></div>";
+    assert_eq!(seen(html), [(0.0, 0.0, 50.0, 100.0)]);
+}
+
+/// The visible parts of all filled areas.
+fn seen(page: &Page) -> Vec<(f32, f32, f32, f32)> {
+    let mut out = Vec::new();
+    for (at, item) in page.items.iter().enumerate() {
+        if let Item::Fill { rect, .. } = item {
+            let rect = rect.intersect(&page.clip_of(at));
+            if rect.width > 0.0 && rect.height > 0.0 {
+                out.push((rect.x, rect.y, rect.width, rect.height));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn scrolls_boxes() {
+    let css = "div{overflow:auto; width:100px; height:50px; padding-bottom:10px}
+               b{display:block; height:100px; background:red} a{display:block}
+               i{position:absolute; top:80px; width:5px; height:5px; background:red}";
+    let mut found = page(
+        "<p style='margin:0; height:20px'></p><div><b></b><a href=x>link</a></div>end",
+        css,
+    );
+    // The box keeps its size and gets a scroll bar.
+    assert_eq!(
+        seen(&found),
+        [(0.0, 20.0, 100.0, 60.0), (92.0, 20.0, 8.0, 28.125)]
+    );
+    assert!(find(&found, "end").1 < 100.0 && found.height < 101.0);
+    assert!(found.areas().next().is_none());
+    assert_eq!(found.can_scroll(50.0, 30.0), (false, true));
+    assert_eq!(found.can_scroll(50.0, 90.0), (false, false));
+    assert_eq!(found.wheel(50.0, 30.0, -10.0), None);
+    let (node, to) = found.wheel(50.0, 30.0, 1000.0).unwrap();
+    found.scroll_box(node, to);
+    assert_eq!(found.can_scroll(50.0, 30.0), (true, false));
+    // The space below the content is part of it.
+    let (area, link) = found.areas().next().unwrap();
+    assert_eq!(area.y + area.height, 70.0);
+    assert_eq!(found.uncover(link, area), None);
+    found.scroll_box(node, (0.0, 0.0));
+    let link_area = found.links[0].0;
+    let (_, to) = found.uncover(link, link_area).unwrap();
+    assert_eq!(to.1, link_area.y + link_area.height - 80.0);
+    // The bar can be pulled.
+    let (_, down, held) = found.bar_at(95.0, 25.0).unwrap();
+    assert_eq!((down, held), (true, 5.0));
+    let to = found.pull_bar(node, true, 1000.0).unwrap();
+    found.scroll_box(node, to);
+    assert_eq!(found.can_scroll(50.0, 30.0), (true, false));
+    assert!(found.bar_at(95.0, 25.0).is_none() && found.bar_at(95.0, 75.0).is_some());
+
+    // Positioned boxes scroll only if they belong to the box.
+    let html = |own: &str| format!("<div style='{own}'><b></b><i></i></div>");
+    for (own, y) in [("", 80.0), ("position:relative", 60.0)] {
+        let mut found = page(&html(own), css);
+        let (node, _) = found.wheel(5.0, 5.0, 1.0).unwrap();
+        found.scroll_box(node, (0.0, 20.0));
+        let mark = seen(&found).into_iter().find(|area| area.2 == 5.0);
+        assert_eq!(
+            mark.map(|area| area.1),
+            (y < 60.0 || own.is_empty()).then_some(y)
+        );
+    }
+}
+
+#[test]
+fn scrolls_to_the_side_and_in_boxes_inside() {
+    let css = "div{overflow:hidden auto; height:50px} p{margin:0; width:100px; overflow-x:auto}
+               b{display:block; width:300px; height:200px; background:red}";
+    let mut found = page("<div><p><b></b></p></div>", css);
+    let (outer, _) = found.wheel(5.0, 5.0, 10.0).unwrap();
+    found.scroll_box(outer, (50.0, 170.0));
+    // The inner box has a bar at its lower edge, and only that one moves to the side.
+    let (inner, down, _) = found.bar_at(5.0, 45.0).unwrap();
+    assert!(!down && inner != outer);
+    let to = found.pull_bar(inner, false, 1000.0).unwrap();
+    assert_eq!(to, (200.0, 0.0));
+    found.scroll_box(inner, to);
+    let red = fills(&found)[0];
+    assert_eq!((red.x, red.y), (-200.0, -150.0));
+}
+
+#[test]
+fn hides_the_bars_of_hidden_boxes() {
+    for css in ["visibility:hidden", "opacity:0"] {
+        let css = format!("div{{overflow:auto; height:50px; {css}}} p{{height:900px}}");
+        let found = page("<div><p></p></div>", &css);
+        assert_eq!(fills(&found), []);
+        assert!(found.wheel(5.0, 5.0, 10.0).is_none());
+    }
+}
+
+#[test]
+fn scrolls_boxes_in_groups() {
+    let css = "main{transform:scale(2); transform-origin:0 0; opacity:.5; width:100px}
+               div{overflow:auto; height:50px; border-radius:9px} a{display:block; height:80px;
+               background:red} a+a{background:blue}";
+    let html = "<main><div><a href=x></a><a href=y></a></div></main>";
+    let mut found = page(html, css);
+    // Links are where the person sees them, and the box is twice as large there.
+    let areas = |found: &Page| -> Vec<Rect> { found.areas().map(|(area, _)| area).collect() };
+    assert_eq!(areas(&found), [area(0.0, 0.0, 200.0, 100.0)]);
+    assert!(found.can_scroll(150.0, 90.0).1 && !found.can_scroll(150.0, 110.0).1);
+    let (node, _) = found.wheel(150.0, 90.0, 10.0).unwrap();
+    found.scroll_box(node, (0.0, 60.0));
+    assert_eq!(
+        areas(&found),
+        [area(0.0, 0.0, 200.0, 40.0), area(0.0, 40.0, 200.0, 60.0)]
+    );
+    let bounds = found.items.iter().filter_map(|item| match item {
+        Item::Open(group) => Some(group.bounds),
+        _ => None,
+    });
+    let bounds: Vec<_> = bounds.collect();
+    assert_eq!(bounds, [area(0.0, 0.0, 100.0, 50.0); 2]);
+    // Nobody can scroll what is in an invisible group.
+    let css = css.replace("opacity:.5", "opacity:0");
+    assert!(page(html, &css).wheel(5.0, 5.0, 10.0).is_none());
+}
+
+#[test]
+fn moves_fixed_boxes_with_turned_ones() {
+    let css = "main{transform:rotate(9deg); height:900px} b{position:fixed; top:0; left:0; \
+               width:9px; height:9px; background:red}";
+    let mut found = page("<main><b></b></main>", css);
+    assert!(!found.moves_with_view());
+    let old = fills(&found);
+    found.follow(200.0, 400.0, 300.0);
+    assert_eq!(fills(&found), old);
+}
+
+#[test]
+fn keeps_fixed_boxes_in_the_window() {
+    let css = "header{position:fixed; top:0; width:100%; height:20px; background:red}
+               main{height:2000px}";
+    let mut found = page("<header><label>x</label></header><main></main>", css);
+    assert_eq!(found.height, 2000.0);
+    for scroll in [500.0, 0.0, 33.0] {
+        found.follow(scroll, 400.0, 300.0);
+        assert_eq!(seen(&found), [(0.0, scroll, 400.0, 20.0)]);
+        assert_eq!(found.areas().next().unwrap().0.y, scroll);
+    }
+    // They do not make the page longer.
+    let found = page("<header style='top:290px'></header>x", css);
+    assert!(found.height < 30.0);
+}
+
+#[test]
+fn holds_sticky_boxes() {
+    let css =
+        "div{height:200px} b{position:sticky; top:10px; display:block; height:20px; background:red}
+               i{display:block; height:50px}";
+    let mut found = page("<div><i></i><b></b></div><main style='height:2000px'>", css);
+    let mut at = |scroll| {
+        found.follow(scroll, 400.0, 300.0);
+        fills(&found)[0].y
+    };
+    assert_eq!([at(0.0), at(40.0), at(100.0)], [50.0, 50.0, 110.0]);
+    // Not further than the box around it.
+    assert_eq!([at(180.0), at(1000.0), at(0.0)], [180.0, 180.0, 50.0]);
+
+    let html =
+        "<div style='overflow:auto; height:100px'><i></i><b></b><i style='height:500px'></i>";
+    let mut found = page(html, css);
+    let (node, _) = found.wheel(5.0, 5.0, 10.0).unwrap();
+    found.scroll_box(node, (0.0, 300.0));
+    found.follow(0.0, 400.0, 300.0);
+    assert_eq!(fills(&found)[0].y, 10.0);
+    // At the lower edge.
+    let html = "<main style='height:900px'></main><b style='top:auto; bottom:0'></b>";
+    let mut found = page(html, css);
+    found.follow(100.0, 400.0, 300.0);
+    assert_eq!(fills(&found)[0].y, 380.0);
 }
 
 #[test]
@@ -974,13 +1152,6 @@ fn keeps_words_that_fit_exactly() {
 }
 
 #[test]
-fn scrolling_boxes_make_room_for_everything() {
-    let css = "div{overflow:auto; max-height:50px} p{margin:0; max-height:10px}";
-    let found = page("<div><p>a<br>b<br>c<br>d</p></div>next", css);
-    assert!(find(&found, "next").1 > find(&found, "d").1);
-}
-
-#[test]
 fn closed_details_show_only_the_summary() {
     let html = "<style>p { display: block }</style><details><summary>a</summary><p>b</p></details>";
     let count = |html: &str| texts(&page(html, "summary{list-style:none}")).len();
@@ -1311,13 +1482,14 @@ fn cuts_what_is_moved_into_view() {
                transform:translateX(-100px)} li{float:left; list-style:none; width:100px; \
                height:10px; background:red} li+li{background:lime}";
     let found = page("<div><ul><li><li></ul></div>", css);
-    assert_eq!(fills(&found), [area(0.0, 0.0, 100.0, 10.0)]);
+    assert_eq!(seen(&found), [(0.0, 0.0, 100.0, 10.0)]);
+    assert_eq!(fills(&found).len(), 1);
     // Absolute boxes are cut by the box that they refer to.
     let css = "div{position:relative; width:50px; height:50px; overflow:hidden} \
                p{position:absolute; left:20px; top:0; width:100px; height:10px; \
                margin:0; background:red}";
     let found = page("<div><p></div>", css);
-    assert_eq!(fills(&found), [area(20.0, 0.0, 30.0, 10.0)]);
+    assert_eq!(seen(&found), [(20.0, 0.0, 30.0, 10.0)]);
 }
 
 #[test]
@@ -1463,4 +1635,175 @@ fn things_in_a_table_without_cells_share_one() {
     // Real cells stay next to it.
     let cells = texts("<div>a<b style='display:table-cell'>b</b></div>");
     assert!(cells[0].0 < cells[1].0 && cells[0].1 == cells[1].1);
+}
+
+#[test]
+fn tells_when_pixels_cannot_be_moved() {
+    let moves = |css: &str| {
+        let css = format!("div{{height:50px; background:red; {css}}} p{{height:900px}}");
+        page("<div><p></p></div>", &css).moves_with_view()
+    };
+    assert!(moves("position:fixed"));
+    assert!(moves("position:sticky; top:0"));
+    assert!(!moves("position:relative"));
+    assert!(!moves("overflow:auto"));
+}
+
+#[test]
+fn styles_the_first_letter() {
+    // Floats are painted after the text around them.
+    let css = "p{margin:0} p::first-letter{font-size:40px; float:left}";
+    let found = page("<p> “Once</p><p><b>x</b>y</p>", css);
+    let words: Vec<_> = texts(&found)
+        .iter()
+        .map(|text| text.0.to_string())
+        .collect();
+    assert_eq!(words, ["nce", "y", "“O", "x"]);
+    // Only the first letter of the block, and not of a box inside it.
+    let html = "<p><span style='display:inline-block'>ab</span>cd</p>";
+    let found = page(html, css);
+    assert_eq!(texts(&found).len(), 2);
+    for html in ["<p><br>ab</p>", "<p>عائلة</p>"] {
+        assert_eq!(texts(&page(html, css)).len(), 1, "{html}");
+    }
+}
+
+#[test]
+fn lays_out_flex_items_again() {
+    // Percentages count from the height that the row gives.
+    let html = "<b><i></i></b><b style='height:80px'></b>";
+    let css = "b{width:50px} i{display:block; height:50%; background:red}";
+    let html = format!("<div style='display:flex'>{html}</div>");
+    let red = page(&html, css);
+    assert_eq!(fills(&red)[0].height, 40.0);
+
+    // A column takes space from what can scroll.
+    let css = "div{display:flex; flex-direction:column; height:100px}
+               main{overflow:auto; background:red} p{margin:0; height:500px}
+               footer{height:20px; background:blue}";
+    let found = page("<div><main><p></p></main><footer></footer></div>", css);
+    let boxes: Vec<_> = fills(&found).iter().map(|b| (b.y, b.height)).collect();
+    assert!(boxes.contains(&(0.0, 80.0)), "{boxes:?}");
+    assert!(boxes.contains(&(80.0, 20.0)), "{boxes:?}");
+}
+
+#[test]
+fn ends_with_flex_boxes_inside_each_other() {
+    // Every level is laid out twice, which must not double the work each time.
+    let html = "<div>".repeat(45) + "<i></i>";
+    let html = html.repeat(40);
+    let css = "div{display:flex; min-height:300px} i{height:50%; background:red}";
+    let start = std::time::Instant::now();
+    page(&html, css);
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn aligns_absolute_boxes_in_flex_and_grid() {
+    let css = "b{position:absolute; width:20px; height:10px; background:red}";
+    for (display, item) in [
+        ("flex; justify-content:center; align-items:center", ""),
+        ("grid; justify-items:center; align-items:center", ""),
+        ("grid", "justify-self:center; align-self:center"),
+    ] {
+        let html = format!(
+            "<div style='display:{display}; width:100px; height:50px'><b style='{item}'></b></div>"
+        );
+        let found = page(&html, css);
+        let red = fills(&found)[0];
+        assert_eq!((red.x, red.y), (40.0, 20.0), "{display}");
+    }
+}
+
+#[test]
+fn completes_tables() {
+    // Cells that stand alone get a row and a table around them, in a line too.
+    let css = "i{display:table-cell; width:30px; height:10px; background:red}
+               u{display:table-row}";
+    let at = |html: &str| -> Vec<(f32, f32)> {
+        let found = page(html, css);
+        fills(&found).iter().map(|b| (b.x, b.y)).collect()
+    };
+    assert_eq!(at("<div><i></i> <i></i></div>"), [(0.0, 0.0), (30.0, 0.0)]);
+    assert_eq!(
+        at("<div><u><i></i></u><i></i></div>"),
+        [(0.0, 0.0), (0.0, 10.0)]
+    );
+    assert_eq!(
+        at("<div><i></i><p style='margin:0; height:5px'></p><i></i></div>").len(),
+        2
+    );
+}
+
+#[test]
+fn survives_absolute_boxes_in_positioned_lines() {
+    let html = "x<span style='position:relative'>a<div style='display:inline-block'>
+        <div style='position:absolute; background:red; width:5px; height:5px'></div></div></span>";
+    assert_eq!(fills(&page(html, "")).len(), 1);
+}
+
+#[test]
+fn places_absolute_boxes_in_tables() {
+    let css = "i{position:absolute; width:5px; height:5px; background:red}";
+    let table = "<table style='border-spacing:0'>A<tbody>B<tr>C<td style='padding:0'>x</table>";
+    for place in ["A", "B", "C"] {
+        // The parser moves other elements out of a table, so these become parts of it.
+        let tag = ["<tbody", "<tr", "<td"][(place.as_bytes()[0] - b'A') as usize];
+        let html = table.replace(place, &format!("{tag} class=i>"));
+        let css = css.replace("i{", ".i{").replace("}", "; padding:0}");
+        let html = html.replace(['A', 'B', 'C'], "");
+        assert_eq!(
+            fills(&page(&html, &css)),
+            [area(0.0, 0.0, 5.0, 5.0)],
+            "{place}"
+        );
+    }
+}
+
+#[test]
+fn moves_the_boxes_of_elements() {
+    let html = "<div id=s><a id=l href=x>link</a><p id=p></p></div>\
+                <table id=f><tr><td id=c>x</table><p id=h></p>";
+    let css = "body,p{margin:0} #s{overflow:auto; height:50px} #l{display:block; height:20px}\
+               #p{height:200px} #h{height:900px}\
+               #f{position:fixed; top:5px; left:7px; border-spacing:0} td{padding:0}";
+    let doc = fang_html::parse(html);
+    let styles = fang_css::compute(&doc, &[Stylesheet::parse(css, VIEW)], VIEW);
+    let mut page = layout_with_images(&doc, &styles, &Fonts::new(), VIEW, &WithBoxes);
+    let id = |name: &str| {
+        let named = |id: &NodeId| {
+            let element = doc.element(*id);
+            element.is_some_and(|element| element.attr("id") == Some(name))
+        };
+        doc.ids().find(named).unwrap()
+    };
+    page.scroll_box(id("s"), (0.0, 30.0));
+    page.follow(100.0, VIEW.width, VIEW.height);
+    let top = |name: &str| {
+        let own = id(name);
+        page.boxes
+            .iter()
+            .find(|(_, node)| *node == own)
+            .unwrap()
+            .0
+            .y
+    };
+    let found = ["s", "l", "p", "f", "c"].map(top);
+    assert_eq!(found, [0.0, -30.0, -10.0, 105.0, 105.0]);
+    // Nobody can click what is scrolled away.
+    let seen: Vec<_> = page.seen_boxes().map(|(_, node)| node).collect();
+    assert!(!seen.contains(&id("l")) && seen.contains(&id("s")));
+    let paragraph = page.seen_boxes().find(|(_, node)| *node == id("p"));
+    assert_eq!(
+        paragraph.map(|(area, _)| (area.y, area.height)),
+        Some((0.0, 50.0))
+    );
+}
+
+#[test]
+fn places_absolute_boxes_next_to_loose_text_once() {
+    let css = "i{position:absolute; width:5px; height:5px; background:red} div{display:table}";
+    for html in ["<div>a<i></i></div>", "<div><i></i></div>"] {
+        assert_eq!(fills(&page(html, css)).len(), 1, "{html}");
+    }
 }

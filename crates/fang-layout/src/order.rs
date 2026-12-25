@@ -1,8 +1,8 @@
-//! Final work on the item list: cutting overflow and sorting overlapping boxes.
+//! Final work on the item list: sorting overlapping boxes.
 
 use crate::{Effect, Item, Rect};
 use fang_css::Color;
-use fang_text::Fonts;
+use std::ops::Range;
 
 /// Items that are painted together, below or above the items around them.
 pub(crate) struct Layer {
@@ -16,75 +16,6 @@ pub(crate) struct Layer {
     pub level: i32,
 }
 
-/// Cuts the parts of an item that lie outside `area`.
-pub(crate) fn crop(item: &mut Item, area: &Rect, fonts: &Fonts) {
-    match item {
-        Item::Fill { rect, .. } => *rect = rect.intersect(area),
-        Item::Image { clip, .. } => *clip = clip.intersect(area),
-        Item::Shape(shape) => shape.clip = shape.clip.intersect(area),
-        Item::Open(_) | Item::Close => {}
-        Item::Text {
-            x,
-            baseline,
-            text,
-            font,
-            ..
-        } => {
-            let metrics = fonts.metrics(*font);
-            let bottom = area.y + area.height;
-            // Lines are kept or dropped as a whole, whichever is closer to the truth.
-            let middle = *baseline - metrics.ascent * 0.35;
-            if !(area.y..bottom).contains(&middle) {
-                *text = "".into();
-                return;
-            }
-            let clusters = fonts.clusters(*font, text);
-            let total: f32 = clusters.iter().map(|cluster| cluster.1).sum();
-            if *x >= area.x && *x + total <= area.x + area.width + 0.5 {
-                return;
-            }
-            let (mut start, mut end, mut left) = (None, 0, *x);
-            let (mut at, mut pen) = (0, if font.rtl { *x + total } else { *x });
-            for (next, width) in clusters {
-                let from = if font.rtl { pen - width } else { pen };
-                if from + width > area.x && from + width <= area.x + area.width + 0.5 {
-                    if start.is_none() || font.rtl {
-                        left = from;
-                    }
-                    start.get_or_insert(at);
-                    end = next;
-                }
-                at = next;
-                pen = if font.rtl { from } else { from + width };
-            }
-            *text = text[start.unwrap_or(end)..end].into();
-            *x = left;
-        }
-    }
-}
-
-/// Cuts all items. What `transform` changes is cut afterwards.
-pub(crate) fn crop_all(items: &mut [Item], area: &Rect, fonts: &Fonts) {
-    let mut turned = 0;
-    for item in items {
-        match item {
-            Item::Open(_) if turned > 0 => turned += 1,
-            Item::Open(group) => {
-                if let Effect::Mix {
-                    matrix: Some(_), ..
-                } = group.effect
-                {
-                    group.clip = Some(group.clip.map_or(*area, |clip| clip.intersect(area)));
-                    turned = 1;
-                }
-            }
-            Item::Close => turned -= i32::from(turned > 0),
-            _ if turned > 0 => {}
-            item => crop(item, area, fonts),
-        }
-    }
-}
-
 fn is_visible(item: &Item) -> bool {
     match item {
         Item::Fill { rect, color } => color.a > 0 && rect.width > 0.0 && rect.height > 0.0,
@@ -95,39 +26,53 @@ fn is_visible(item: &Item) -> bool {
     }
 }
 
-/// Puts the items into painting order and removes the ones that draw nothing.
-pub(crate) fn sort_items(items: &mut Vec<Item>, mut layers: Vec<Layer>) {
-    if !layers.is_empty() {
-        // Outer layers come before the layers inside them. If both cover the same items,
-        // the outer one was finished last.
-        layers.reverse();
-        layers.sort_by_key(|layer| (layer.start, std::cmp::Reverse(layer.end)));
-        let whole = Layer {
-            start: 0,
-            end: items.len(),
-            head: 0,
-            tail: 0,
-            level: 0,
-        };
-        let mut out = Vec::with_capacity(items.len());
-        emit(items, &whole, &layers, &mut out);
-        *items = out;
+/// Puts the items into painting order and removes the ones that draw nothing. `panes` is either
+/// empty or has the pane of every item, and stays that way.
+pub(crate) fn sort_items(items: &mut Vec<Item>, panes: &mut Vec<u32>, mut layers: Vec<Layer>) {
+    let has_groups = items.iter().any(|item| matches!(item, Item::Open(_)));
+    if layers.is_empty() && panes.is_empty() && !has_groups {
+        items.retain(is_visible);
+        items.shrink_to_fit();
+        return;
     }
-    items.retain(is_visible);
-    if items.iter().any(|item| matches!(item, Item::Open(_))) {
-        *items = finish_groups(std::mem::take(items));
+    // Outer layers come before the layers inside them. If both cover the same items,
+    // the outer one was finished last.
+    layers.reverse();
+    layers.sort_by_key(|layer| (layer.start, std::cmp::Reverse(layer.end)));
+    let whole = Layer {
+        start: 0,
+        end: items.len(),
+        head: 0,
+        tail: 0,
+        level: 0,
+    };
+    let mut order = Vec::with_capacity(items.len());
+    emit(items, &whole, &layers, &mut order);
+    if has_groups {
+        order = finish_groups(items, order);
     }
-    items.shrink_to_fit();
+    let empty = Item::Fill {
+        rect: Rect::default(),
+        color: Color::TRANSPARENT,
+    };
+    let sorted = order.iter().map(|at| {
+        let item = &mut items[*at as usize];
+        std::mem::replace(item, empty.clone())
+    });
+    *items = sorted.collect();
+    if !panes.is_empty() {
+        *panes = order.iter().map(|at| panes[*at as usize]).collect();
+    }
 }
 
-/// Finds the size of all groups, and leaves out those that nobody can see.
-fn finish_groups(items: Vec<Item>) -> Vec<Item> {
-    let mut out: Vec<Item> = Vec::with_capacity(items.len());
-    // Where the open groups begin, and what is in them.
-    let mut open: Vec<(usize, Rect)> = Vec::new();
+/// Counts what is in the groups, and leaves out those that nobody can see.
+fn finish_groups(items: &mut [Item], order: Vec<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(order.len());
+    // Where the open groups begin.
+    let mut open: Vec<usize> = Vec::new();
     let mut hidden = 0;
-    for item in items {
-        match &item {
+    for at in order {
+        match &items[at as usize] {
             Item::Open(_) if hidden > 0 => {
                 hidden += 1;
                 continue;
@@ -142,10 +87,10 @@ fn finish_groups(items: Vec<Item>) -> Vec<Item> {
                     hidden = 1;
                     continue;
                 }
-                open.push((out.len(), Rect::default()));
+                open.push(out.len());
             }
             Item::Close => {
-                let Some((start, inside)) = open.pop() else {
+                let Some(start) = open.pop() else {
                     continue;
                 };
                 let count = out.len() - start - 1;
@@ -153,35 +98,24 @@ fn finish_groups(items: Vec<Item>) -> Vec<Item> {
                     out.pop();
                     continue;
                 }
-                if let Some(Item::Open(group)) = out.get_mut(start) {
-                    (group.count, group.bounds) = (count, inside);
-                    if let Some((_, around)) = open.last_mut() {
-                        *around = around.join(&group.outside());
-                    }
+                if let Item::Open(group) = &mut items[out[start] as usize] {
+                    group.count = count;
                 }
             }
-            item => {
-                if let Some((_, around)) = open.last_mut() {
-                    *around = around.join(&item.bounds());
-                }
-            }
+            _ => {}
         }
-        out.push(item);
+        out.push(at);
     }
     out
 }
 
-fn take(items: &mut [Item], out: &mut Vec<Item>) {
-    let empty = Item::Fill {
-        rect: Rect::default(),
-        color: Color::TRANSPARENT,
-    };
-    let visible = items.iter_mut().filter(|item| is_visible(item));
-    out.extend(visible.map(|item| std::mem::replace(item, empty.clone())));
+fn take(items: &[Item], range: Range<usize>, out: &mut Vec<u32>) {
+    let visible = range.filter(|at| is_visible(&items[*at]));
+    out.extend(visible.map(|at| at as u32));
 }
 
 /// `inside` holds all layers within `layer`, at any depth.
-fn emit(items: &mut [Item], layer: &Layer, inside: &[Layer], out: &mut Vec<Item>) {
+fn emit(items: &[Item], layer: &Layer, inside: &[Layer], out: &mut Vec<u32>) {
     // Direct children, each with the layers inside it.
     let mut children: Vec<(&Layer, &[Layer])> = Vec::new();
     let mut rest = inside;
@@ -196,20 +130,20 @@ fn emit(items: &mut [Item], layer: &Layer, inside: &[Layer], out: &mut Vec<Item>
     let split = order.partition_point(|at| children[*at].0.level < 0);
 
     let head = (layer.start + layer.head).min(end);
-    take(&mut items[layer.start..head], out);
+    take(items, layer.start..head, out);
     for at in &order[..split] {
         emit(items, children[*at].0, children[*at].1, out);
     }
     let mut from = head;
     for (child, _) in &children {
-        take(&mut items[from..child.start.max(from)], out);
+        take(items, from..child.start.max(from), out);
         from = child.end.max(from);
     }
-    take(&mut items[from..end.max(from)], out);
+    take(items, from..end.max(from), out);
     for at in &order[split..] {
         emit(items, children[*at].0, children[*at].1, out);
     }
-    take(&mut items[end..layer.end], out);
+    take(items, end..layer.end, out);
 }
 
 #[cfg(test)]
@@ -236,7 +170,7 @@ mod tests {
             tail: 0,
             level,
         });
-        sort_items(&mut items, layers.collect());
+        sort_items(&mut items, &mut Vec::new(), layers.collect());
         let number = |item: &Item| match item {
             Item::Fill { color, .. } => u32::from(color.b),
             _ => 99,

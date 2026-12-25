@@ -118,8 +118,6 @@ pub struct Group {
     pub count: usize,
     /// Everything inside lies here, before `effect` moves it.
     pub bounds: Rect,
-    /// Only this part of the result is visible.
-    pub clip: Option<Rect>,
     pub effect: Effect,
 }
 
@@ -128,14 +126,13 @@ impl Group {
         Self {
             count: 0,
             bounds: Rect::default(),
-            clip: None,
             effect,
         }
     }
 
     /// Where the result can paint.
     pub fn outside(&self) -> Rect {
-        let rect = match &self.effect {
+        match &self.effect {
             Effect::Round(area) => self.bounds.intersect(&area.rect),
             Effect::Mix {
                 matrix, filters, ..
@@ -150,8 +147,7 @@ impl Group {
                 let rect = self.bounds.grow(filters.iter().map(reach).sum());
                 matrix.map_or(rect, |matrix| matrix.bounds(rect))
             }
-        };
-        self.clip.map_or(rect, |clip| clip.intersect(&rect))
+        }
     }
 }
 
@@ -322,9 +318,7 @@ impl Item {
                 }
             }
             Self::Open(group) => {
-                if let Some(clip) = &mut group.clip {
-                    clip.shift(dx, dy);
-                }
+                group.bounds.shift(dx, dy);
                 match &mut group.effect {
                     Effect::Round(area) => area.rect.shift(dx, dy),
                     Effect::Mix { matrix, masks, .. } => {

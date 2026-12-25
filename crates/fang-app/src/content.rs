@@ -54,6 +54,8 @@ pub struct Content {
     pub charset: &'static Encoding,
     reader: Reader,
     is_html: bool,
+    /// The text of a page in XHTML, until all of it is there.
+    xml: Option<String>,
     /// Some text went to the parser.
     is_started: bool,
     viewport: Viewport,
@@ -219,6 +221,7 @@ impl Content {
             url,
             charset: UTF_8,
             is_html: is_html(&kind),
+            xml: (mime(&kind) == "application/xhtml+xml").then(String::new),
             is_started: false,
             viewport,
             reader: Reader::new(kind),
@@ -254,6 +257,14 @@ impl Content {
     pub fn read(&mut self, bytes: &[u8], last: bool) -> String {
         let text = self.reader.read(bytes, last);
         self.charset = self.reader.encoding();
+        if let Some(xml) = &mut self.xml {
+            xml.push_str(&text);
+            return if last {
+                fang_html::from_xml(&std::mem::take(xml))
+            } else {
+                String::new()
+            };
+        }
         if self.is_html {
             return text;
         }
@@ -697,6 +708,11 @@ impl Content {
         self.styles.as_ref().map(|(_, styles)| styles)
     }
 
+    /// Moves what scrolls on its own to its place.
+    pub fn place(&self, layout: &mut Page, look: Look) {
+        self.forms.place(layout, look);
+    }
+
     /// Paints the visible part of a page that was laid out before.
     pub fn paint(
         &self,
@@ -862,6 +878,17 @@ pub mod tests {
         content.touch(&Touch::Tree(content.doc.root()));
         content.is_parsing = false;
         content
+    }
+
+    #[test]
+    fn reads_xhtml_when_all_of_it_is_there() {
+        let url = Url::parse("https://a.test/").unwrap();
+        let kind = "application/xhtml+xml; charset=utf-8";
+        let mut content = Content::new(url, kind.into(), VIEW);
+        assert_eq!(content.read(b"<style><![CDATA[p > a{", false), "");
+        assert_eq!(content.read(b"}]]></style><p/>\xc5", false), "");
+        let html = content.read(b"\x9f", true);
+        assert_eq!(html, "<style>p > a{}</style><p></p>\u{15f}");
     }
 
     #[test]

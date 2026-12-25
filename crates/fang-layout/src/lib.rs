@@ -16,6 +16,7 @@ mod inline;
 mod item;
 mod measure;
 mod order;
+mod pane;
 mod position;
 mod table;
 #[cfg(all(test, windows))]
@@ -27,6 +28,7 @@ use fang_dom::{Document, NodeId};
 use fang_text::Fonts;
 pub use flow::font;
 pub use item::{Effect, End, Group, Item, Matrix, Paint, Rounded, Shape, Tile};
+pub use pane::Panes;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -60,17 +62,18 @@ pub struct Page {
     pub height: f32,
     pub background: Color,
     pub items: Vec<Item>,
-    /// Clickable areas with their link, label or control. Later ones are above earlier ones.
+    /// Clickable areas with their link, label or control. See [`Page::areas`].
     pub links: Vec<(Rect, NodeId)>,
     /// The boxes of all elements, if [`Images::wants_boxes`] says so. One that is broken into
     /// lines has several. Rows of tables have none, because they are as large as their cells.
     pub boxes: Vec<(Rect, NodeId)>,
+    /// What is cut off or scrolls.
+    pub panes: Panes,
 }
 
 impl Page {
     /// Whether a picture behind a box stays in its place in the window while the page scrolls.
-    /// Such a page cannot be scrolled by moving what is already painted.
-    pub fn has_fixed_pictures(&self) -> bool {
+    fn has_fixed_pictures(&self) -> bool {
         self.items.iter().any(|item| match item {
             Item::Shape(shape) => {
                 matches!(&shape.paint, Paint::Picture { tile, .. } if tile.fixed)

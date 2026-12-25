@@ -1,7 +1,8 @@
 //! Finds the rules for every element and computes its final style.
 
+use crate::counters::Counters;
 use crate::hints::hints;
-use crate::parser::{Declaration, Property, Stylesheet, declarations, find};
+use crate::parser::{Declaration, Property, Stylesheet, declarations, find, split};
 use crate::selector::{Compound, Key, Matcher, NameSet, Pseudo};
 use crate::state::{State, States, Untouched};
 use crate::style::{Content, Display, Draft, Style};
@@ -18,6 +19,7 @@ pub struct Styles {
     list: Vec<Style>,
     /// Style and text of `::before` and `::after` boxes.
     generated: HashMap<(NodeId, bool), (u32, Box<str>)>,
+    first_letters: HashMap<NodeId, u32>,
     /// Parts of selectors that ask for a [`State`].
     changing: Vec<Compound>,
     /// The element whose background covers the whole window, as it was before.
@@ -60,6 +62,12 @@ impl Styles {
     /// The box after the content of an element, made by `::after`.
     pub fn after(&self, id: NodeId) -> Option<(&Style, &str)> {
         self.generated(id, true)
+    }
+
+    /// Style of the first letter of a block, if it has one of its own.
+    pub fn first_letter(&self, id: NodeId) -> Option<&Style> {
+        let style = self.first_letters.get(&id)?;
+        Some(&self.list[*style as usize])
     }
 
     fn generated(&self, id: NodeId, after: bool) -> Option<(&Style, &str)> {
@@ -138,8 +146,8 @@ type Inputs = (u32, Vec<RuleRef>, Vec<Declaration>);
 struct Cascade<'a> {
     sheets: Vec<&'a Stylesheet>,
     rules: RuleMap<'a>,
-    /// Rules for `::before` and `::after`.
-    pseudo_rules: [RuleMap<'a>; 2],
+    /// Rules for `::before`, `::after` and `::first-letter`.
+    pseudo_rules: [RuleMap<'a>; 3],
     units: Units,
     /// Strength of the layers of each sheet. The first one is outside all layers.
     layers: Vec<Vec<u32>>,
@@ -153,13 +161,14 @@ struct Cascade<'a> {
 impl<'a> Cascade<'a> {
     fn new(sheets: Vec<&'a Stylesheet>, viewport: Viewport) -> Self {
         let mut rules = RuleMap::default();
-        let mut pseudo_rules = [RuleMap::default(), RuleMap::default()];
+        let mut pseudo_rules: [RuleMap; 3] = Default::default();
         for (s, sheet) in sheets.iter().enumerate() {
             for (r, rule) in sheet.rules.iter().enumerate() {
                 let map = match rule.selector.pseudo {
                     None => &mut rules,
                     Some(Pseudo::Before) => &mut pseudo_rules[0],
                     Some(Pseudo::After) => &mut pseudo_rules[1],
+                    Some(Pseudo::FirstLetter) => &mut pseudo_rules[2],
                 };
                 map.add(rule.selector.key(), (s as u32, r as u32));
             }
@@ -317,7 +326,7 @@ impl<'a> Cascade<'a> {
         style
     }
 
-    /// Style and text of `::before` (0) or `::after` (1), if the page sets its content.
+    /// Style of `::before` (0), `::after` (1) or `::first-letter` (2), if there are rules.
     fn pseudo(
         &mut self,
         which: usize,
@@ -326,22 +335,19 @@ impl<'a> Cascade<'a> {
         element: &Element,
         parent: u32,
         above: &NameSet,
-    ) -> Option<(u32, Box<str>)> {
+    ) -> Option<(u32, Content)> {
         let found = self.matching(&self.pseudo_rules[which], with, id, element, above);
         if found.is_empty() {
             return None;
         }
         let all: Vec<&Declaration> = self.declarations(&found).collect();
-        let (draft, vars) = self.draft(&all, parent);
-        let Content::Value(value) = &draft.content else {
-            return None;
-        };
-        let text = content(value, element)?;
+        let (mut draft, vars) = self.draft(&all, parent);
+        let content = std::mem::replace(&mut draft.content, Content::None);
         let style = draft.finish(&self.list[parent as usize]);
         if style.display == Display::None {
             return None;
         }
-        Some((self.store(style, vars, parent), text.into()))
+        Some((self.store(style, vars, parent), content))
     }
 }
 
@@ -377,8 +383,21 @@ fn layers(sheets: &[&Stylesheet]) -> Vec<Vec<u32>> {
     places.collect()
 }
 
+/// Reads the inside of `counter()` or `counters()`.
+fn counter(args: &str, counters: &Counters, nested: bool) -> String {
+    let mut args = split(args, b',').into_iter().map(str::trim);
+    let name = args.next().unwrap_or("");
+    let mut between = String::new();
+    if nested {
+        let text = args.next().unwrap_or("");
+        unescape(text.trim_matches(['"', '\'']), &mut between);
+    }
+    let style = args.next().unwrap_or("decimal").to_ascii_lowercase();
+    counters.text(name, nested.then_some(&between), &style)
+}
+
 /// Text for a value of `content`, or `None` if there is no box.
-fn content(value: &str, element: &Element) -> Option<String> {
+fn content(value: &str, element: &Element, counters: &Counters) -> Option<String> {
     let mut out = String::new();
     let mut rest = value.trim();
     if matches!(
@@ -404,10 +423,15 @@ fn content(value: &str, element: &Element) -> Option<String> {
         if let Some(name) = word.strip_prefix("attr(").and_then(|w| w.strip_suffix(')')) {
             out.push_str(element.attr(name.trim()).unwrap_or(""));
         }
+        for (start, nested) in [("counter(", false), ("counters(", true)] {
+            if let Some(args) = word.strip_prefix(start).and_then(|w| w.strip_suffix(')')) {
+                out.push_str(&counter(args, counters, nested));
+            }
+        }
         out.push_str(match word {
             "open-quote" => "“",
             "close-quote" => "”",
-            // Pictures and counters are not supported here yet.
+            // Pictures are not supported here yet.
             _ => "",
         });
         rest = rest[end..].trim_start();
@@ -490,6 +514,8 @@ pub fn compute_with(
     let mut index = vec![0; doc.len()];
     let mut generated = HashMap::new();
     let mut cells = HashMap::new();
+    let mut first_letters = HashMap::new();
+    let mut counters = Counters::default();
     // Names of all ancestors, for the open elements only.
     let mut path: Vec<(NodeId, NameSet)> = Vec::new();
     // Parents are always created before their children.
@@ -545,9 +571,24 @@ pub fn compute_with(
             cascade.units.rem = cascade.list[style as usize].font_size;
         }
         if cascade.list[style as usize].display != Display::None {
-            for which in 0..2 {
-                if let Some(found) = cascade.pseudo(which, &matcher, id, element, style, &above) {
-                    generated.insert((id, which == 1), found);
+            let depth = path.len();
+            counters.enter(&cascade.list[style as usize], depth);
+            for which in 0..3 {
+                let found = cascade.pseudo(which, &matcher, id, element, style, &above);
+                let Some((style, value)) = found else {
+                    continue;
+                };
+                if which == 2 {
+                    first_letters.insert(id, style);
+                    continue;
+                }
+                let Content::Value(value) = value else {
+                    continue;
+                };
+                // The text after an element does not see counters from the inside of it yet.
+                counters.enter(&cascade.list[style as usize], depth + 1);
+                if let Some(text) = content(&value, element, &counters) {
+                    generated.insert((id, which == 1), (style, text.into()));
                 }
             }
         }
@@ -573,6 +614,7 @@ pub fn compute_with(
         index,
         list: cascade.list,
         generated,
+        first_letters,
         changing,
         vars: cascade.vars,
     }
@@ -792,6 +834,45 @@ mod tests {
         assert!(found.after(id("p")).is_none());
         assert!(found.after(id("i")).is_none());
         assert_eq!(found.after(id("b")).unwrap().1, "");
+    }
+
+    #[test]
+    fn counts() {
+        let css = "body { counter-reset: h 4 } h1 { counter-increment: h; counter-reset: Sub }
+            h1::before { content: counter(h) '. ' }
+            h2 { counter-increment: Sub } h2::before { content: counter(h) '.' counter(Sub, upper-alpha) }
+            i { counter-reset: n; } b { counter-increment: n 2 } b::before { content: counters(n, '-') }
+            u::before { content: counter(nothing) }";
+        let html = "<h1></h1><h2></h2><h2></h2><h1></h1><h2></h2>
+            <p><i><b></b><i><b></b><b></b></i></i></p><u></u>";
+        let (doc, styles) = styles(html, css);
+        let texts: Vec<&str> = doc
+            .ids()
+            .filter_map(|id| styles.before(id).map(|(_, text)| text))
+            .collect();
+        assert_eq!(
+            texts,
+            ["5. ", "5.A", "5.B", "6. ", "6.A", "2", "2-2", "2-4", "0"]
+        );
+        // Many counters inside each other end somewhere.
+        let css = "div { counter-reset: a } div::before { content: counters(a, 'x') }";
+        let (doc, styles) = self::styles(&"<div>".repeat(400), css);
+        let longest = doc
+            .ids()
+            .filter_map(|id| styles.before(id))
+            .map(|found| found.1.len());
+        assert!(longest.max().unwrap() < 600);
+    }
+
+    #[test]
+    fn finds_first_letters() {
+        let (doc, styles) = styles(
+            "<p>Once</p><h1>x</h1>",
+            "p:first-letter { font-size: 40px }",
+        );
+        let of = |tag| styles.first_letter(doc.find(tag).unwrap());
+        assert_eq!(of("p").unwrap().font_size, 40.0);
+        assert!(of("h1").is_none());
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Lines of text and of boxes that sit between words.
 
 use crate::decor::close_count;
-use crate::flow::{Elem, Flow, Mark, across, align, ends, fade, fill_count, font, margins, sides};
+use crate::flow::{
+    Elem, Flow, Kind, Mark, across, align, ends, fade, fill_count, font, margins, sides,
+};
 use crate::{End, Item, Paint, Rect, Shape};
-use fang_css::{Color, Display, LineKind, Overflow, OverflowWrap, Style, VerticalAlign};
+use fang_css::{Color, Display, Float, LineKind, Overflow, OverflowWrap, Style, VerticalAlign};
 use fang_dom::NodeId;
 use fang_text::{Font, bidi, lines};
 
@@ -128,6 +130,7 @@ impl<'a> Flow<'a> {
         }
         let style = elem.style;
         if elem.name == "br" {
+            self.first_letter = None;
             if self.cx.line.is_empty() {
                 self.push(Part::Text(""), 0.0, self.base_level(), style);
             }
@@ -147,6 +150,7 @@ impl<'a> Flow<'a> {
     }
 
     fn inline_element(&mut self, elem: Elem<'a>) {
+        self.laid += 1;
         let style = elem.style;
         let base = self.cx.width;
         let (margin, sides) = (margins(style, base), sides(style, base));
@@ -202,6 +206,13 @@ impl<'a> Flow<'a> {
                 height: above + below,
             };
             self.place_waiting(waiting, area, false);
+            // Boxes in the line that these were inside of have nothing left to move.
+            for piece in &mut self.cx.line.pieces {
+                if let Part::Box(atom) = &mut piece.part {
+                    atom.from.waiting = atom.from.waiting.min(waiting);
+                    atom.to.waiting = atom.to.waiting.min(waiting);
+                }
+            }
         }
     }
 
@@ -221,12 +232,13 @@ impl<'a> Flow<'a> {
         let width = self.used_width(elem, base - across(margin), true);
         self.flush_space();
         self.allow_cut();
+        self.first_letter = None;
         let placed = self.boxed(elem, margin.left, margin.top, width, None);
         let height = placed.rect.height + margin.top + margin.bottom;
         // A box without text, or one that hides text, stands on its bottom edge.
         let baseline = placed
             .last_baseline
-            .filter(|_| elem.overflow() == Overflow::Visible)
+            .filter(|_| elem.overflow() <= Overflow::Clip)
             .map_or(height, |line| margin.top + line);
         let atom = Atom {
             from: placed.from,
@@ -252,6 +264,7 @@ impl<'a> Flow<'a> {
 
     /// Text of an element, or of a text node inside it.
     pub fn text(&mut self, text: &'a str, style: &'a Style) {
+        let text = self.letter(text);
         let space = style.white_space;
         if !space.keeps_lines() {
             return self.words(text, style);
@@ -271,6 +284,45 @@ impl<'a> Flow<'a> {
                 self.end_line();
             }
         }
+    }
+
+    /// Lays out the first letter of a block, if it has a style of its own. Returns the rest.
+    fn letter(&mut self, text: &'a str) -> &'a str {
+        if self.first_letter.is_none() || text.trim().is_empty() {
+            return text;
+        }
+        let Some((id, style)) = self.first_letter.take() else {
+            return text;
+        };
+        // Quotes and similar around the letter belong to it.
+        let text = text.trim_start();
+        let is_sign = |c: char| !c.is_alphanumeric() && !c.is_whitespace();
+        let signs = text.find(|c| !is_sign(c)).unwrap_or(0);
+        let Some(first) = text[signs..].chars().next().filter(|c| c.is_alphanumeric()) else {
+            return text;
+        };
+        // Arabic and similar letters are joined to the next one, which a box would cut.
+        if matches!(first, '\u{600}'..='\u{8ff}' | '\u{1800}'..='\u{18af}') {
+            return text;
+        }
+        let end = signs + first.len_utf8();
+        let more = text[end..].find(|c| !is_sign(c) || matches!(c, '-' | '('));
+        let (letter, rest) = text.split_at(end + more.unwrap_or(text.len() - end));
+        let elem = Elem {
+            id,
+            kind: Kind::Letter,
+            name: "",
+            style,
+            text: Some((letter, style)),
+        };
+        let current = std::mem::take(&mut self.current);
+        if style.float != Float::None {
+            self.float(elem);
+        } else {
+            self.inline(elem);
+        }
+        self.current = current;
+        rest
     }
 
     /// Text that keeps its spaces.
@@ -653,7 +705,7 @@ impl<'a> Flow<'a> {
             resolve_gaps(&mut chunks, u8::from(block.rtl));
             bidi::reorder(&mut chunks, |chunk| chunk.level);
         }
-        let cut = block.ellipsis && block.overflow != Overflow::Visible;
+        let cut = block.ellipsis && block.overflow() != Overflow::Visible;
         if last || cut && line.width > room + SLACK {
             self.shorten(&mut chunks, room);
             line.width = chunks.iter().map(|chunk| chunk.width).sum();

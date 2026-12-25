@@ -124,7 +124,7 @@ fn offset(text: &str, length: usize, match_case: bool, after: bool) -> usize {
     text.len()
 }
 
-/// The pieces of a match: the area, the text, and the item it is from.
+/// The pieces of a match: the visible area, the text, and the item it is from.
 fn pieces<'a>(
     page: &'a Page,
     fonts: &'a Fonts,
@@ -164,7 +164,7 @@ fn pieces<'a>(
                 width: place.end - place.start,
                 height: metrics.ascent + metrics.descent,
             };
-            Some((area, piece, item))
+            Some((area.intersect(&page.clip_of(index)), piece, item))
         })
 }
 
@@ -198,7 +198,7 @@ pub fn draw(
             else {
                 continue;
             };
-            if y > view || y + area.height * zoom < 0.0 {
+            if y > view || y + area.height * zoom < 0.0 || area.height <= 0.0 {
                 continue;
             }
             let area = Rect {
@@ -211,8 +211,7 @@ pub fn draw(
             canvas.fill(area, color);
             // Letters can be joined to those outside the match, so the whole text is drawn.
             let place = (x * zoom, baseline * zoom - first);
-            let columns = area.x..area.x + area.width;
-            canvas.part_of_text(fonts, place, text, font.scaled(zoom), Color::BLACK, columns);
+            canvas.part_of_text(fonts, place, text, font.scaled(zoom), Color::BLACK, area);
         }
     }
 }

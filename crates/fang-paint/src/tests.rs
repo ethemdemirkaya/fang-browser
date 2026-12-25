@@ -9,6 +9,7 @@ fn page(items: Vec<Item>) -> Page {
         items,
         links: Vec::new(),
         boxes: Vec::new(),
+        panes: Default::default(),
     }
 }
 
@@ -267,7 +268,6 @@ fn mix(opacity: f32, matrix: Option<Matrix>, bounds: Rect, inside: Vec<Item>) ->
     let mut items = vec![Item::Open(Box::new(Group {
         count: inside.len(),
         bounds,
-        clip: None,
         effect: Effect::Mix {
             opacity,
             matrix,
@@ -554,12 +554,43 @@ fn a_strip_gets_the_same_pixels_as_the_whole_picture() {
         width: 330.0,
         height: 600.0,
     };
-    let doc = fang_html::parse(&html);
-    let styles = fang_css::compute(&doc, &[Stylesheet::parse(css, window)], window);
     let fonts = Fonts::new();
-    let page = fang_layout::layout_with_images(&doc, &styles, &fonts, window, &Colorful);
-    assert!(!page.has_fixed_pictures());
+    let page = |html: &str| {
+        let doc = fang_html::parse(html);
+        let styles = fang_css::compute(&doc, &[Stylesheet::parse(css, window)], window);
+        fang_layout::layout_with_images(&doc, &styles, &fonts, window, &Colorful)
+    };
+    let plain = page(&html);
+    assert!(!plain.moves_with_view());
 
+    // The same in boxes that were scrolled, which move with the page.
+    let outer = "width:auto; height:470.3px; overflow:auto; border-radius:22px; float:none";
+    let inner = "width:290px; height:600px; overflow:auto; opacity:.9";
+    let html = format!(
+        "<div style='{outer}'><div style='{inner}'>{boxes}{boxes}</div></div>\
+         <p style='height:5000px'>"
+    );
+    let mut scrolled = page(&html);
+    let (first, _) = scrolled.wheel(150.0, 100.0, 10.0).unwrap();
+    scrolled.scroll_box(first, (0.0, 87.3));
+    let count = |page: &Page| page.wheel(310.0, 100.0, 10.0).map(|(node, _)| node);
+    let around = count(&scrolled).unwrap();
+    assert_ne!(first, around);
+    scrolled.scroll_box(around, (0.0, 31.7));
+    assert!(!scrolled.moves_with_view());
+
+    // What stays in the window does not move with it.
+    for place in ["fixed; left:0", "sticky"] {
+        let html = format!("<div style='position:{place}; top:0'>x</div><p style='height:5000px'>");
+        assert!(page(&html).moves_with_view(), "{place}");
+    }
+
+    same_in_parts(&plain, &fonts);
+    same_in_parts(&scrolled, &fonts);
+}
+
+/// Paints strips of a page and compares them with the whole picture.
+fn same_in_parts(page: &Page, fonts: &Fonts) {
     for (scale, scroll) in [(1.0, 0.0), (1.25, 0.3), (1.1, 77.7), (1.5, 5300.0)] {
         let width = (330.0 * scale) as usize;
         let draw = |row: usize, height: usize| {
@@ -570,7 +601,7 @@ fn a_strip_gets_the_same_pixels_as_the_whole_picture() {
                 height,
             };
             let scroll = (first_row(scroll, scale) + row as f32) / scale;
-            paint(&page, &fonts, &Colorful, scroll, scale, &mut canvas);
+            paint(page, fonts, &Colorful, scroll, scale, &mut canvas);
             pixels
         };
         let whole = draw(0, 600);

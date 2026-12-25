@@ -120,8 +120,8 @@ impl<'a> Flow<'a> {
         let content = Mark {
             items: fills + fill_count(elem.style),
             links: from.links + usize::from(!elem.style.hidden),
-            waiting: from.waiting,
             boxes: (from.boxes + usize::from(self.has_box(elem))).min(to.boxes),
+            ..from
         };
         self.shift(content, to, 0.0, down);
     }

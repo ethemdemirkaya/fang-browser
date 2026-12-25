@@ -73,8 +73,8 @@ fn nearest(at: f32) -> f32 {
 }
 
 /// Paints the part of `page` that starts at `scroll`. `scale` is pixels per CSS pixel. A part
-/// of the rows gets the same pixels as in the whole picture, unless the page has pictures that
-/// stay in the window, see [`Page::has_fixed_pictures`].
+/// of the rows gets the same pixels as in the whole picture, unless something on the page stays
+/// in the window, see [`Page::moves_with_view`].
 pub fn paint(
     page: &Page,
     fonts: &Fonts,
@@ -98,8 +98,10 @@ pub fn paint(
         shift: (0.0, 0.0),
         corner: (0.0, first_row(scroll, scale)),
         window: first_row(scroll, scale),
+        clip: painter::EVERYWHERE,
     };
-    Painter::new(fonts, pictures, canvas).items(&page.items, view, canvas, 0);
+    let painter = Painter::new(page, fonts, pictures, canvas);
+    painter.items(0..page.items.len(), None, view, canvas, 0);
 }
 
 fn blend(pixel: &mut u32, color: Color, coverage: u8) {
@@ -299,8 +301,9 @@ impl Canvas<'_> {
         };
         let (left, right) = edges(rect.x, rect.width);
         let (top, bottom) = edges(rect.y, rect.height);
-        let (clip_left, clip_right) = edges(clip.x, clip.width);
-        let (clip_top, clip_bottom) = edges(clip.y, clip.height);
+        let edge = |at: f32| nearest(at).clamp(-1e9, 1e9) as i64;
+        let (clip_left, clip_right) = (edge(clip.x), edge(clip.x + clip.width));
+        let (clip_top, clip_bottom) = (edge(clip.y), edge(clip.y + clip.height));
         let visible = |from: i64, to: i64, size: usize| {
             let from = from.clamp(0, size as i64);
             from..to.clamp(from, size as i64)
@@ -373,12 +376,12 @@ impl Canvas<'_> {
         let mut pen = x;
         for (part, rtl) in bidi::runs(text) {
             let font = Font { rtl, ..font };
-            self.run(fonts, (pen, y), part, font, color, self.columns());
+            self.run(fonts, (pen, y), part, font, color, self.whole());
             pen += fonts.width(font, part);
         }
     }
 
-    /// Draws the text of a page item, but only between two columns.
+    /// Draws the text of a page item, but only the part inside `area`.
     pub fn part_of_text(
         &mut self,
         fonts: &Fonts,
@@ -386,16 +389,27 @@ impl Canvas<'_> {
         text: &str,
         font: Font,
         color: Color,
-        columns: Range<f32>,
+        area: Rect,
     ) {
-        let all = self.columns();
-        let from = (columns.start.round() as usize).min(all.end);
-        let to = (columns.end.round() as usize).clamp(from, all.end);
-        self.run(fonts, (x, y), text, font, color, from..to);
+        let area = self.pixels_in(area);
+        self.run(fonts, (x, y), text, font, color, area);
     }
 
-    fn columns(&self) -> Range<usize> {
-        0..self.width
+    /// All columns and rows.
+    fn whole(&self) -> (Range<usize>, Range<usize>) {
+        (0..self.width, 0..self.height)
+    }
+
+    /// The columns and rows of an area.
+    fn pixels_in(&self, area: Rect) -> (Range<usize>, Range<usize>) {
+        let range = |start: f32, size: f32, end: usize| {
+            let from = (nearest(start) as usize).min(end);
+            from..(nearest(start + size) as usize).clamp(from, end)
+        };
+        (
+            range(area.x, area.width, self.width),
+            range(area.y, area.height, self.height),
+        )
     }
 
     /// Draws text that has a single direction.
@@ -406,12 +420,13 @@ impl Canvas<'_> {
         text: &str,
         font: Font,
         color: Color,
-        columns: Range<usize>,
+        (columns, rows): (Range<usize>, Range<usize>),
     ) {
         let table = contrast(color);
         let area = columns.start as f32..columns.end as f32;
         fonts.draw(font, text, (x, y), color, area, |left, top, bitmap| {
-            let (width, height) = (self.width as i64, self.height as i64);
+            let width = self.width as i64;
+            let rows = rows.start as i64..rows.end as i64;
             let (left, top) = (i64::from(left), i64::from(top));
             let bytes = match &bitmap.pixels {
                 Pixels::Mask(_) => 1,
@@ -426,7 +441,7 @@ impl Canvas<'_> {
             let to = inside(columns.end, from);
             for (row, line) in data.chunks_exact(bitmap.width * bytes).enumerate() {
                 let y = top + row as i64;
-                if !(0..height).contains(&y) || from == to {
+                if !rows.contains(&y) || from == to {
                     continue;
                 }
                 let start = (y * width + left + from as i64) as usize;

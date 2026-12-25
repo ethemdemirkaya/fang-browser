@@ -7,8 +7,9 @@ use crate::direction::{Levels, Texts, transform};
 use crate::float::{Floats, LateFloats};
 use crate::inline::{Line, Marker};
 use crate::measure::Widths;
-use crate::order::{Layer, crop_all, sort_items};
-use crate::{Images, Item, Page, Paint, Rect};
+use crate::order::{Layer, sort_items};
+use crate::pane::{Pane, Panes};
+use crate::{Images, Page, Rect};
 use fang_css::{
     Align, Color, Display, Edges, Float, ListStyle, Overflow, Size, Style, Styles, Viewport,
 };
@@ -24,6 +25,19 @@ const MAX_NESTING: usize = 48;
 /// Style of boxes that belong to no element, such as bare text inside a flex box.
 static BLANK: Style = Style::initial();
 
+/// Style of tables that belong to no element.
+static TABLES: [Style; 2] = [lone_table(Display::Table), lone_table(Display::InlineTable)];
+
+const fn lone_table(display: Display) -> Style {
+    let mut style = Style::initial();
+    style.display = display;
+    style
+}
+
+/// Boxes and items that may be laid out again after their height was found. Without a limit,
+/// boxes inside each other would double the work at every level.
+const MAX_AGAIN: usize = 200_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     Element,
@@ -32,6 +46,10 @@ pub(crate) enum Kind {
     After,
     /// The cell for what stands directly in a table.
     Cell,
+    /// The first letter of a block, with a style of its own.
+    Letter,
+    /// A table around parts of a table that stand alone. The first of them gives the node.
+    Table,
 }
 
 /// Something that can get a box: an element, a text node, or generated content.
@@ -57,11 +75,35 @@ impl<'a> Elem<'a> {
     }
 
     /// The whole page scrolls, so `overflow` has no effect on its outermost boxes.
-    pub fn overflow(&self) -> Overflow {
-        match self.name {
-            "html" | "body" => Overflow::Visible,
-            _ => self.style.overflow,
+    fn is_window(&self) -> bool {
+        matches!(self.name, "html" | "body")
+    }
+
+    pub fn overflow_x(&self) -> Overflow {
+        if self.is_window() {
+            return Overflow::Visible;
         }
+        self.style.overflow_x
+    }
+
+    pub fn overflow_y(&self) -> Overflow {
+        if self.is_window() {
+            return Overflow::Visible;
+        }
+        self.style.overflow_y
+    }
+
+    /// The stronger one of both directions.
+    pub fn overflow(&self) -> Overflow {
+        self.overflow_x().max(self.overflow_y())
+    }
+
+    /// Whether `overflow` has an effect on this kind of box.
+    pub fn can_cut(&self) -> bool {
+        !matches!(
+            self.style.display,
+            Display::Inline | Display::Table | Display::InlineTable
+        )
     }
 }
 
@@ -72,6 +114,7 @@ pub(crate) struct Mark {
     pub links: usize,
     pub waiting: usize,
     pub boxes: usize,
+    pub panes: usize,
 }
 
 /// A finished box. It can still be moved and stretched.
@@ -95,8 +138,16 @@ pub(crate) struct Waiting<'a> {
     /// Where it would be without positioning.
     pub x: f32,
     pub y: f32,
-    /// `x` is the right edge.
-    pub from_right: bool,
+    /// The part of its size that lies before this point: 1 if `x` is the right edge.
+    pub share: (f32, f32),
+}
+
+/// The state before some boxes, to lay them out a second time.
+pub(crate) struct Attempt {
+    mark: Mark,
+    layers: usize,
+    counters: Vec<i32>,
+    laid: usize,
 }
 
 /// State inside one block formatting context.
@@ -171,8 +222,16 @@ pub(crate) struct Flow<'a> {
     pub nesting: usize,
     /// Next number for each open list.
     counters: Vec<i32>,
+    /// Number of boxes until now, and how many of them may still be laid out again.
+    pub laid: usize,
+    again: usize,
     pub layers: Vec<Layer>,
     pub waiting: Vec<Waiting<'a>>,
+    /// The style for the first letter of the block, until that letter comes.
+    pub first_letter: Option<(NodeId, &'a Style)>,
+    pub panes: Vec<Pane>,
+    /// Where the normal content of the box ends that is finished next.
+    pub content_end: Option<f32>,
     /// Content widths that were already measured. Nested tables would otherwise be
     /// measured again at every level.
     pub measured: HashMap<(NodeId, Kind), Widths>,
@@ -210,6 +269,7 @@ pub(crate) fn run(
             items: Vec::new(),
             links: Vec::new(),
             boxes: Vec::new(),
+            panes: Panes::default(),
         },
         cx: Context::new(0.0, 0.0, viewport.width, Some(viewport.height), &BLANK),
         link: None,
@@ -217,8 +277,13 @@ pub(crate) fn run(
         owner: None,
         nesting: 0,
         counters: Vec::new(),
+        laid: 0,
+        again: MAX_AGAIN,
         layers: Vec::new(),
         waiting: Vec::new(),
+        first_letter: None,
+        panes: Vec::new(),
+        content_end: None,
         measured: HashMap::new(),
         controls: RefCell::default(),
     };
@@ -233,46 +298,30 @@ pub(crate) fn run(
     flow.commit();
     let height = flow.cx.y.max(flow.cx.floats.bottom());
     flow.place_waiting(0, window, true);
-    let layers = std::mem::take(&mut flow.layers);
-    sort_items(&mut flow.page.items, layers);
     let root = Rect { height, ..window };
-    let height = bottom(&flow.page.items).max(height);
+    let (panes, mut owners) = Panes::new(std::mem::take(&mut flow.panes), &flow.page);
+    let layers = std::mem::take(&mut flow.layers);
+    sort_items(&mut flow.page.items, &mut owners, layers);
+    flow.page.panes = panes;
+    flow.page.panes.set_items(&flow.page.items, &owners);
+    let height = flow.page.bottom().max(height);
     if let Some(style) = styles.canvas().filter(|style| style.is_decorated()) {
         let whole = Rect {
             height: height.max(window.height),
             ..window
         };
         let items = flow.canvas_items(style, whole, root);
+        flow.page.panes.insert_first(items.len());
         flow.page.items.splice(0..0, items);
     }
     let mut page = flow.page;
     page.height = height;
-    page.links
-        .retain(|(area, _)| area.width > 0.0 && area.height > 0.0);
+    page.place_all_bars();
+    page.fit_groups();
     page.links.shrink_to_fit();
     page.boxes.shrink_to_fit();
     fonts.release();
     page
-}
-
-/// Lowest point that any item reaches, so that overflowing content can be scrolled to.
-fn bottom(items: &[Item]) -> f32 {
-    items
-        .iter()
-        .map(|item| match item {
-            Item::Fill { rect, .. } => rect.y + rect.height,
-            Item::Image { rect, clip, .. } => (rect.y + rect.height).min(clip.y + clip.height),
-            Item::Text { baseline, .. } => *baseline,
-            // Shadows do not make a page higher.
-            Item::Shape(shape) => match &shape.paint {
-                Paint::Fill { .. } | Paint::Picture { .. } | Paint::Border { .. } => {
-                    shape.clip.y + shape.clip.height
-                }
-                _ => 0.0,
-            },
-            Item::Open(_) | Item::Close => 0.0,
-        })
-        .fold(0.0, f32::max)
 }
 
 /// The font that a style asks for.
@@ -407,9 +456,66 @@ impl<'a> Flow<'a> {
         out
     }
 
+    /// Like `kids`, but parts of a table that stand alone get a table around them.
+    pub fn boxes(&self, elem: Elem<'a>) -> Vec<Elem<'a>> {
+        let mut kids = self.kids(elem);
+        let alone = |kid: &Elem| {
+            kid.kind == Kind::Element && kid.style.display.is_table_part() && !self.is_deep()
+        };
+        if !kids.iter().any(alone) {
+            return kids;
+        }
+        let inline = elem.style.display == Display::Inline;
+        let mut last_part: Option<NodeId> = None;
+        kids.retain_mut(|kid| {
+            if !alone(kid) {
+                last_part = last_part.filter(|_| self.is_blank(*kid));
+                return last_part.is_none();
+            }
+            if last_part.replace(kid.id).is_some() {
+                return false;
+            }
+            *kid = Elem {
+                id: kid.id,
+                kind: Kind::Table,
+                name: "",
+                style: &TABLES[usize::from(inline)],
+                text: None,
+            };
+            true
+        });
+        kids
+    }
+
+    /// The parts of a table that belongs to no element.
+    fn lone_parts(&self, first: NodeId, out: &mut Vec<Elem<'a>>) {
+        let mut next = Some(first);
+        while let Some(id) = next {
+            match self.doc.data(id) {
+                NodeData::Text(text) if !text.bytes().all(|byte| byte.is_ascii_whitespace()) => {
+                    return;
+                }
+                NodeData::Element(_) => {
+                    let kid = self.elem(id);
+                    match kid.style.display {
+                        display if display.is_table_part() => out.push(kid),
+                        Display::None => {}
+                        _ if kid.style.is_absolute() => {}
+                        _ => return,
+                    }
+                }
+                _ => {}
+            }
+            next = self.doc.next_sibling(id);
+        }
+    }
+
     fn collect_kids(&self, elem: Elem<'a>, out: &mut Vec<Elem<'a>>) {
         if elem.text.is_some() {
             return;
+        }
+        if elem.kind == Kind::Table {
+            return self.lone_parts(elem.id, out);
         }
         let generated = |found: Option<(&'a Style, &'a str)>, kind| {
             found.map(|(style, text)| Elem {
@@ -470,7 +576,51 @@ impl<'a> Flow<'a> {
             links: self.page.links.len(),
             waiting: self.waiting.len(),
             boxes: self.page.boxes.len(),
+            panes: self.panes.len(),
         }
+    }
+
+    pub fn attempt(&self) -> Attempt {
+        Attempt {
+            mark: self.mark(),
+            layers: self.layers.len(),
+            counters: self.counters.clone(),
+            laid: self.laid,
+        }
+    }
+
+    /// Forgets all boxes since `attempt`, unless that happened too often on this page.
+    pub fn undo(&mut self, attempt: &Attempt) -> bool {
+        let mark = attempt.mark;
+        let work = self.laid - attempt.laid + self.page.items.len() - mark.items;
+        if work > self.again {
+            return false;
+        }
+        self.again -= work;
+        self.page.items.truncate(mark.items);
+        self.page.links.truncate(mark.links);
+        self.page.boxes.truncate(mark.boxes);
+        self.waiting.truncate(mark.waiting);
+        self.panes.truncate(mark.panes);
+        self.layers.truncate(attempt.layers);
+        self.counters.clone_from(&attempt.counters);
+        true
+    }
+
+    /// Whether the content of a box changes with the height that its container gives it.
+    pub fn uses_height(&self, elem: Elem<'a>) -> bool {
+        let inside = |elem: Elem| {
+            matches!(
+                elem.style.display,
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+            )
+        };
+        let part = |size: Size| size.is_relative();
+        inside(elem)
+            || self
+                .kids(elem)
+                .iter()
+                .any(|kid| part(kid.style.height) || part(kid.style.max_height))
     }
 
     /// Moves everything that was added between two marks.
@@ -491,6 +641,7 @@ impl<'a> Flow<'a> {
             waiting.x += dx;
             waiting.y += dy;
         }
+        self.shift_panes(from, to, (dx, dy));
     }
 
     pub fn move_box(&mut self, placed: &mut Placed<'a>, dx: f32, dy: f32) {
@@ -507,6 +658,7 @@ impl<'a> Flow<'a> {
         placed.rect = rect;
         self.grow_control(placed, extra);
         self.shift(placed.from, placed.to, new.0 - old.0, new.1 - old.1);
+        self.grow_panes(placed.elem, placed.from, placed.to, extra);
         let (dx, dy) = self.offset(style);
         let rect = Rect {
             x: rect.x + dx + new.0,
@@ -563,8 +715,18 @@ impl<'a> Flow<'a> {
             self.enter_text(elem, text);
             return self.text(text, style);
         }
-        for kid in self.kids(elem) {
+        let outer = self.first_letter;
+        if elem.kind == Kind::Element
+            && elem.style.display != Display::Inline
+            && let Some(style) = self.styles.first_letter(elem.id)
+        {
+            self.first_letter = Some((elem.id, style));
+        }
+        for kid in self.boxes(elem) {
             self.child(kid);
+        }
+        if outer.is_none() {
+            self.first_letter = None;
         }
     }
 
@@ -618,7 +780,7 @@ impl<'a> Flow<'a> {
             return true;
         }
         let plain = matches!(elem.style.display, Display::Block | Display::ListItem)
-            && elem.overflow() == Overflow::Visible;
+            && elem.overflow() <= Overflow::Clip;
         !plain && !self.is_deep()
     }
 
@@ -661,6 +823,7 @@ impl<'a> Flow<'a> {
 
     /// Lays out a block whose margins, floats and lines mix with those of its parent.
     fn block_flow(&mut self, elem: Elem<'a>) {
+        self.laid += 1;
         let style = elem.style;
         let base = self.cx.width;
         let sides = sides(style, base);
@@ -765,6 +928,7 @@ impl<'a> Flow<'a> {
         width: f32,
         height: Option<f32>,
     ) -> Placed<'a> {
+        self.laid += 1;
         let table = matches!(elem.style.display, Display::Table | Display::InlineTable);
         if table && !self.is_deep() {
             self.nesting += 1;
@@ -781,6 +945,7 @@ impl<'a> Flow<'a> {
                 ..placed.rect
             };
             self.set_box(elem, from, rect);
+            self.hold_box(elem, from);
             placed.from = from;
             return placed;
         }
@@ -820,10 +985,7 @@ impl<'a> Flow<'a> {
         let cell = style.display == Display::TableCell;
         let forced = height.map(|height| (height - along(sides)).max(0.0));
         let limit = |mut height: f32| {
-            // A box that would scroll shows all of its content instead.
-            if let Some(max) = max
-                && elem.overflow() != Overflow::Scroll
-            {
+            if let Some(max) = max {
                 height = height.min(max);
             }
             height.max(min.unwrap_or(0.0))
@@ -850,14 +1012,8 @@ impl<'a> Flow<'a> {
         let inner = std::mem::replace(&mut self.cx, outer);
         self.owner = owner;
 
-        let mut natural = inner.y.max(inner.floats.bottom()) - top;
-        if elem.overflow() == Overflow::Scroll {
-            // Also room for content that sticks out of the boxes inside.
-            let inside = &self.page.items[fills + fill_count(style)..];
-            natural = natural.max(bottom(inside) - top);
-        }
+        let natural = inner.y.max(inner.floats.bottom()) - top;
         let content = match (definite, own) {
-            (Some(height), _) if elem.overflow() == Overflow::Scroll => height.max(natural),
             (Some(height), _) => height,
             (None, Some(own)) => limit(natural.max(own)),
             (None, None) => limit(natural),
@@ -879,6 +1035,7 @@ impl<'a> Flow<'a> {
         self.set_area(area, rect);
         self.set_box(elem, from, rect);
         self.fill_boxes(fills, style, rect);
+        self.content_end = Some(top + natural + down + sides.bottom - style.border.bottom);
         self.finish_box(elem, from, fills, rect);
         Placed {
             elem,
@@ -907,22 +1064,6 @@ impl<'a> Flow<'a> {
         self.link = link;
     }
 
-    /// Cuts everything outside the padding box, for `overflow: hidden`.
-    pub fn clip(&mut self, style: &Style, fills: usize, links: usize, rect: Rect) {
-        let border = style.border;
-        let area = Rect {
-            x: rect.x + border.left,
-            y: rect.y + border.top,
-            width: (rect.width - across(border)).max(0.0),
-            height: (rect.height - along(border)).max(0.0),
-        };
-        let own = fill_count(style);
-        crop_all(&mut self.page.items[fills + own..], &area, self.fonts);
-        for (rect, _) in &mut self.page.links[links..] {
-            *rect = rect.intersect(&area);
-        }
-    }
-
     /// Prepares the bullet or number of a list item.
     fn add_marker(&mut self, elem: Elem<'a>) {
         let number = match self.counters.last_mut() {
@@ -938,24 +1079,13 @@ impl<'a> Flow<'a> {
             None => 1,
         };
         let rtl = elem.style.rtl;
+        let text = elem.style.list_style.number(number);
         // The dot stands on the side of the text.
-        let dotted = |number: String| {
-            if rtl {
-                format!(".{number}")
-            } else {
-                format!("{number}.")
-            }
-        };
         let text = match elem.style.list_style {
             ListStyle::None => return,
-            ListStyle::Disc => "•".into(),
-            ListStyle::Circle => "◦".into(),
-            ListStyle::Square => "▪".into(),
-            ListStyle::Decimal => dotted(number.to_string()),
-            ListStyle::LowerAlpha => dotted(letters(number, 'a')),
-            ListStyle::UpperAlpha => dotted(letters(number, 'A')),
-            ListStyle::LowerRoman => dotted(roman(number)),
-            ListStyle::UpperRoman => dotted(roman(number).to_uppercase()),
+            ListStyle::Disc | ListStyle::Circle | ListStyle::Square => text,
+            _ if rtl => format!(".{text}"),
+            _ => format!("{text}."),
         };
         self.cx.markers.push(Marker {
             text,
@@ -963,49 +1093,4 @@ impl<'a> Flow<'a> {
             x: self.cx.left + if rtl { self.cx.width } else { 0.0 },
         });
     }
-}
-
-/// 1 is a, 26 is z, 27 is aa.
-fn letters(number: i32, first: char) -> String {
-    let mut rest = number;
-    let mut out = Vec::new();
-    while rest > 0 {
-        rest -= 1;
-        out.push((first as u8 + (rest % 26) as u8) as char);
-        rest /= 26;
-    }
-    if out.is_empty() {
-        return number.to_string();
-    }
-    out.iter().rev().collect()
-}
-
-fn roman(number: i32) -> String {
-    if !(1..4000).contains(&number) {
-        return number.to_string();
-    }
-    const DIGITS: [(i32, &str); 13] = [
-        (1000, "m"),
-        (900, "cm"),
-        (500, "d"),
-        (400, "cd"),
-        (100, "c"),
-        (90, "xc"),
-        (50, "l"),
-        (40, "xl"),
-        (10, "x"),
-        (9, "ix"),
-        (5, "v"),
-        (4, "iv"),
-        (1, "i"),
-    ];
-    let mut rest = number;
-    let mut out = String::new();
-    for (value, digit) in DIGITS {
-        while rest >= value {
-            out.push_str(digit);
-            rest -= value;
-        }
-    }
-    out
 }

@@ -1,9 +1,12 @@
 //! Grid layout: placing items in rows and columns, and sizing those.
 
-use crate::flex::{align_offset, distribute};
-use crate::flow::{Elem, Flow, across, along, ends, margins};
+use crate::Rect;
+use crate::flex::{align_offset, distribute, share};
+use crate::flow::{Elem, Flow, across, along, ends, margins, sides};
 use crate::measure::Widths;
-use fang_css::{Area, Justify, Line, MAX_LINES, Rare, Size, Track, TrackSize, Tracks};
+use fang_css::{
+    Area, Justify, Line, MAX_LINES, Overflow, Rare, Size, Style, Track, TrackSize, Tracks,
+};
 use std::collections::HashSet;
 
 /// Grid cells that are remembered as taken. Items beyond this may overlap.
@@ -421,9 +424,19 @@ impl<'a> Flow<'a> {
             .map(|(item, place)| {
                 let margin = across(margins(item.style, 0.0));
                 let widths = self.outer_widths(*item).add(margin);
+                let style = item.style;
+                let open = style.width == Size::Auto
+                    && style.min_width == Size::Auto
+                    && self.picture(*item).is_none();
+                // What scrolls or hides its content can always get smaller.
+                let min = if open && item.overflow_x() > Overflow::Clip {
+                    margin + across(sides(style, 0.0))
+                } else {
+                    widths.min
+                };
                 Demand {
                     range: place[0],
-                    min: widths.min,
+                    min: min.min(widths.max),
                     max: widths.max,
                 }
             })
@@ -456,7 +469,9 @@ impl<'a> Flow<'a> {
         let rare = elem.style.rare();
         let rtl = elem.style.rtl;
         let mut items = self.items(elem);
+        let first = self.waiting.len();
         self.split_absolute(&mut items);
+        let absolute = first..self.waiting.len();
         let (left, top, width, height) = (self.cx.left, self.cx.y, self.cx.width, self.cx.height);
         let (gap_x, gap_y) = self.gaps(elem.style);
         let plan = self.plan(rare, items, Some(width));
@@ -475,8 +490,11 @@ impl<'a> Flow<'a> {
 
         // Percentages of an item refer to its area. The height of rows is not known yet.
         self.cx.height = None;
+        let attempt = self.attempt();
         let mut placed = Vec::with_capacity(plan.items.len());
         let mut demands = Vec::with_capacity(plan.items.len());
+        // Place, width and room of every item, to lay it out again.
+        let mut spots = Vec::with_capacity(plan.items.len());
         for (item, place) in plan.items.iter().zip(&plan.places) {
             let (x, room) = area(&xs, &columns, place[0]);
             self.cx.width = room;
@@ -498,12 +516,21 @@ impl<'a> Flow<'a> {
                 };
             let done = self.boxed(*item, x, 0.0, item_width, None);
             let outer = done.rect.height + along(margin);
+            let open = style.height == Size::Auto
+                && style.min_height == Size::Auto
+                && self.picture(*item).is_none();
+            let min = if open && item.overflow_y() > Overflow::Clip {
+                along(margin) + along(sides(style, room))
+            } else {
+                outer
+            };
             demands.push(Demand {
                 range: place[1],
-                min: outer,
+                min,
                 max: outer,
             });
             placed.push((done, margin));
+            spots.push((x, item_width, room));
         }
         self.cx.width = width;
 
@@ -516,10 +543,33 @@ impl<'a> Flow<'a> {
             rows = size_tracks(&plan.rows, &mut demands, space, gap_y, stretch);
         }
         let (ys, end) = starts(&rows, rare.align_content, space, gap_y);
+        let align_of = |style: &Style| style.rare().align_self.unwrap_or(rare.align_items);
+        // The height of an item that fills its rows, if its content has to follow.
+        let mut heights = vec![None; placed.len()];
+        for (at, (done, margin)) in placed.iter().enumerate() {
+            let style = done.elem.style;
+            let (start, end) = (style.margin.top, style.margin.bottom);
+            let fills = align_offset(align_of(style), start, end, 0.0).is_none()
+                && style.height == Size::Auto
+                && !self.is_rigid(done.elem);
+            let height = area(&ys, &rows, plan.places[at][1]).1 - along(*margin);
+            let height = self.limited(style, height.max(0.0));
+            let more = height - done.rect.height;
+            if fills && (more < -0.5 || more > 0.5 && self.uses_height(done.elem)) {
+                heights[at] = Some(height);
+            }
+        }
+        if heights.iter().any(Option::is_some) && self.undo(&attempt) {
+            for (at, (x, item_width, room)) in spots.into_iter().enumerate() {
+                self.cx.width = room;
+                placed[at].0 = self.boxed(plan.items[at], x, 0.0, item_width, heights[at]);
+            }
+            self.cx.width = width;
+        }
         for ((done, margin), place) in placed.iter_mut().zip(&plan.places) {
             let (y, room) = area(&ys, &rows, place[1]);
             let style = done.elem.style;
-            let align = style.rare().align_self.unwrap_or(rare.align_items);
+            let align = align_of(style);
             let free = room - done.rect.height - along(*margin);
             let down = align_offset(align, style.margin.top, style.margin.bottom, free);
             self.move_box(done, 0.0, top + y + margin.top + down.unwrap_or(0.0));
@@ -532,6 +582,17 @@ impl<'a> Flow<'a> {
         }
         self.cx.last_baseline = self.cx.baseline;
         self.cx.y = top + space.unwrap_or(end).max(end);
+        let area = Rect {
+            x: left,
+            y: top,
+            width,
+            height: self.cx.y - top,
+        };
+        self.align_absolute(absolute, area, |style: &Style| {
+            let own = style.rare().justify_self.unwrap_or(rare.justify_items);
+            let x = share(own);
+            (if rtl { 1.0 - x } else { x }, share(align_of(style)))
+        });
     }
 }
 

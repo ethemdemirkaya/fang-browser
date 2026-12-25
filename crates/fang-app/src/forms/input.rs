@@ -220,9 +220,16 @@ impl Desk<'_> {
 
     /// Asks for this element to be scrolled into the window.
     pub fn reveal(&mut self, id: NodeId) {
-        let Some(area) = areas(self.layout, id).next() else {
+        let own = self.layout.links.iter().find(|(_, node)| *node == id);
+        let Some(mut area) = own.map(|(area, _)| *area) else {
             return;
         };
+        if let Some((node, to)) = self.layout.uncover(id, area) {
+            let old = self.forms.boxes.insert(node, to).unwrap_or_default();
+            area.x -= to.0 - old.0;
+            area.y -= to.1 - old.1;
+            self.change.add(Change::PAINT);
+        }
         let y = area.y - self.look.scroll;
         if y < 0.0 || y + area.height > self.look.height {
             self.out.push(FromPage::Reveal {
@@ -304,6 +311,10 @@ impl Desk<'_> {
             Some(None) => return,
             None => {}
         }
+        self.forms.bar = self.layout.bar_at(x, y + self.look.scroll);
+        if self.forms.bar.is_some() {
+            return;
+        }
         let was_open = self.forms.popup.as_ref().map(|popup| popup.select);
         self.close();
         let found = hit(self.layout, x, y + self.look.scroll);
@@ -351,6 +362,14 @@ impl Desk<'_> {
     }
 
     fn drag(&mut self, x: f32, y: f32) {
+        if let Some((node, down, held)) = self.forms.bar {
+            let at = if down { y + self.look.scroll } else { x };
+            if let Some(to) = self.layout.pull_bar(node, down, at - held) {
+                self.forms.boxes.insert(node, to);
+                self.change.add(Change::PAINT);
+            }
+            return;
+        }
         self.drag_text((x, y));
         if self.forms.selecting
             && let Some(id) = self.forms.focus
@@ -365,6 +384,9 @@ impl Desk<'_> {
 
     fn release(&mut self, x: f32, y: f32, control: bool) {
         self.forms.selecting = false;
+        if self.forms.bar.take().is_some() {
+            return;
+        }
         self.forms.selection.mouse = None;
         let pressed = self.forms.active;
         self.set_active(None);
@@ -483,17 +505,21 @@ impl Desk<'_> {
             popup.scroll((by / place.row).round() as isize);
             return self.change.add(Change::PAINT);
         }
-        let Some(id) = hit(self.layout, x, y + self.look.scroll) else {
-            return;
-        };
-        if let Some(rect) = inside(self.layout, id) {
+        let y = y + self.look.scroll;
+        if let Some(id) = hit(self.layout, x, y)
+            && let Some(rect) = inside(self.layout, id)
+        {
             let (content, room) = self.view().heights(id, rect);
             let old = self.forms.scrolls.get(&id).copied().unwrap_or(0.0);
             let new = (old + by).min(content - room).max(0.0);
             if new != old {
                 self.forms.scrolls.insert(id, new);
-                self.change.add(Change::PAINT);
+                return self.change.add(Change::PAINT);
             }
+        }
+        if let Some((node, to)) = self.layout.wheel(x, y, by) {
+            self.forms.boxes.insert(node, to);
+            self.change.add(Change::PAINT);
         }
     }
 
@@ -1009,7 +1035,7 @@ impl Desk<'_> {
         if Plan::is_checked(self.doc, form, button)
             && let Some((field, fault)) = self.forms.controls.first_fault(self.doc, form)
             // Nobody can correct what is not visible. Then the server has to complain.
-            && areas(self.layout, field).next().is_some()
+            && self.layout.links.iter().any(|(area, id)| *id == field && area.width > 0.0)
         {
             self.focus(Some(field), true);
             self.forms.bubble = Some((field, message(&fault)));
@@ -1090,14 +1116,17 @@ impl Desk<'_> {
         if self.over_popup(x, y).is_some() {
             // The page behind a list stays where it is.
             (status.up, status.down) = (true, true);
-        } else if let Some(id) = hit(self.layout, x, y + self.look.scroll)
+            return status;
+        }
+        (status.up, status.down) = self.layout.can_scroll(x, y + self.look.scroll);
+        if let Some(id) = hit(self.layout, x, y + self.look.scroll)
             && let Some(rect) = inside(self.layout, id)
         {
             status.text = kind(self.doc, id).is_some_and(Kind::is_text);
             let (content, room) = self.view().heights(id, rect);
             let scroll = self.forms.scrolls.get(&id).copied().unwrap_or(0.0);
-            status.up = scroll > 0.0;
-            status.down = scroll + room + 1.0 < content;
+            status.up |= scroll > 0.0;
+            status.down |= scroll + room + 1.0 < content;
         }
         status.text |= hit(self.layout, x, y + self.look.scroll).is_none() && self.is_text((x, y));
         status

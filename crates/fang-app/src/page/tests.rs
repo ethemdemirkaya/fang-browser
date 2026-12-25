@@ -151,6 +151,13 @@ fn moves_the_same_pixels_that_it_would_paint() {
         "body{background:url(data:image/gif;base64,R0lGODdhAQABAIAAAP8AAAAAACwAAAAAAQABAAACAkQBADs=)\
          no-repeat fixed 9px 20px/30px 40px}",
     );
+    check_moved_pixels("p:nth-child(3){position:fixed;top:9px;left:20px}");
+    check_moved_pixels("p:nth-child(6n){position:sticky;top:3.3px;opacity:.9}");
+    // Boxes that scroll move with the page, but not when their own content was scrolled.
+    check_moved_pixels(
+        "p:nth-child(3n){overflow:auto;height:40px;border-radius:9px}\
+         p:nth-child(4n){overflow:hidden;height:30px;opacity:.8}",
+    );
 }
 
 fn check_moved_pixels(css: &str) {
@@ -838,6 +845,27 @@ fn scripts_hear_of_clicks_and_keys() {
         control: false,
     });
     title(&mut test, "EscapeEscape");
+}
+
+/// What stays in the window is where the person sees it.
+#[test]
+fn scripts_see_where_fixed_boxes_are() {
+    let page = "<title>-</title><body style=margin:0><div style=height:40px></div>\
+        <p id=s style='position:sticky;top:0;margin:0'>s</p><p id=f style='position:fixed;top:9px;margin:0'>f</p>\
+        <div style=height:2000px></div><script>const at = id =>\
+        document.getElementById(id).getBoundingClientRect().top;\
+        const tell = () => document.title = at('s') + ' ' + at('f') + ' ' +\
+        document.elementFromPoint(5, 12).id; tell(); addEventListener('scroll', tell)</script>";
+    let mut test = html(page);
+    let page = test.until(|page| page.complete && page.title.len() > 1);
+    assert_eq!(page.title, "40 9 f");
+    let look = Look {
+        scroll: 300.0,
+        ..LOOK
+    };
+    page.show(LOOK, SIZE, LONG);
+    page.show(look, SIZE, LONG);
+    test.until(|page| page.title == "0 9 f");
 }
 
 #[test]

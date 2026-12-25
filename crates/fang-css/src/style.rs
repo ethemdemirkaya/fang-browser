@@ -90,10 +90,14 @@ impl Display {
 
     /// Whether a table can hold it as it is. Other things need a cell around them.
     pub fn is_in_table(self) -> bool {
+        self == Self::None || self.is_table_part()
+    }
+
+    /// Whether it is a part of a table, which needs the table around it.
+    pub fn is_table_part(self) -> bool {
         matches!(
             self,
-            Self::None
-                | Self::TableRow
+            Self::TableRow
                 | Self::TableBody
                 | Self::TableHeader
                 | Self::TableFooter
@@ -215,9 +219,12 @@ pub enum Position {
     Sticky,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// From the weakest to the strongest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Overflow {
     Visible,
+    /// Like `Hidden`, but only for the painting.
+    Clip,
     Hidden,
     /// `scroll` or `auto`.
     Scroll,
@@ -343,7 +350,9 @@ pub struct Style {
     pub float: Float,
     pub clear: Clear,
     pub position: Position,
-    pub overflow: Overflow,
+    /// To the sides, and up and down.
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
     pub border_collapse: bool,
     /// Horizontal and vertical `border-spacing`.
     pub border_spacing: (f32, f32),
@@ -430,6 +439,15 @@ pub struct Rare {
     /// Start and end line.
     pub row: [Line; 2],
     pub column: [Line; 2],
+    pub(crate) counters: Option<Box<CounterWork>>,
+}
+
+/// What an element does with counters, as written in the style sheet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CounterWork {
+    pub reset: Box<str>,
+    pub increment: Box<str>,
+    pub set: Box<str>,
 }
 
 const NO_TRACKS: Tracks = Tracks {
@@ -470,6 +488,7 @@ static COMMON: Rare = Rare {
     flow_column: false,
     row: [Line::Auto, Line::Auto],
     column: [Line::Auto, Line::Auto],
+    counters: None,
 };
 
 impl Style {
@@ -512,7 +531,8 @@ impl Style {
             float: Float::None,
             clear: Clear::None,
             position: Position::Static,
-            overflow: Overflow::Visible,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
@@ -555,6 +575,11 @@ impl Style {
 
     fn text_mut(&mut self) -> &mut TextStyle {
         Arc::make_mut(self.text.get_or_insert_with(|| Arc::new(PLAIN.clone())))
+    }
+
+    /// The stronger one of both directions.
+    pub fn overflow(&self) -> Overflow {
+        self.overflow_x.max(self.overflow_y)
     }
 
     pub fn is_positioned(&self) -> bool {
@@ -767,6 +792,16 @@ impl Draft {
         }
         self.finish_old_box();
         let style = &mut self.style;
+        if style.overflow() > Overflow::Clip {
+            // A box that scrolls in one direction does so in both.
+            for side in [&mut style.overflow_x, &mut style.overflow_y] {
+                *side = match *side {
+                    Overflow::Visible => Overflow::Scroll,
+                    Overflow::Clip => Overflow::Hidden,
+                    side => side,
+                };
+            }
+        }
         if style.is_absolute() {
             style.float = Float::None;
         }
@@ -774,7 +809,13 @@ impl Draft {
             parent.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
-        if style.is_absolute() || style.float != Float::None || is_item {
+        if style.is_absolute() || style.float != Float::None {
+            style.display = match style.display.blockified() {
+                // Outside of the flow it is not part of a table.
+                part if part.is_table_part() => Display::Block,
+                display => display,
+            };
+        } else if is_item {
             style.display = style.display.blockified();
         }
         if style.display.is_inline() && style.display != Display::Inline
@@ -887,7 +928,11 @@ impl Draft {
             "max-height" => style.max_height = parent.max_height,
             "margin" => style.margin = parent.margin,
             "padding" => style.padding = parent.padding,
-            "overflow" => style.overflow = parent.overflow,
+            "overflow" => {
+                (style.overflow_x, style.overflow_y) = (parent.overflow_x, parent.overflow_y);
+            }
+            "overflow-x" => style.overflow_x = parent.overflow_x,
+            "overflow-y" => style.overflow_y = parent.overflow_y,
             "position" => style.position = parent.position,
             _ => {}
         }
@@ -913,6 +958,16 @@ impl Draft {
         }
         if let Some(name) = vector::name(name) {
             self.vector.push((name, value.into()));
+            return;
+        }
+        if let Some(work) = name.strip_prefix("counter-") {
+            // Names keep their case too.
+            let counters = self.rare().counters.get_or_insert_default();
+            *match work {
+                "reset" => &mut counters.reset,
+                "increment" => &mut counters.increment,
+                _ => &mut counters.set,
+            } = value.into();
             return;
         }
         let lower = value.to_ascii_lowercase();
@@ -1087,20 +1142,7 @@ impl Draft {
                 }
             }
             "list-style" | "list-style-type" => {
-                let found = words(value).into_iter().find_map(|word| {
-                    Some(match word {
-                        "none" => ListStyle::None,
-                        "disc" => ListStyle::Disc,
-                        "circle" => ListStyle::Circle,
-                        "square" => ListStyle::Square,
-                        "decimal" | "decimal-leading-zero" => ListStyle::Decimal,
-                        "lower-alpha" | "lower-latin" => ListStyle::LowerAlpha,
-                        "upper-alpha" | "upper-latin" => ListStyle::UpperAlpha,
-                        "lower-roman" => ListStyle::LowerRoman,
-                        "upper-roman" => ListStyle::UpperRoman,
-                        _ => return None,
-                    })
-                });
+                let found = words(value).into_iter().find_map(ListStyle::parse);
                 style.list_style = found.unwrap_or(style.list_style);
             }
             "vertical-align" => {
@@ -1230,15 +1272,27 @@ impl Draft {
                 }
             }
             "overflow" | "overflow-x" | "overflow-y" => {
-                let kind = words(value).into_iter().map(|word| match word {
-                    "auto" | "scroll" | "overlay" => Overflow::Scroll,
-                    "hidden" | "clip" => Overflow::Hidden,
-                    _ => Overflow::Visible,
+                let kinds = words(value).into_iter().map(|word| match word {
+                    "auto" | "scroll" | "overlay" => Some(Overflow::Scroll),
+                    "hidden" => Some(Overflow::Hidden),
+                    "clip" => Some(Overflow::Clip),
+                    "visible" => Some(Overflow::Visible),
+                    _ => None,
                 });
-                // Both axes share one value, and scrolling must never hide content.
-                let old = (name != "overflow").then_some(style.overflow);
-                let all = kind.chain(old);
-                style.overflow = all.max_by_key(|kind| *kind as u8).unwrap_or(style.overflow);
+                let Some(kinds) = kinds.collect::<Option<Vec<_>>>() else {
+                    return true;
+                };
+                let (x, y) = match kinds[..] {
+                    [both] => (both, both),
+                    [x, y] if name == "overflow" => (x, y),
+                    _ => return true,
+                };
+                if name != "overflow-y" {
+                    style.overflow_x = x;
+                }
+                if name != "overflow-x" {
+                    style.overflow_y = y;
+                }
             }
             "top" | "right" | "bottom" | "left" => {
                 if let Some(size) = size(value, units) {
@@ -1261,7 +1315,14 @@ impl Draft {
                     self.rare().no_outline = off;
                 }
             }
-            "z-index" => self.rare().z_index = number(value).map(|n| n as i32),
+            "z-index" => {
+                let whole = Some(value).filter(|value| !value.contains(['.', 'e']));
+                if let Some(z_index) = whole.and_then(number) {
+                    self.rare().z_index = Some(z_index as i32);
+                } else if value == "auto" {
+                    self.rare().z_index = None;
+                }
+            }
             "aspect-ratio" => {
                 let text = value.trim_start_matches("auto").trim();
                 let (width, height) = text.split_once('/').unwrap_or((text, "1"));
@@ -1385,7 +1446,8 @@ impl Draft {
                 (rare.flex_grow, rare.flex_shrink) = (grow, shrink);
                 rare.flex_basis = match value {
                     "none" | "auto" => Size::Auto,
-                    _ => size.unwrap_or(Size::ZERO),
+                    // Without a known size of the box around it, a percentage means the content.
+                    _ => size.unwrap_or(Size::Percent(0.0)),
                 };
             }
             "justify-content" => rare.justify_content = justify(value),

@@ -440,6 +440,7 @@ mod tests {
             items: items.collect(),
             links: Vec::new(),
             boxes: Vec::new(),
+            panes: Default::default(),
         }
     }
 
