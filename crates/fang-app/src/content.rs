@@ -19,6 +19,7 @@ use fang_sandbox::forms::Status;
 use fang_sandbox::message::{FromPage, ICON_SIDE, Look, Wanted};
 use fang_script::{Rules, Touch};
 use fang_text::{Fonts, WebFonts};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -29,6 +30,8 @@ const MAX_ICON_URL: usize = 256 << 10;
 /// Style sheets that a page uses at a time, and files for them in all.
 const MAX_STYLESHEETS: usize = 64;
 const MAX_SHEET_FILES: usize = 200;
+/// Style sheets that import others are followed this far.
+const MAX_IMPORT_DEPTH: usize = 5;
 
 /// Styles only follow the mouse on pages that need less time for that.
 const HOVER_EFFORT: Duration = Duration::from_millis(50);
@@ -156,11 +159,11 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
-/// A style sheet and the media it is for.
+/// A style sheet and the at-rules around it, such as `@media print`.
 #[derive(PartialEq)]
 struct Sheet {
     source: Source,
-    media: String,
+    inside: Vec<String>,
 }
 
 /// With scripts, this element is only for others.
@@ -177,6 +180,12 @@ enum Source {
 fn media(element: &Element) -> Option<String> {
     let media = element.attr("media").unwrap_or("").trim();
     (!media.contains(['{', '}', ';'])).then(|| media.to_owned())
+}
+
+/// The rules around a sheet for these media.
+fn around(media: &str) -> Vec<String> {
+    let media = (!media.is_empty()).then(|| format!("@media {media}"));
+    Vec::from_iter(media)
 }
 
 /// The style sheet of a `<link>`, and whether it is in use.
@@ -342,7 +351,8 @@ impl Content {
                             None => hash(self.doc.text(id)),
                         };
                         let source = Source::Element(id, text);
-                        sheets.push(Sheet { source, media });
+                        let inside = around(&media);
+                        sheets.push(Sheet { source, inside });
                     }
                 }
                 "link" => {
@@ -351,7 +361,8 @@ impl Content {
                         links.push((id, url.clone(), used, media.clone()));
                         if let Some(media) = media.filter(|_| used) {
                             let source = Source::Link(url);
-                            sheets.push(Sheet { source, media });
+                            let inside = around(&media);
+                            sheets.push(Sheet { source, inside });
                         }
                     }
                 }
@@ -359,7 +370,8 @@ impl Content {
             }
         }
         sheets.truncate(MAX_STYLESHEETS);
-        if sheets != self.sheets {
+        let changed = sheets != self.sheets;
+        if changed {
             self.sheets = sheets;
             self.parsed = None;
             self.restyle();
@@ -367,35 +379,127 @@ impl Content {
         let old = std::mem::take(&mut self.links);
         for (id, url, used, media) in links {
             if old.get(&id) != Some(&(url.clone(), used)) {
-                self.load_sheet(id, &url, used, &media.unwrap_or_default());
+                // Pages load styles for other media, such as print, to change the media later.
+                let applies = media.is_none_or(|media| self.applies(&media));
+                let here = self.load_sheet(&url, used && self.is_parsing && applies);
+                self.arrived.extend(here.map(|worked| (id, worked)));
             }
             self.links.insert(id, (url, used));
+        }
+        if changed {
+            self.load_imports();
         }
         let here = self.pictures.search(&self.doc, &self.base);
         self.arrived.extend(here);
     }
 
-    fn load_sheet(&mut self, id: NodeId, url: &Url, used: bool, media: &str) {
-        // Pages load styles for other media, such as print, to change the media later.
-        let applies = media.is_empty() || media_matches(media, self.viewport);
-        let blocks = used && self.is_parsing && applies;
+    fn applies(&self, media: &str) -> bool {
+        media.is_empty() || media_matches(media, self.viewport)
+    }
+
+    /// Asks for a file, if that did not happen before. Tells whether it is any good if it is
+    /// already here.
+    fn load_sheet(&mut self, url: &Url, blocks: bool) -> Option<bool> {
         if let Some(file) = self.files.get_mut(url) {
             file.blocks |= blocks;
-            if let Some(text) = &file.text {
-                self.arrived.push((id, text.is_some()));
-            }
-            return;
+            return file.text.as_ref().map(Option::is_some);
         }
-        let mut text = None;
         if self.files.len() >= MAX_SHEET_FILES {
-            return self.arrived.push((id, false));
-        } else if url.scheme() == "data" {
-            text = Some(data(url));
-            self.arrived.push((id, true));
-        } else {
+            return Some(false);
+        }
+        let text = (url.scheme() == "data").then(|| data(url));
+        if text.is_none() {
             self.wanted.push((Wanted::Style, url.clone()));
         }
+        let here = text.as_ref().map(Option::is_some);
         self.files.insert(url.clone(), File { text, blocks });
+        here
+    }
+
+    /// Asks for the files that the style sheets of the page import.
+    fn load_imports(&mut self) {
+        loop {
+            let mut missing = Vec::new();
+            self.walk(&mut |sheet, _, blocks| {
+                if let Source::Link(url) = &sheet.source
+                    && !self.files.contains_key(url)
+                {
+                    missing.push((url.clone(), blocks));
+                }
+            });
+            let mut more = false;
+            for (url, blocks) in missing {
+                more |= self.load_sheet(&url, blocks) == Some(true);
+            }
+            // Those inside of addresses are already here, and may import others.
+            if !more {
+                return;
+            }
+        }
+    }
+
+    /// Visits the style sheets in their order, after those that they import. Each one comes
+    /// with its text, if it is here, and whether the page has to wait for it.
+    fn walk(&self, visit: &mut dyn FnMut(&Sheet, Option<&str>, bool)) {
+        let mut room = MAX_STYLESHEETS;
+        for sheet in &self.sheets {
+            self.walk_from(sheet, self.is_parsing, &mut room, &mut Vec::new(), visit);
+        }
+    }
+
+    /// `room` is the number of imports left, and `open` are the sheets around this one.
+    fn walk_from(
+        &self,
+        sheet: &Sheet,
+        mut blocks: bool,
+        room: &mut usize,
+        open: &mut Vec<Url>,
+        visit: &mut dyn FnMut(&Sheet, Option<&str>, bool),
+    ) {
+        let from_element;
+        let (text, base) = match &sheet.source {
+            Source::Element(id, _) => {
+                from_element = match self.rules.get(id) {
+                    Some(rules) => rules.join("\n"),
+                    None => self.doc.text(*id),
+                };
+                (Some(&*from_element), &self.base)
+            }
+            Source::Link(url) => {
+                let file = self.files.get(url);
+                blocks = file.map_or(blocks, |file| file.blocks);
+                (file.and_then(|file| file.text.as_ref()?.as_deref()), url)
+            }
+        };
+        let imports = text.filter(|_| open.len() < MAX_IMPORT_DEPTH);
+        for import in imports.map(fang_css::imports).unwrap_or_default() {
+            let Ok(url) = base.join(&import.url) else {
+                continue;
+            };
+            if !matches!(url.scheme(), "http" | "https" | "data")
+                || open.contains(&url)
+                || url == *base
+            {
+                continue;
+            }
+            if *room == 0 {
+                break;
+            }
+            *room -= 1;
+            let mut media = import
+                .inside
+                .iter()
+                .filter_map(|rule| rule.strip_prefix("@media"));
+            let applies = media.all(|media| self.applies(media.trim()));
+            let sheet = Sheet {
+                source: Source::Link(url),
+                inside: sheet.inside.iter().cloned().chain(import.inside).collect(),
+            };
+            open.push(base.clone());
+            self.walk_from(&sheet, blocks && applies, room, open, visit);
+            open.pop();
+        }
+        visit(sheet, text, blocks);
     }
 
     /// The file of a style sheet arrived, with its type, or failed.
@@ -407,12 +511,13 @@ impl Content {
         }
         let waiting = self.links.iter().filter(|(_, (own, _))| own == url);
         self.arrived.extend(waiting.map(|(id, _)| (*id, worked)));
-        if self
-            .sheets
-            .iter()
-            .any(|sheet| sheet.source == Source::Link(url.clone()))
-        {
+        let mut is_used = false;
+        self.walk(&mut |sheet, _, _| {
+            is_used |= matches!(&sheet.source, Source::Link(own) if own == url);
+        });
+        if is_used {
             self.parsed = None;
+            self.load_imports();
             self.restyle();
         }
     }
@@ -516,32 +621,29 @@ impl Content {
 
     // Layout.
 
-    /// The text of a style sheet, and the address that others in it are relative to.
-    fn css<'a>(&'a self, sheet: &'a Sheet) -> Option<(String, &'a Url)> {
-        let (css, base) = match &sheet.source {
-            Source::Element(id, _) => match self.rules.get(id) {
-                Some(rules) => (rules.join("\n"), &self.base),
-                None => (self.doc.text(*id), &self.base),
-            },
-            Source::Link(url) => (self.files.get(url)?.text.clone()??, url),
-        };
-        if sheet.media.is_empty() {
-            return Some((css, base));
-        }
-        Some((format!("@media {} {{\n{css}\n}}", sheet.media), base))
-    }
-
     fn parse_sheets(&mut self, viewport: Viewport) -> Vec<Stylesheet> {
         if let Some((_, sheets)) = self.parsed.take_if(|(view, _)| *view == viewport) {
             return sheets;
         }
         let (mut sheets, mut rules) = (Vec::new(), Vec::new());
-        for (css, base) in self.sheets.iter().filter_map(|sheet| self.css(sheet)) {
+        self.walk(&mut |sheet, text, _| {
+            let Some(text) = text else {
+                return;
+            };
+            let base = match &sheet.source {
+                Source::Element(..) => &self.base,
+                Source::Link(url) => url,
+            };
+            let (start, end) = (sheet.inside.join("{"), "}".repeat(sheet.inside.len()));
+            let css = match &*start {
+                "" => Cow::Borrowed(text),
+                start => format!("{start} {{\n{text}\n{end}").into(),
+            };
             let join = |url: &str| Some(base.join(url).ok()?.into());
             let sheet = Stylesheet::parse_from(&css, viewport, &join);
             rules.extend(faces(&sheet, base));
             sheets.push(sheet);
-        }
+        });
         if self.has_scripts {
             sheets.push(Stylesheet::parse(NO_NOSCRIPT, viewport));
         }
@@ -745,6 +847,7 @@ impl Content {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use fang_dom::NodeData;
 
     const VIEW: Viewport = Viewport {
         width: 500.0,
@@ -778,6 +881,44 @@ pub mod tests {
         assert!(content.is_ready() && content.is_loading());
         let link = content.doc.find("link").unwrap();
         assert_eq!(content.arrived, [(link, false)]);
+    }
+
+    #[test]
+    fn loads_imported_style_sheets() {
+        let html = b"<link rel=stylesheet href=x/a.css><p>text<p>more<i>x</i>";
+        let mut content = content("text/html", html);
+        let mut load = |files: &[(&str, &str)]| {
+            let wanted = std::mem::take(&mut content.wanted);
+            assert_eq!(wanted.len(), files.len());
+            for ((_, url), (name, css)) in wanted.into_iter().zip(files) {
+                assert_eq!(url.path(), *name);
+                content.sheet(&url, Some((css.as_bytes(), "text/css")));
+            }
+        };
+        let css = "@import 'b.css';@import '/c.css' print;p{color:red}";
+        load(&[("/b/x/a.css", css)]);
+        load(&[
+            ("/b/x/b.css", "@import 'a.css';i{display:none}"),
+            ("/c.css", "p{display:none}"),
+        ]);
+        let fonts = Fonts::new();
+        assert_eq!(content.layout(&fonts, VIEW).items.len(), 2);
+        assert!(content.wanted.is_empty());
+
+        // A script puts another one on the page.
+        let style = content
+            .doc
+            .create_element(Element::new("style", Vec::new()));
+        let css = "@import 'data:text/css,@import %22https://a.test/d.css%22';";
+        let text = content.doc.create(NodeData::Text(css.into()));
+        content.doc.append(style, text);
+        let body = content.doc.find("body").unwrap();
+        content.doc.append(body, style);
+        content.touch(&Touch::Tree(style));
+        assert_eq!(content.layout(&fonts, VIEW).items.len(), 2);
+        let (_, url) = content.wanted.remove(0);
+        content.sheet(&url, Some((b"p { display: none }", "text/css")));
+        assert_eq!(content.layout(&fonts, VIEW).items.len(), 0);
     }
 
     #[test]

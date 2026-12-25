@@ -858,6 +858,20 @@ fn places_grid_items() {
 }
 
 #[test]
+fn places_grid_items_by_the_names_of_lines() {
+    let css = "main{display:grid;grid-template-columns:[a-start]50px[b-start]60px[a-end]70px[c]}\
+               div{height:10px;background:red}";
+    let x = |place: &str| {
+        let html = format!("<main><div style='grid-column:{place}'></div></main>");
+        let rect = fills(&page(&html, css))[0];
+        (rect.x, rect.width)
+    };
+    assert_eq!(x("a"), (0.0, 110.0));
+    assert_eq!(x("b-start / a-end"), (50.0, 60.0));
+    assert_eq!(x("b-start / c"), (50.0, 130.0));
+}
+
+#[test]
 fn repeats_and_aligns_grid_tracks() {
     let html = "<b></b><b></b><b></b>";
     let grid = "display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr))";
@@ -1051,6 +1065,21 @@ fn ends_long_lines_with_an_ellipsis() {
     assert!(all[0].0.starts_with("אחת") && all[0].1 > all[1].1);
     let hidden = lines("<p>one two <img alt='a picture with text'> three", css);
     assert_eq!(hidden.len(), 1);
+}
+
+#[test]
+fn shows_only_the_first_lines() {
+    let css = "p{width:80px;overflow:hidden;display:-webkit-box;margin:0;line-height:10px;\
+               -webkit-line-clamp:2;-webkit-box-orient:vertical}";
+    let text = "<p>one two three <b>four five six</b> seven eight <img alt=x>";
+    let found = lines(text, css);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(!found[0].contains('…') && found[1].ends_with('…'));
+    assert!(page(text, css).height < 22.0);
+    assert_eq!(lines("<p>one two", css), ["one two"]);
+    // It takes all three properties.
+    let block = css.replace("-webkit-box;", "block;");
+    assert!(lines(text, &block).len() > 2);
 }
 
 #[test]

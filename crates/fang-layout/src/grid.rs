@@ -34,15 +34,22 @@ struct Demand {
 fn find_lines(
     lines: &[Line; 2],
     areas: &[Area],
+    names: &[(Box<str>, i32)],
     side: fn(&Area) -> (u16, u16),
     count: usize,
 ) -> (Option<usize>, usize) {
+    let named = |wanted: &str, suffix: &str| {
+        let is = |name: &str| name.strip_suffix(suffix) == Some(wanted);
+        let at = names.iter().find(|(name, _)| is(name))?.1;
+        Some(if at < 0 { count as i32 + 1 + at } else { at })
+    };
     let line = |line: &Line, end: bool| -> Option<i32> {
         match line {
             Line::At(at) if *at > 0 => Some(at - 1),
             // -1 is the last line of the explicit grid.
             Line::At(at) => Some((count as i32 + 1 + at).max(0)),
             Line::Area(name) => {
+                let whole = &**name;
                 let (name, end) = if let Some(name) = name.strip_suffix("-start") {
                     (name, false)
                 } else if let Some(name) = name.strip_suffix("-end") {
@@ -50,9 +57,13 @@ fn find_lines(
                 } else {
                     (&**name, end)
                 };
-                let area = areas.iter().find(|area| &*area.name == name)?;
-                let (first, last) = side(area);
-                Some(i32::from(if end { last } else { first }))
+                if let Some(area) = areas.iter().find(|area| &*area.name == name) {
+                    let (first, last) = side(area);
+                    return Some(i32::from(if end { last } else { first }));
+                }
+                // "a" also means the lines "a-start" and "a-end".
+                let suffix = if end { "-end" } else { "-start" };
+                named(whole, suffix).or_else(|| named(whole, ""))
             }
             Line::Auto | Line::Span(_) => None,
         }
@@ -365,8 +376,14 @@ impl<'a> Flow<'a> {
             .iter()
             .map(|item| {
                 let own = item.style.rare();
-                let x = find_lines(&own.column, &rare.areas, side_x, columns.len());
-                let y = find_lines(&own.row, &rare.areas, side_y, rows.len());
+                let x = find_lines(
+                    &own.column,
+                    &rare.areas,
+                    &rare.columns.names,
+                    side_x,
+                    columns.len(),
+                );
+                let y = find_lines(&own.row, &rare.areas, &rare.rows.names, side_y, rows.len());
                 if rare.flow_column { [y, x] } else { [x, y] }
             })
             .collect();

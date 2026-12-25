@@ -6,7 +6,7 @@ use crate::selector::{Compound, Key, Matcher, NameSet, Pseudo};
 use crate::state::{State, States, Untouched};
 use crate::style::{Content, Display, Draft, Style};
 use crate::value::{Units, Viewport};
-use crate::vars::Vars;
+use crate::vars::{Registry, Vars};
 use fang_dom::{Document, Element, Namespace, NodeData, NodeId};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -141,9 +141,12 @@ struct Cascade<'a> {
     /// Rules for `::before` and `::after`.
     pseudo_rules: [RuleMap<'a>; 2],
     units: Units,
+    /// Strength of the layers of each sheet. The first one is outside all layers.
+    layers: Vec<Vec<u32>>,
     list: Vec<Style>,
     /// Custom properties for each entry of `list`.
     vars: Vec<Option<Rc<Vars>>>,
+    registry: Registry,
     known: HashMap<Inputs, u32>,
 }
 
@@ -161,7 +164,11 @@ impl<'a> Cascade<'a> {
                 map.add(rule.selector.key(), (s as u32, r as u32));
             }
         }
+        let registry = sheets.iter().flat_map(|sheet| &sheet.registry);
+        let registry = registry.map(|(name, known)| (name.clone(), known.clone()));
         Self {
+            registry: registry.collect(),
+            layers: layers(&sheets),
             sheets,
             rules,
             pseudo_rules,
@@ -193,6 +200,10 @@ impl<'a> Cascade<'a> {
         above: &NameSet,
     ) -> Vec<RuleRef> {
         let selector = |(s, r): RuleRef| &self.sheets[s as usize].rules[r as usize].selector;
+        let layer = |(s, r): RuleRef| {
+            let layer = self.sheets[s as usize].rules[r as usize].layer;
+            self.layers[s as usize][usize::from(layer)]
+        };
         let mut found: Vec<RuleRef> = rules
             .candidates(element)
             .filter(|rule| {
@@ -200,14 +211,17 @@ impl<'a> Cascade<'a> {
                 selector.may_match(above) && selector.matches(with, id)
             })
             .collect();
-        found.sort_unstable_by_key(|(s, r)| (*s > 0, selector((*s, *r)).specificity, *s, *r));
+        found.sort_unstable_by_key(|(s, r)| {
+            let rule = (*s, *r);
+            (*s > 0, layer(rule), selector(rule).specificity, *s, *r)
+        });
         found.dedup();
         found
     }
 
     /// Applies declarations on top of the parent's style.
     fn draft(&self, all: &[&Declaration], parent: u32) -> (Draft, Option<Rc<Vars>>) {
-        let inherited = &self.vars[parent as usize];
+        let inherited = Vars::inherited(&self.vars[parent as usize], &self.registry);
         let parent = &self.list[parent as usize];
         let ordered = || {
             let of = |important| all.iter().filter(move |d| d.important == important);
@@ -220,9 +234,9 @@ impl<'a> Cascade<'a> {
             })
             .collect();
         let vars = if own.is_empty() {
-            inherited.clone()
+            inherited
         } else {
-            Some(Rc::new(Vars::extend(inherited.clone(), own)))
+            Some(Rc::new(Vars::extend(inherited, own, &self.registry)))
         };
         let mut draft = Draft::new(parent, self.units);
         // "em" depends on the font size, and sides such as "inline-start" on the direction.
@@ -235,7 +249,7 @@ impl<'a> Cascade<'a> {
                     continue;
                 }
                 if d.value.contains("var(") {
-                    let value = Vars::expand(vars.as_ref(), &d.value);
+                    let value = Vars::expand(vars.as_ref(), &d.value, &self.registry);
                     let value = value.as_deref().map_or("unset", str::trim);
                     draft.apply(name, value, parent, self.units);
                 } else {
@@ -331,6 +345,38 @@ impl<'a> Cascade<'a> {
         }
         Some((self.store(style, vars, parent), text.into()))
     }
+}
+
+/// Puts the layers of all sheets in order. Layers with the same name are one, those seen first
+/// are the weakest, and what a layer has inside is weaker than its own rules.
+fn layers(sheets: &[&Stylesheet]) -> Vec<Vec<u32>> {
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    let mut key = |sheet: usize, name: &str| {
+        let mut path = String::new();
+        let mut key = Vec::new();
+        for part in name.split('.') {
+            path.push('.');
+            path.push_str(part);
+            if part.starts_with('?') {
+                path.push_str(&format!("/{sheet}"));
+            }
+            let next = seen.len() as u32;
+            key.push(*seen.entry(path.clone()).or_insert(next));
+        }
+        key.push(u32::MAX);
+        key
+    };
+    let mut keys: Vec<Vec<Vec<u32>>> = Vec::new();
+    for (at, sheet) in sheets.iter().enumerate() {
+        let own = sheet.layers.iter().map(|name| key(at, name));
+        keys.push(std::iter::once(vec![u32::MAX]).chain(own).collect());
+    }
+    let mut order: Vec<&Vec<u32>> = keys.iter().flatten().collect();
+    order.sort_unstable();
+    order.dedup();
+    let place = |key: &Vec<u32>| order.binary_search(&key).unwrap_or(0) as u32;
+    let places = keys.iter().map(|keys| keys.iter().map(place).collect());
+    places.collect()
 }
 
 /// Text for a value of `content`, or `None` if there is no box.
@@ -670,6 +716,40 @@ mod tests {
         assert_eq!((found.width, found.height), (Size::Px(2.0), Size::Auto));
         assert_eq!(found.margin.top, Size::Px(3.0));
         assert_eq!(style("<p>x", css, "p").color, Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn registers_custom_properties() {
+        let css = "@property --x{syntax:'*';inherits:false;initial-value:5px} \
+                   div{--x:9px} p,div{width:var(--x)}";
+        assert_eq!(style("<div><p>x", css, "div").width, Size::Px(9.0));
+        assert_eq!(style("<div><p>x", css, "p").width, Size::Px(5.0));
+    }
+
+    #[test]
+    fn copies_lines_of_text_from_the_parent() {
+        let css = "a{text-decoration:inherit; color:inherit} p{text-decoration:line-through red}";
+        assert!(!style("<div><a href=x>x", css, "a").underline);
+        let found = style("<p><a href=x>x", css, "a");
+        assert!(found.line_through && !found.underline);
+        assert_eq!(found.line_color, Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn respects_layers() {
+        let color = |css| style("<p id=a>x", css, "p").color;
+        assert_eq!(
+            color("p{color:red} @layer a{#a{color:blue}}"),
+            Color::rgb(0xff0000)
+        );
+        let css = "@layer a,b; @layer b{p{color:red}} @layer a{#a{color:blue}}";
+        assert_eq!(color(css), Color::rgb(0xff0000));
+        let css = "@layer a{p{color:red} @layer in{#a{color:blue}}} @layer a.in{#a{color:lime}}";
+        assert_eq!(color(css), Color::rgb(0xff0000));
+        assert_eq!(
+            color("@layer{p{color:red}} @layer{p{color:blue}}"),
+            Color::rgb(0xff)
+        );
     }
 
     #[test]

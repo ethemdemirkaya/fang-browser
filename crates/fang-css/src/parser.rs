@@ -2,11 +2,14 @@ use crate::decor::url;
 use crate::font::{FontFace, add_face};
 use crate::selector::Selector;
 use crate::value::{Size, Units, Viewport, length};
+use crate::vars::{Registered, Registry};
 use std::rc::Rc;
 
 /// Properties we understand, sorted for binary search. Everything else is dropped while
 /// parsing to save memory.
 const PROPERTIES: &[&str] = &[
+    "-webkit-box-orient",
+    "-webkit-line-clamp",
     "-webkit-text-fill-color",
     "align-content",
     "align-items",
@@ -276,6 +279,8 @@ const ALIASES: &[(&str, &str)] = &[
 
 /// `@media` nesting deeper than this is ignored.
 const MAX_NESTING: usize = 16;
+/// Rules in more layers than this belong to the last one.
+const MAX_LAYERS: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Property {
@@ -311,6 +316,8 @@ pub(crate) struct Declaration {
 pub(crate) struct Rule {
     pub selector: Selector,
     pub declarations: Rc<[Declaration]>,
+    /// Place in [`Stylesheet::layers`], plus one. 0 is outside all layers.
+    pub layer: u16,
 }
 
 /// A parsed stylesheet with only the rules that apply to the current viewport.
@@ -318,6 +325,17 @@ pub(crate) struct Rule {
 pub struct Stylesheet {
     pub(crate) rules: Vec<Rule>,
     faces: Vec<FontFace>,
+    /// Custom properties from `@property`.
+    pub(crate) registry: Registry,
+    /// Full names of the layers, such as "base.links", in the order they were first seen.
+    pub(crate) layers: Vec<Box<str>>,
+}
+
+/// Where a list of rules stands.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    nesting: usize,
+    layer: u16,
 }
 
 impl Stylesheet {
@@ -330,7 +348,7 @@ impl Stylesheet {
     pub fn parse_from(css: &str, viewport: Viewport, join: Join) -> Self {
         let css = strip_comments(css);
         let mut sheet = Self::default();
-        sheet.rules(&css, viewport, join, 0);
+        sheet.rules(&css, viewport, join, Place::default());
         sheet
     }
 
@@ -339,7 +357,41 @@ impl Stylesheet {
         &self.faces
     }
 
-    fn rules(&mut self, mut css: &str, viewport: Viewport, join: Join, nesting: usize) {
+    /// Finds or adds a layer inside another one.
+    fn layer(&mut self, name: &str, parent: u16) -> u16 {
+        let mut name = name.trim().to_owned();
+        if name.is_empty() {
+            // Every layer without a name is one of its own.
+            name = format!("?{}", self.layers.len());
+        }
+        if let Some(parent) = usize::from(parent).checked_sub(1) {
+            name = format!("{}.{name}", self.layers[parent]);
+        }
+        let at = self.layers.iter().position(|layer| **layer == *name);
+        let at = at.unwrap_or_else(|| {
+            if self.layers.len() < MAX_LAYERS && name.len() < 1024 {
+                self.layers.push(name.into());
+            }
+            self.layers.len() - 1
+        });
+        at as u16 + 1
+    }
+
+    fn register(&mut self, name: &str, block: &str) {
+        let mut known = Registered::default();
+        for (key, value) in split(block, b';').iter().filter_map(|d| d.split_once(':')) {
+            match key.trim() {
+                "inherits" => known.inherits = value.trim() == "true",
+                "initial-value" => known.initial = Some(value.trim().into()),
+                _ => {}
+            }
+        }
+        if name.starts_with("--") {
+            self.registry.insert(name.into(), known);
+        }
+    }
+
+    fn rules(&mut self, mut css: &str, viewport: Viewport, join: Join, place: Place) {
         loop {
             css = css.trim_start();
             css = css
@@ -354,6 +406,11 @@ impl Stylesheet {
             if !css[end..].starts_with('{') {
                 // An at-rule without a block, such as @import, or the end of the input.
                 css = css.get(end + 1..).unwrap_or("");
+                if let Some(names) = prelude.strip_prefix("@layer") {
+                    for name in names.split(',') {
+                        self.layer(name, place.layer);
+                    }
+                }
                 continue;
             }
             let body = &css[end + 1..];
@@ -365,19 +422,29 @@ impl Stylesheet {
                     rule.find(|c: char| !(c.is_ascii_alphabetic() || c == '-'))
                         .unwrap_or(rule.len()),
                 );
+                let mut inside = Place {
+                    nesting: place.nesting + 1,
+                    ..place
+                };
                 let applies = match name.to_ascii_lowercase().as_str() {
                     "font-face" => {
                         add_face(&mut self.faces, block);
                         false
                     }
+                    "property" => {
+                        self.register(query.trim(), block);
+                        false
+                    }
                     "media" => media_list(query, viewport),
                     "supports" => supports(query, 0),
-                    // The order of layers is ignored: later rules win.
-                    "layer" => true,
+                    "layer" => {
+                        inside.layer = self.layer(query, place.layer);
+                        true
+                    }
                     _ => false,
                 };
-                if applies && nesting < MAX_NESTING {
-                    self.rules(block, viewport, join, nesting + 1);
+                if applies && place.nesting < MAX_NESTING {
+                    self.rules(block, viewport, join, inside);
                 }
                 continue;
             }
@@ -395,10 +462,77 @@ impl Stylesheet {
                 self.rules.push(Rule {
                     selector,
                     declarations: declarations.clone(),
+                    layer: place.layer,
                 });
             }
         }
     }
+}
+
+/// An `@import` at the start of a style sheet.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Import {
+    pub url: String,
+    /// At-rules that the imported rules belong in, such as `@media print`.
+    pub inside: Vec<String>,
+}
+
+/// The sheets that this one builds on.
+pub fn imports(mut css: &str) -> Vec<Import> {
+    let mut out = Vec::new();
+    loop {
+        css = css.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if let Some(comment) = css.strip_prefix("/*") {
+            let end = comment.find("*/").map_or(comment.len(), |end| end + 2);
+            css = &comment[end..];
+            continue;
+        }
+        let end = find(css, b"{;");
+        let rule = css[..end].trim();
+        // They only count before all other rules.
+        let first = ["@import", "@charset", "@layer"].into_iter();
+        let Some(name) = first.into_iter().find(|name| rule.starts_with(name)) else {
+            return out;
+        };
+        if css[end..].starts_with('{') {
+            return out;
+        }
+        css = css.get(end + 1..).unwrap_or("");
+        if name == "@import" {
+            out.extend(import(rule[name.len()..].trim()));
+        }
+    }
+}
+
+fn import(text: &str) -> Option<Import> {
+    let end = find(text, b" \t\r\n");
+    let (first, mut rest) = text.split_at(end);
+    let quoted = || first.strip_prefix(['"', '\''])?.strip_suffix(['"', '\'']);
+    let address = url(first).map(|url| url.to_string());
+    let url = address.or_else(|| quoted().map(str::to_owned))?;
+    let mut inside = Vec::new();
+    rest = rest.trim();
+    for name in ["layer", "supports"] {
+        let Some(tail) = rest.strip_prefix(name) else {
+            continue;
+        };
+        if let Some(body) = tail.strip_prefix('(') {
+            let end = find(body, b")");
+            let body_text = &body[..end];
+            rest = body.get(end + 1..).unwrap_or("").trim_start();
+            inside.push(match name {
+                "layer" => format!("@layer {body_text}"),
+                _ => format!("@supports ({body_text})"),
+            });
+        } else if name == "layer" && (tail.is_empty() || tail.starts_with(' ')) {
+            rest = tail.trim_start();
+            inside.push("@layer".into());
+        }
+    }
+    if !rest.is_empty() {
+        inside.push(format!("@media {rest}"));
+    }
+    Some(Import { url, inside })
 }
 
 /// Completes an address, or leaves it as it is.
@@ -747,5 +881,28 @@ mod tests {
             .collect();
         assert!(values[0].contains("https://a.test/x.png") && values[0].contains("red"));
         assert!(values[1].contains("https://a.test/y.svg"));
+    }
+
+    #[test]
+    fn finds_imports() {
+        let css = "/* a; */@charset 'x'; @import url(a.css); @import \"b.css\" print;\
+                   @import 'c.css' layer(base) supports(display:grid) screen;p{} @import 'd';";
+        let found = imports(css);
+        let urls: Vec<_> = found.iter().map(|import| &*import.url).collect();
+        assert_eq!(urls, ["a.css", "b.css", "c.css"]);
+        assert_eq!(found[1].inside, ["@media print"]);
+        assert_eq!(
+            found[2].inside,
+            ["@layer base", "@supports (display:grid)", "@media screen"]
+        );
+        assert!(imports("@import").is_empty() && imports("/*").is_empty());
+    }
+
+    #[test]
+    fn limits_layers() {
+        let css: String = (0..70_000).map(|n| format!("@layer l{n};")).collect();
+        let sheet = Stylesheet::parse(&(css + "@layer x{a{color:red}}"), VIEW);
+        assert_eq!(sheet.layers.len(), MAX_LAYERS);
+        assert_eq!(usize::from(sheet.rules[0].layer), MAX_LAYERS);
     }
 }

@@ -109,6 +109,8 @@ pub(crate) struct Context<'a> {
     /// `min-height` of the box, which flex and grid fill like a real height.
     pub min_height: f32,
     pub y: f32,
+    /// Lines that may still be shown, with `-webkit-line-clamp`.
+    pub lines: Option<u32>,
     /// `text-indent`, until the first line begins.
     pub indent: f32,
     /// Margin that may still collapse with the next one.
@@ -133,6 +135,7 @@ impl<'a> Context<'a> {
             height,
             min_height: 0.0,
             y,
+            lines: None,
             indent: indent(block, width),
             margin: 0.0,
             tops: Vec::new(),
@@ -837,6 +840,7 @@ impl<'a> Flow<'a> {
             elem.line_style(),
         );
         inner.min_height = min.unwrap_or(0.0);
+        inner.lines = Some(style.rare().line_clamp).filter(|lines| *lines > 0);
         let outer = std::mem::replace(&mut self.cx, inner);
         let owner = self.owner.take();
         self.content(elem);

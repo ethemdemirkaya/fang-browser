@@ -521,7 +521,7 @@ impl<'a> Flow<'a> {
             if text.ends_with(SOFT_HYPHEN));
         let space = line.ends_with_space();
         let start = self.page.items.len();
-        self.finish_line();
+        self.finish_line(true);
         self.note_end(start, space);
         self.place_late_floats();
         self.cx.line = next;
@@ -563,7 +563,7 @@ impl<'a> Flow<'a> {
         }
         let open = std::mem::take(&mut line.open);
         let raise = line.raise;
-        self.finish_line();
+        self.finish_line(false);
         self.place_late_floats();
         self.cx.line = Line {
             open,
@@ -577,9 +577,24 @@ impl<'a> Flow<'a> {
         crate::control::line(self.fonts, style)
     }
 
-    fn finish_line(&mut self) {
+    /// `more` tells that the text goes on in another line.
+    fn finish_line(&mut self, more: bool) {
         self.commit();
         let mut line = std::mem::take(&mut self.cx.line);
+        let mut last = false;
+        if let Some(lines) = &mut self.cx.lines {
+            if *lines == 0 {
+                for piece in &line.pieces {
+                    if let Part::Box(atom) = &piece.part {
+                        // To where the block cuts it off.
+                        self.shift(atom.from, atom.to, 1e6, self.cx.y);
+                    }
+                }
+                return;
+            }
+            *lines -= 1;
+            last = *lines == 0 && more;
+        }
         while let Some(Piece {
             part: Part::Space, ..
         }) = line.pieces.last()
@@ -638,7 +653,8 @@ impl<'a> Flow<'a> {
             resolve_gaps(&mut chunks, u8::from(block.rtl));
             bidi::reorder(&mut chunks, |chunk| chunk.level);
         }
-        if block.ellipsis && block.overflow != Overflow::Visible && line.width > room + SLACK {
+        let cut = block.ellipsis && block.overflow != Overflow::Visible;
+        if last || cut && line.width > room + SLACK {
             self.shorten(&mut chunks, room);
             line.width = chunks.iter().map(|chunk| chunk.width).sum();
         }

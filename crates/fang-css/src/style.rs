@@ -402,6 +402,8 @@ pub struct Rare {
     pub plain: bool,
     /// `outline: none`: the page itself shows what has the focus.
     pub no_outline: bool,
+    /// Only this many lines are shown, if it is not 0.
+    pub line_clamp: u32,
     /// Main axis is vertical.
     pub flex_column: bool,
     pub flex_reverse: bool,
@@ -435,6 +437,7 @@ const NO_TRACKS: Tracks = Tracks {
     repeat: Vec::new(),
     repeat_at: 0,
     fit: false,
+    names: Vec::new(),
 };
 
 static COMMON: Rare = Rare {
@@ -443,6 +446,7 @@ static COMMON: Rare = Rare {
     aspect_ratio: None,
     plain: false,
     no_outline: false,
+    line_clamp: 0,
     flex_column: false,
     flex_reverse: false,
     flex_wrap: false,
@@ -617,6 +621,9 @@ pub(crate) struct Draft {
     /// The element asked for these lines itself: under, over and through the text.
     own_lines: [bool; 3],
     line_color: Option<Color>,
+    /// `display: -webkit-box`, and whether its content runs down.
+    old_box: bool,
+    old_column: bool,
     /// Kinds of these lines, and the opacity of the element itself.
     kinds: Edges<LineKind>,
     opacity: f32,
@@ -713,6 +720,8 @@ impl Draft {
             lines: Edges::all(false),
             own_lines: [false; 3],
             line_color: None,
+            old_box: false,
+            old_column: false,
             kinds: Edges::all(LineKind::Solid),
             opacity: 1.0,
             decor: Vec::new(),
@@ -727,6 +736,7 @@ impl Draft {
                 set(self.style.border.side(side), Some(0.0));
             }
         }
+        self.finish_old_box();
         let style = &mut self.style;
         if style.is_absolute() {
             style.float = Float::None;
@@ -768,6 +778,22 @@ impl Draft {
         self.style
     }
 
+    /// `-webkit-box` is still used everywhere to show only the first lines of a text.
+    fn finish_old_box(&mut self) {
+        let clamp = self.style.rare().line_clamp > 0;
+        let column = self.old_box && self.old_column;
+        if column && clamp {
+            self.style.display = match self.style.display {
+                Display::InlineFlex => Display::InlineBlock,
+                _ => Display::FlowRoot,
+            };
+        } else if column {
+            self.rare().flex_column = true;
+        } else if clamp {
+            self.rare().line_clamp = 0;
+        }
+    }
+
     fn rare(&mut self) -> &mut Rare {
         self.style
             .rare
@@ -799,6 +825,8 @@ impl Draft {
             }
             "text-decoration" | "text-decoration-line" => {
                 self.own_lines = [parent.underline, parent.overline, parent.line_through];
+                [style.underline, style.overline, style.line_through] = self.own_lines;
+                self.line_color = Some(parent.line_color);
             }
             "direction" => style.rtl = parent.rtl,
             "unicode-bidi" => style.bidi = parent.bidi,
@@ -1102,7 +1130,19 @@ impl Draft {
             _ => value,
         };
         match name {
-            "display" => style.display = Display::parse(value).unwrap_or(style.display),
+            "display" => {
+                style.display = Display::parse(value).unwrap_or(style.display);
+                self.old_box = matches!(value, "-webkit-box" | "-webkit-inline-box");
+            }
+            "-webkit-box-orient" => {
+                self.old_column = matches!(value, "vertical" | "block-axis");
+            }
+            "-webkit-line-clamp" => {
+                let lines = value.parse().unwrap_or(0);
+                if lines > 0 || self.style.rare.is_some() {
+                    self.rare().line_clamp = lines;
+                }
+            }
             "box-sizing" => style.border_box = value == "border-box",
             "width" => style.width = limit(style.width),
             "height" => style.height = limit(style.height),
