@@ -57,7 +57,7 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 | 27 | Geçici depolama, site verisi silme, güvenli gezinme | SHD-23…24, SHD-29, SHD-31, SHD-33, SHD-35, PRV-07 | Önemli | 16, 25 | Bekliyor |
 | 28 | İzinler, bildirim, sertifika uyarıları | COR-11, COR-18, COR-32, SHD-34 | Şart | 16 | Bekliyor |
 | 29 | Şifreler, geçiş anahtarı, otomatik doldurma | COR-07…09 | Şart | 7, 12 | Bekliyor |
-| 30 | DNS over HTTPS ve vekil sunucu | PRV-08…09 | Önemli | 5 | Bekliyor |
+| 30 | DNS over HTTPS ve vekil sunucu | PRV-08…09 | Önemli | 5 | Bitti. Eksik: PAC betiği ve WPAD (15 ile), NTLM/Kerberos girişi, HTTPS kayıtları ve ECH |
 
 ## Dalga 5: Brave'in sekme, panel ve eklentileri
 

@@ -95,6 +95,35 @@ Bedeli (özel çalışma kümesi, gerçek sürüm derlemesi, normal pencerenin y
 
 **Neyi gizlemez?** İnternet sağlayıcısı, ağ yöneticisi ve siteler ziyareti görür (Tor yok). İndirilen dosyalar ve eklenen yer imleri kalır. Windows; site adını DNS önbelleğinde, belleği ise takas ya da hazırda bekletme dosyasında tutabilir. Bir çökmede Windows küçük bir hata raporu saklayabilir (rapora bellek yığını konmaz). Dosya seçme penceresi son kullanılan klasörleri hatırlar. İndirilen bir dosya açılırsa Windows ve dosyayı açan program onun adını saklayabilir. Pencere başlığını, bilgisayardaki başka programlar okuyabilir.
 
+## DNS ve vekil sunucu
+Başta ikisi de Windows'taki gibidir. Güvenli DNS'i kendiliğinden açmak, bütün site adlarını kişinin seçmediği bir şirkete verirdi; şirket ağlarındaki adları ve aile filtrelerini de bozardı. Bu yüzden kişi seçer. Windows 11'de şifreli DNS ayarlıysa Fang ona zaten uyar.
+
+**Güvenli DNS** (DNS over HTTPS) kipleri:
+- **Kapalı:** Adresleri Windows bulur.
+- **Otomatik:** Önce seçilen servise sorulur. Servis 3 saniyede yanıt vermezse Windows'a sorulur ve servis bir dakika rahat bırakılır. "Böyle bir ad yok" da bir yanıttır, Windows'a yeniden sorulmaz; yoksa filtreleyen servisler işe yaramazdı.
+- **Sıkı:** Yalnızca servise sorulur. Servis yoksa site açılmaz, nedeni sayfada yazar. Tek istisna, kişinin yazdığı servisin kendi adıdır; onun adresi Windows'a sorulur. Listedeki servislerin adresleri programda yazılıdır.
+
+Kurallar:
+- Servis kimin sorduğunu öğrenmez: çerez ve sürüm gitmez, soru 128 baytın katına doldurulur, ağ bölümünü başkalarına iletmemesi istenir. Servis yine de IP adresini ve site adlarını görür.
+- `localhost` ve Windows'un `hosts` dosyası her kipte geçerlidir. Noktasız adlar, `.local` ve bilinmeyen uzantılar servise hiç gönderilmez: otomatik kip Windows'a sorar, sıkı kip açmaz.
+- Yanıt düşman girdisidir: en çok 64 KB, 256 kayıt, 16 takma ad; işaretçiler yalnızca geriye gidebilir. 200 bin bozuk mesajla denenir.
+- Yanıtlar en az 30 saniye, en çok 1 saat, yalnızca bellekte ve her üst site için ayrı tutulur. Yoksa bir sunucu herkese ayrı adres verip kişiyi siteler arasında tanıyabilirdi.
+
+**DNS rebinding** (bir sitenin kendi adını sonradan evdeki modeme yöneltmesi):
+- Servisten gelen özel adres kabul edilmez. Otomatik kip Windows'a sorar (şirket içi adlar için), sıkı kip açmaz.
+- Bir ad açılıştan beri bir kez internete götürdüyse, bir sayfanın parçaları için artık özel adrese götüremez. Bu, Windows'tan gelen yanıtlarda da geçerlidir. Son 4096 ad hatırlanır.
+- Karışık yanıtta özel adresler atılır.
+- Kişinin kendi açtığı sayfaya izin verilir: evdeki sunucunun adı evde ve dışarıda farklı yere götürebilir. En baştan özel adrese götüren adlar da engellenmez; bunun için izin sorusu 28. paketin işidir.
+
+**Vekil sunucu** Windows'taki gibi, yok ya da kişinin kendi HTTP veya SOCKS5 sunucusu olabilir:
+- Site adını her zaman vekil çözer, başka kimseye sorulmaz. İstisnalar yazıldığı gibi karşılaştırılır; onlar için de DNS'e bakılmaz.
+- Vekil kullanılamıyorsa hiçbir şey onun dışından gönderilmez.
+- `https` için vekil yalnızca site adını görür. Vekilin hata sayfası gösterilmez, çünkü sitenin sayfası sanılabilir.
+- Parola, Windows'un şifrelemesiyle (DPAPI) yalnızca bu kullanıcı için saklanır. HTTP ve SOCKS5 vekile ise şifresiz gider; bu protokollerin kendisi böyledir.
+- Bu bilgisayar (`localhost`) `<-loopback>` yazılmadıkça vekilsizdir.
+
+**Eksikler:** kurulum betiği (PAC) ve otomatik bulma (WPAD) çalışmaz; betik ağdan gelen JavaScript'tir, yalnızca sayfa sürecinde çalıştırılabilir. Ayarlar sayfası bunu söyler, bağlantı vekilsiz kurulur. NTLM/Kerberos girişi, SOCKS4 ve `https` ile konuşulan vekil de yok. DNS'in HTTPS kayıtları okunmaz, bu yüzden site adını TLS'te gizleyen ECH de yok.
+
 ## Sorun olursa
 - Sayfa çökerse yalnızca o sekme etkilenir, "Yenile" düğmesi çıkar.
 - 5 saniye yanıt vermeyen sayfa için "Sayfayı durdur" düğmesi çıkar.
