@@ -8,6 +8,7 @@ mod controls;
 mod edit;
 mod encode;
 mod kind;
+mod login;
 mod send;
 
 pub use check::Fault;
@@ -17,4 +18,5 @@ pub use encode::{Body, Encoding, Entry, Piece, Value, body, boundary, query};
 pub use kind::{
     Kind, Text, form_of, group, is_disabled, label_of, labelled, members, option_text, options,
 };
+pub use login::{Login, LoginFields};
 pub use send::{Method, Plan};

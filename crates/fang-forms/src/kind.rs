@@ -133,6 +133,14 @@ pub fn members(doc: &Document, form: NodeId) -> Vec<NodeId> {
     own.map(|(id, _)| id).collect()
 }
 
+/// The controls that belong to the same form as this one, with it, in document order. Without a
+/// form they are all that have none.
+pub(crate) fn with_form(doc: &Document, control: NodeId) -> Vec<NodeId> {
+    let form = form_of(doc, control);
+    let own = owners(doc).filter(|(_, owner)| *owner == form);
+    own.map(|(id, _)| id).collect()
+}
+
 /// Radio buttons of which only one can be chosen, with this one.
 pub fn group(doc: &Document, radio: NodeId) -> Vec<NodeId> {
     let name = attr(doc, radio, "name").filter(|name| !name.is_empty());
