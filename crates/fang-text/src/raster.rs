@@ -13,7 +13,7 @@ const LIMIT: usize = 1 << 20;
 /// Larger glyphs are not drawn. No screen has room for them.
 const MAX_SIDE: f32 = 4096.0;
 /// Sideways shift per height of letters that are slanted by us.
-const SLANT: f32 = 0.2;
+pub(crate) const SLANT: f32 = 0.2;
 
 /// Pixels of one glyph, placed relative to the pen position on the baseline.
 #[derive(Debug, Default, PartialEq)]

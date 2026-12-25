@@ -3,6 +3,7 @@
 
 pub mod bidi;
 mod color;
+mod embed;
 mod face;
 mod installed;
 mod library;
@@ -14,6 +15,7 @@ mod stack;
 mod tests;
 mod web;
 
+pub use embed::{Curve, Letter, Typeface};
 use fang_css::{Color, Family, Lang};
 pub use installed::{Data, Finder, FontFile, Query};
 pub use library::{OpenFont, find_font};
@@ -212,6 +214,35 @@ impl Fonts {
             descent,
             height: ascent + descent + (gap * font.size).round(),
         }
+    }
+
+    /// The glyphs of a text from left to right, for files that draw them on their own. Those
+    /// from the same font are together.
+    pub fn letters(&self, font: Font, text: &str) -> Vec<(Typeface, Vec<Letter>)> {
+        let engine = &mut *self.engine.borrow_mut();
+        let web = self.web.as_ref();
+        let stack = engine.shaper.style(font, web);
+        let mut runs: Vec<(Typeface, Vec<Letter>)> = Vec::new();
+        let mut rest = text;
+        let mut pen = 0.0;
+        while let Some(word) = next_word(&mut rest, font.rtl) {
+            let from = pen;
+            // The width of the whole word is what the layout has used.
+            pen += engine.shaper.word_width(font, stack, word, web) * font.size;
+            engine.shaper.shape(font, stack, word, web);
+            let start = match font.rtl {
+                true => rest.len(),
+                false => text.len() - rest.len() - word.len(),
+            };
+            embed::add(
+                &mut runs,
+                &engine.shaper.shaped,
+                font,
+                (start, word.len()),
+                from,
+            );
+        }
+        runs
     }
 
     /// Draws text that starts at `x`, with the baseline at `y`. Calls `paint` with the place

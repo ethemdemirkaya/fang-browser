@@ -23,6 +23,8 @@ pub(crate) fn unique() -> u32 {
 pub(crate) struct Source {
     pub id: u32,
     pub font: Font,
+    /// Place in a file with several fonts.
+    pub index: u32,
     /// Lightest and boldest weight it can show.
     pub weight: (u16, u16),
     pub italic: bool,
@@ -51,6 +53,7 @@ impl Source {
             italic: attributes.style != Style::Normal,
             weight,
             font,
+            index,
         })
     }
 
@@ -76,6 +79,7 @@ pub(crate) struct Face {
     /// opened again.
     pub id: (u32, FaceStyle),
     pub font: Font,
+    pub index: u32,
     /// Some glyphs may have several colours.
     pub has_color: bool,
     plans: RefCell<Vec<(PlanKey, Rc<ShapePlan>)>>,
@@ -93,6 +97,7 @@ impl Face {
             id: (source.id, style),
             has_color: !font.color_glyphs().is_empty(),
             font,
+            index: source.index,
             plans: RefCell::default(),
         }
     }
