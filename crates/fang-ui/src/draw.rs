@@ -452,25 +452,27 @@ fn text_scroll(fonts: &Fonts, field: &TextField, width: f32) -> f32 {
 
 /// Byte offset in a text field, whose text starts at the left edge of `area`.
 pub fn text_offset(fonts: &Fonts, area: Rect, field: &TextField, focused: bool, x: f32) -> usize {
+    let shown = field.shown();
     let scroll = if focused {
-        text_scroll(fonts, field, area.width)
+        text_scroll(fonts, &shown, area.width)
     } else {
         0.0
     };
     let mut left = x - area.x + scroll;
     let mut at = 0;
-    for (end, advance) in fonts.clusters(NORMAL, field.text()) {
+    for (end, advance) in fonts.clusters(NORMAL, shown.text()) {
         if left < advance / 2.0 {
             break;
         }
         left -= advance;
         at = end;
     }
-    at
+    field.behind(at)
 }
 
 /// Draws the text of a field with selection and cursor. `area` is 32 high.
 pub fn draw_field(pen: &mut Pen, area: Rect, field: &TextField, focused: bool) {
+    let field = &*field.shown();
     let text = field.text();
     let baseline = area.y + 21.0;
     if !focused {

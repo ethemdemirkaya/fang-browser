@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+const DOT: char = '•';
+
 /// A single line of editable text. Positions are byte offsets on character borders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TextField {
@@ -5,6 +9,8 @@ pub struct TextField {
     cursor: usize,
     /// The other end of the selection; equal to `cursor` when nothing is selected.
     anchor: usize,
+    /// It is a password: only dots are visible, and nothing can be copied.
+    secret: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +24,36 @@ pub enum Move {
 }
 
 impl TextField {
+    pub fn secret() -> Self {
+        Self {
+            secret: true,
+            ..Self::default()
+        }
+    }
+
+    /// What is drawn.
+    pub(crate) fn shown(&self) -> Cow<'_, Self> {
+        if !self.secret {
+            return Cow::Borrowed(self);
+        }
+        let dots = |end: usize| self.text[..end].chars().count() * DOT.len_utf8();
+        Cow::Owned(Self {
+            text: self.text.chars().map(|_| DOT).collect(),
+            cursor: dots(self.cursor),
+            anchor: dots(self.anchor),
+            secret: false,
+        })
+    }
+
+    /// The place in the text for one in [`TextField::shown`].
+    pub(crate) fn behind(&self, at: usize) -> usize {
+        if !self.secret {
+            return at;
+        }
+        let mut places = self.text.char_indices().map(|(at, _)| at);
+        places.nth(at / DOT.len_utf8()).unwrap_or(self.text.len())
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -41,7 +77,11 @@ impl TextField {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
     }
 
+    /// Empty for a password.
     pub fn selected(&self) -> &str {
+        if self.secret {
+            return "";
+        }
         &self.text[self.selection()]
     }
 
@@ -110,6 +150,20 @@ impl TextField {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_a_password_to_itself() {
+        let mut field = TextField::secret();
+        field.insert("aış1");
+        field.go(Move::Left, false);
+        let shown = field.shown();
+        assert_eq!((shown.text(), shown.cursor()), ("••••", 9));
+        assert_eq!(field.behind(3), 1);
+        assert_eq!(field.behind(6), 3);
+        assert_eq!(field.behind(12), field.text().len());
+        field.select_all();
+        assert_eq!((field.selected(), field.text()), ("", "aış1"));
+    }
 
     #[test]
     fn edits_turkish_text() {

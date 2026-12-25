@@ -20,7 +20,7 @@ use fang_image::Image;
 use fang_layout::Rect;
 use fang_text::Fonts;
 pub use field::{Move, TextField};
-pub use moon::MOON;
+pub use moon::{MOON, NETWORK};
 pub use panel::{
     Button, CARD, Element, Look, Type, draw_panel, field_offset, hit_panel, marked_width,
     text_width,
