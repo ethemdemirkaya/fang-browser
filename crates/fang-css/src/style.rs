@@ -3,6 +3,7 @@ use crate::font::{Family, Lang, weight_number};
 use crate::grid::{Area, Line, Track, Tracks, areas, track_list};
 use crate::parser::split;
 use crate::value::{Color, Size, Units, length, number};
+use crate::vector::{self, VectorValue};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -354,6 +355,8 @@ pub struct TextStyle {
     pub line_width: Option<f32>,
     /// Distance between the text and the line below it.
     pub line_offset: Option<f32>,
+    /// How the shapes of a drawing are painted.
+    pub vector: Vec<VectorValue>,
 }
 
 static PLAIN: TextStyle = TextStyle {
@@ -368,6 +371,7 @@ static PLAIN: TextStyle = TextStyle {
     line_kind: LineKind::Solid,
     line_width: None,
     line_offset: None,
+    vector: Vec::new(),
 };
 
 /// Values that few elements set. They are stored apart to keep `Style` small.
@@ -594,6 +598,7 @@ pub(crate) struct Draft {
     opacity: f32,
     /// Properties for [`decor::build`], in order.
     decor: Vec<(Box<str>, Box<str>)>,
+    vector: Vec<(&'static str, Box<str>)>,
     units: Units,
 }
 
@@ -687,6 +692,7 @@ impl Draft {
             kinds: Edges::all(LineKind::Solid),
             opacity: 1.0,
             decor: Vec::new(),
+            vector: Vec::new(),
             units,
         }
     }
@@ -724,6 +730,10 @@ impl Draft {
         }
         style.decor = decor::build(&self.decor, self.kinds, opacity, style, parent, self.units);
         style.color_letters();
+        let inherited = &parent.text().vector;
+        if !self.vector.is_empty() || inherited.iter().any(|value| value.own) {
+            style.text_mut().vector = vector::build(inherited, self.vector);
+        }
         if style.text.as_deref() == Some(&PLAIN) {
             style.text = None;
         }
@@ -816,6 +826,10 @@ impl Draft {
             if name != "background" {
                 return;
             }
+        }
+        if let Some(name) = vector::name(name) {
+            self.vector.push((name, value.into()));
+            return;
         }
         let lower = value.to_ascii_lowercase();
         let value = lower.as_str();

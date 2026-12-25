@@ -200,6 +200,20 @@ pub(crate) fn hints(doc: &Document, id: NodeId, element: &Element) -> Vec<Declar
                 out.add("white-space", "nowrap");
             }
         }
+        // Numbers are pixels here, and all units are known.
+        "svg" => {
+            for name in ["width", "height"] {
+                if let Some(value) = attr(name) {
+                    let value = value.trim();
+                    let unit = if value.parse::<f32>().is_ok() {
+                        "px"
+                    } else {
+                        ""
+                    };
+                    out.add(name, format!("{value}{unit}"));
+                }
+            }
+        }
         "img" | "video" | "iframe" | "object" | "embed" | "canvas" => {
             out.size("width", attr("width"));
             out.size("height", attr("height"));

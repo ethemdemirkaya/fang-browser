@@ -15,6 +15,7 @@ mod state;
 mod style;
 mod value;
 mod vars;
+mod vector;
 
 pub use cascade::{Styles, compute, compute_with};
 pub use computed::computed;
@@ -32,3 +33,4 @@ pub use style::{
     Overflow, OverflowWrap, Position, Rare, Style, TextStyle, VerticalAlign, WhiteSpace, WordBreak,
 };
 pub use value::{Color, Size, Viewport};
+pub use vector::VectorValue;

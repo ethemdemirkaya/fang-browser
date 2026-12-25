@@ -12,6 +12,8 @@ pub(crate) struct Picture {
     size: (f32, f32),
     /// Width divided by height.
     ratio: Option<f32>,
+    /// As wide as there is room, if nothing else is said.
+    fills: bool,
 }
 
 impl<'a> Flow<'a> {
@@ -22,7 +24,11 @@ impl<'a> Flow<'a> {
             return Some(Picture {
                 size: (control.width, control.height),
                 ratio: None,
+                fills: false,
             });
+        }
+        if elem.name == "svg" {
+            return self.drawing(elem);
         }
         if !matches!(elem.name, "img" | "input") {
             return None;
@@ -41,6 +47,7 @@ impl<'a> Flow<'a> {
             return Some(Picture {
                 size,
                 ratio: ratio(size).or(own),
+                fills: false,
             });
         }
         // The attributes keep the right shape free until the picture is loaded.
@@ -51,6 +58,27 @@ impl<'a> Flow<'a> {
         (sized || shape.is_some()).then(|| Picture {
             size: (0.0, 0.0),
             ratio: own.or_else(|| ratio(shape?)),
+            fills: false,
+        })
+    }
+
+    /// An `<svg>` has the shape of its `viewBox`, but no size of its own.
+    fn drawing(&self, elem: Elem<'a>) -> Option<Picture> {
+        let view = self.doc.element(elem.id)?.attr("viewBox").unwrap_or("");
+        let numbers = view
+            .split([' ', ',', '\t', '\n'])
+            .filter(|part| !part.is_empty());
+        let numbers: Vec<f32> = numbers.map_while(|part| part.parse().ok()).collect();
+        let ratio = match numbers[..] {
+            [_, _, width, height] => Some(width / height),
+            _ => None,
+        };
+        let ratio = ratio.filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+        let ratio = elem.style.rare().aspect_ratio.or(ratio);
+        Some(Picture {
+            size: (300.0, ratio.map_or(150.0, |ratio| 300.0 / ratio)),
+            ratio,
+            fills: ratio.is_some(),
         })
     }
 
@@ -81,7 +109,13 @@ impl<'a> Flow<'a> {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, ratio.map_or(picture.size.1, |ratio| w / ratio)),
             (None, Some(h)) => (ratio.map_or(picture.size.0, |ratio| h * ratio), h),
-            (None, None) => picture.size,
+            (None, None) => match (picture.fills, base, ratio) {
+                (true, Some(base), Some(ratio)) => {
+                    let width = (base - sides_x).max(0.0);
+                    (width, width / ratio)
+                }
+                _ => picture.size,
+            },
         };
         // Limits on one side keep the shape if the other side is free.
         if forced.is_none() {

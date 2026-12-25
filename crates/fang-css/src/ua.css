@@ -2,7 +2,7 @@ address, article, aside, blockquote, body, center, dd, details, dialog, div, dl,
 figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hr, html, legend, main, menu,
 nav, ol, optgroup, option, p, pre, search, section, summary, ul { display: block }
 area, base, datalist, head, link, meta, noembed, noframes, param, script, style, template, title,
-svg, iframe, audio, video, canvas, object, dialog:not([open]),
+iframe, audio, video, canvas, object, dialog:not([open]),
 input[type=hidden i], [hidden] { display: none }
 details:not([open]) > :not(summary) { display: none }
 li { display: list-item }

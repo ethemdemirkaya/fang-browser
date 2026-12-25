@@ -17,6 +17,7 @@ mod compile;
 mod content;
 mod decode;
 mod downloads;
+mod drawing;
 mod filters;
 mod find;
 mod fonts;

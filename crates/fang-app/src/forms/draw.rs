@@ -1,7 +1,7 @@
 //! Paints what is inside controls, and what is open above the page.
 
 use super::text::{follow, grown, line_of};
-use super::{BUTTON_EDGE, EDGE, Forms, View, areas, is_list, kind, label, rows};
+use super::{BUTTON_EDGE, EDGE, Forms, View, areas, is_list, kind, label, named, rows};
 use crate::pictures::Pictures;
 use fang_css::{Align, Color, Style};
 use fang_dom::NodeId;
@@ -141,6 +141,15 @@ impl fang_paint::Pictures for View<'_> {
     }
 
     fn draw(&self, node: NodeId, place: Place, canvas: &mut Canvas) -> bool {
+        if named(self.doc, node, "svg") {
+            let size = |size: f32| size.round().max(1.0) as u32;
+            let size = (size(place.rect.width), size(place.rect.height));
+            let pictures = self.pictures;
+            if let Some(image) = pictures.drawing(self.doc, self.styles, node, size, place.scale) {
+                canvas.picture(place.rect, place.clip, &image);
+            }
+            return true;
+        }
         let Some(kind) = kind(self.doc, node) else {
             return false;
         };

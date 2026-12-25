@@ -1,8 +1,9 @@
 //! The pictures of one page. Only those near the visible part are asked for, and only
 //! visible ones are kept as pixels.
 
+use crate::drawing::{self, Names};
 use data_url::DataUrl;
-use fang_css::Picture;
+use fang_css::{Picture, Styles};
 use fang_dom::{Document, NodeId};
 use fang_forms::Kind;
 use fang_image::{Image, ImageCache, Limits};
@@ -38,6 +39,15 @@ pub struct Pictures {
     read: RefCell<HashSet<Box<str>>>,
     /// How many were asked for.
     count: usize,
+    drawings: RefCell<Drawings>,
+}
+
+/// The `<svg>` elements as they look with the styles of now.
+#[derive(Default)]
+struct Drawings {
+    /// Size, and the name in the cache. Equal drawings have the same name.
+    known: HashMap<NodeId, ((u32, u32), Box<str>)>,
+    names: Option<Names>,
 }
 
 impl Pictures {
@@ -53,6 +63,7 @@ impl Pictures {
             base: None,
             read: RefCell::default(),
             count: 0,
+            drawings: RefCell::default(),
         }
     }
 
@@ -67,6 +78,7 @@ impl Pictures {
     /// whose picture is already here, and whether it can be shown.
     pub fn search(&mut self, doc: &Document, base: &Url) -> Vec<(NodeId, bool)> {
         let mut here = Vec::new();
+        self.forget_drawings();
         let old = std::mem::take(&mut self.urls);
         self.base = Some(base.clone());
         for id in doc.ids() {
@@ -224,6 +236,54 @@ impl Pictures {
         run(cache, address)
     }
 
+    /// To be called when styles or elements changed.
+    pub fn forget_drawings(&mut self) {
+        *self.drawings.get_mut() = Drawings::default();
+    }
+
+    /// The pixels of an `<svg>` element. `scale` is device pixels per CSS pixel.
+    pub fn drawing(
+        &self,
+        doc: &Document,
+        styles: &Styles,
+        node: NodeId,
+        size: (u32, u32),
+        scale: f32,
+    ) -> Option<Arc<Image>> {
+        let drawings = &mut *self.drawings.borrow_mut();
+        let cache = &mut *self.cache.borrow_mut();
+        let known = drawings.known.get(&node).filter(|(old, _)| *old == size);
+        let is_ready = |name: &&(_, Box<str>)| name.1.is_empty() || cache.info(&name.1).is_some();
+        let name = match known.filter(is_ready) {
+            Some((_, name)) => name.clone(),
+            None => {
+                let names = drawings.names.get_or_insert_with(|| drawing::names(doc));
+                let file = drawing::write(doc, styles, names, node, size, scale);
+                let mut name = String::new();
+                if let Some(file) = file {
+                    name = format!("svg:{:x}", hash(&file));
+                    if cache.info(&name).is_none()
+                        && cache.insert(&*name, file.into_bytes()).is_err()
+                    {
+                        name.clear();
+                    }
+                }
+                let name = name.into_boxed_str();
+                drawings.known.insert(node, (size, name.clone()));
+                name
+            }
+        };
+        if name.is_empty() {
+            return None;
+        }
+        self.drawn.borrow_mut().insert(hash(&name));
+        let image = cache.get(&name, size)?.ok()?;
+        if !self.read.borrow().contains(&name) {
+            self.read.borrow_mut().insert(name);
+        }
+        Some(image)
+    }
+
     /// Adds files, or notes that there are none. Gives back the elements that waited for them,
     /// and whether it is a picture.
     pub fn add(
@@ -262,6 +322,14 @@ impl Pictures {
         // All rows that were visible then have left the window.
         shown.retain(|_, then| (*then - first).abs() < height);
         let mut cache = self.cache.borrow_mut();
+        // Drawings are written again when they are needed.
+        self.read.borrow_mut().retain(|name| {
+            let stays = !name.starts_with("svg:") || shown.contains_key(&hash(name));
+            if !stays {
+                cache.remove(name);
+            }
+            stays
+        });
         let read = self.read.borrow();
         let names = self.asked.iter().map(Url::as_str);
         for name in names.chain(read.iter().map(|name| &**name)) {
@@ -466,5 +534,46 @@ mod tests {
             let count = pictures.wanted(&page(&[]), 0.0, 100.0).len();
             assert_eq!(count, if round == 0 { MAX_PICTURES } else { 0 });
         }
+    }
+    #[test]
+    fn draws_svg_elements_with_the_colors_of_the_page() {
+        let html = "<style>.a{color:#0f0} .a path{fill:currentColor} symbol path{fill:var(--b)}\
+             svg{--b:#00f}</style>\
+             <div class=a><svg id=x viewBox='0 0 4 4'><path d='M0 0h4v4H0z' fill=red \
+             o:x='&amp;\u{1}<'/></svg><svg id=y width=8 height=8><use xlink:href='#s'/>\
+             <use href='#gone'/></svg><svg id=z><title>x</title><path fill='url(#g)'/></div>\
+             <svg style='display:none'><symbol id=s viewBox='0 0 4 4'><path d='M0 0h4v4H0z'/>\
+             <use href='#s'/></symbol>";
+        let doc = fang_html::parse(html);
+        let view = fang_css::Viewport {
+            width: 100.0,
+            height: 100.0,
+        };
+        let css = html.split_once("<style>").unwrap().1;
+        let sheet = fang_css::Stylesheet::parse(css.split_once("</style>").unwrap().0, view);
+        let styles = fang_css::compute(&doc, &[sheet], view);
+        let pictures = Pictures::find(&doc, &Url::parse("https://a.test/").unwrap());
+        let draw = |name: &str| {
+            let is = |id: &NodeId| doc.element(*id).is_some_and(|e| e.attr("id") == Some(name));
+            let node = doc.ids().find(is).unwrap();
+            pictures.drawing(&doc, &styles, node, (8, 8), 1.0)
+        };
+        let middle = |image: Arc<Image>| image.pixels[4 * 36..][..4].to_vec();
+        assert_eq!(draw("x").map(middle), Some(vec![0, 255, 0, 255]));
+        // Drawings that contain themselves are broken, but do no harm.
+        draw("y");
+        draw("z");
+
+        let page = fang_layout::layout_with_images(&doc, &styles, &Fonts::new(), view, &pictures);
+        let sizes = page.items.iter().filter_map(|item| match item {
+            Item::Image { rect, .. } => Some((rect.width, rect.height)),
+            _ => None,
+        });
+        let sizes: Vec<_> = sizes.collect();
+        assert_eq!(sizes[1..], [(8.0, 8.0), (300.0, 150.0)]);
+        assert_eq!(sizes[0].0, sizes[0].1);
+        let used = pictures.cache.borrow().used();
+        pictures.release_all();
+        assert!(used > 0 && pictures.cache.borrow().used() == 0);
     }
 }

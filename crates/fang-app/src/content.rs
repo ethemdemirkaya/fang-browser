@@ -585,6 +585,7 @@ impl Content {
             }
         };
         if is_new {
+            self.pictures.forget_drawings();
             self.effort = start.elapsed();
         }
         page

@@ -37,6 +37,22 @@ fn natural_size(tree: &Tree) -> (u32, u32) {
     (size.width().ceil() as u32, size.height().ceil() as u32)
 }
 
+/// Whether the picture stays in the middle of a box with another shape. Without a `viewBox` it
+/// is stretched.
+fn keeps_shape(bytes: &[u8]) -> bool {
+    let start = bytes.windows(4).position(|w| w == b"<svg").unwrap_or(0);
+    let tag = bytes[start..].split(|byte| *byte == b'>').next();
+    let tag = String::from_utf8_lossy(tag.unwrap_or_default());
+    let is_free = tag
+        .split_once("preserveAspectRatio")
+        .is_some_and(|(_, value)| {
+            value
+                .trim_start_matches([' ', '=', '"', '\''])
+                .starts_with("none")
+        });
+    tag.contains("viewBox") && !is_free
+}
+
 pub fn size(bytes: &[u8]) -> Result<(u32, u32), Error> {
     Ok(natural_size(&parse(bytes)?))
 }
@@ -50,10 +66,16 @@ pub fn decode(bytes: &[u8], target: Option<(u32, u32)>, limits: &Limits) -> Resu
         return Err(Error::TooLarge);
     }
     let mut pixmap = Pixmap::new(size.0, size.1).ok_or(Error::TooLarge)?;
-    let scale = Transform::from_scale(
-        size.0 as f32 / tree.size().width(),
-        size.1 as f32 / tree.size().height(),
-    );
+    let (width, height) = (size.0 as f32, size.1 as f32);
+    let (mut across, mut down) = (width / tree.size().width(), height / tree.size().height());
+    let (mut x, mut y) = (0.0, 0.0);
+    if keeps_shape(bytes) {
+        let scale = across.min(down);
+        x = width * (1.0 - scale / across) / 2.0;
+        y = height * (1.0 - scale / down) / 2.0;
+        (across, down) = (scale, scale);
+    }
+    let scale = Transform::from_row(across, 0.0, 0.0, down, x, y);
     resvg::render(&tree, scale, &mut pixmap.as_mut());
     Ok(Image {
         width: size.0,
