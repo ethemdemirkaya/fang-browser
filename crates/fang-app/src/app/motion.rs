@@ -22,7 +22,19 @@ use std::time::{Duration, Instant};
 pub enum Part {
     /// Tabs and toolbar.
     Top,
+    /// What lies below them.
+    Page,
     All,
+}
+
+impl Part {
+    /// Both parts.
+    pub fn and(self, other: Option<Self>) -> Self {
+        match other {
+            Some(other) if other != self => Self::All,
+            _ => self,
+        }
+    }
 }
 
 /// A tab as it was drawn last.
@@ -329,19 +341,35 @@ impl App {
     pub fn ask_again(&self, part: Part) {
         match part {
             Part::Top => self.redraw_top(),
+            Part::Page => self.redraw_page(),
             Part::All => self.redraw(),
         }
+    }
+
+    fn shown(&self) -> Shown {
+        let tab = self.tabs.current();
+        Shown {
+            tab: tab.id,
+            request: tab.shown.filter(|_| self.inner.is_none()),
+            inner: self.inner.as_ref().map(discriminant),
+        }
+    }
+
+    /// Whether the window still has the same page as in the last picture, with nothing over it
+    /// and nothing that goes away softly.
+    pub fn shows_same_page(&self) -> bool {
+        let motion = &self.motion;
+        let same = motion.shown.is_some_and(|shown| shown == self.shown());
+        same && !self.full_screen
+            && !motion.closed
+            && motion.old_window.is_none()
+            && !self.is_covered()
     }
 
     /// Whether a new page has to appear softly. Then [`Self::keep_page`] needs the pixels of
     /// the old one.
     pub fn wants_old_page(&mut self) -> bool {
-        let tab = self.tabs.current();
-        let shown = Shown {
-            tab: tab.id,
-            request: tab.shown.filter(|_| self.inner.is_none()),
-            inner: self.inner.as_ref().map(discriminant),
-        };
+        let shown = self.shown();
         let old = self.motion.shown.replace(shown);
         // Changing to another open tab is instant, but the page of a new tab appears.
         let new_tab = matches!(self.inner, Some(Inner::Start(_)));
@@ -442,8 +470,7 @@ impl App {
         {
             motion.switch = None;
         }
-        let all = scrolling
-            || card
+        let all = card
             || appearing
             || motion.old_page.is_some()
             || motion.old_window.is_some()
@@ -461,9 +488,13 @@ impl App {
         };
         let glowing = self.motion.move_glow(over, now);
         if all {
-            Some(Part::All)
+            return Some(Part::All);
+        }
+        let top = (tabs || glowing).then_some(Part::Top);
+        if scrolling {
+            Some(Part::Page.and(top))
         } else {
-            (tabs || glowing).then_some(Part::Top)
+            top
         }
     }
 
@@ -567,7 +598,7 @@ impl App {
         let mut place = running.map_or(Slide::resting(scroll, now), |scroll| scroll.place);
         place.scroll((place.target() + way).clamp(0.0, end), now, length);
         self.motion.scroll = Some(Scroll { place, tab });
-        self.redraw();
+        self.redraw_page();
     }
 
     fn go_on_scrolling(&mut self, now: Instant) -> bool {

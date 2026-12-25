@@ -211,7 +211,8 @@ impl App {
                 let (view, page) = (self.viewport().height, self.page_height());
                 if let Some((_, height)) = thumb(view, page, 0.0) {
                     let part = (self.page_mouse().1 - grip) / (view - height);
-                    self.scroll_to(part * (page - view));
+                    self.motion.stop_scroll();
+                    self.set_scroll(part * (page - view));
                 }
             }
             Drag::Tab {

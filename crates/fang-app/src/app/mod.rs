@@ -461,9 +461,13 @@ impl App {
 
     /// Draws only the tabs and the toolbar again, which costs almost nothing.
     fn redraw_top(&self) {
-        if self.due.get().is_none() {
-            self.due.set(Some(Part::Top));
-        }
+        self.due.set(Some(Part::Top.and(self.due.get())));
+        self.wake();
+    }
+
+    /// Draws only the page again, as long as nothing lies over it.
+    fn redraw_page(&self) {
+        self.due.set(Some(Part::Page.and(self.due.get())));
         self.wake();
     }
 
@@ -916,10 +920,15 @@ impl App {
         let blocked = loaded.take_blocked();
         if loaded.take_changed() {
             self.sync();
-        } else if painted || (blocked && matches!(self.overlay, Overlay::Shields(_))) {
+        } else if blocked && matches!(self.overlay, Overlay::Shields(_)) {
             self.redraw();
-        } else if blocked {
-            self.redraw_top();
+        } else {
+            if painted {
+                self.redraw_page();
+            }
+            if blocked {
+                self.redraw_top();
+            }
         }
         if let Some(place) = jump {
             self.show_match(place);
@@ -1020,6 +1029,7 @@ impl App {
         let tab = self.tabs.current();
         let target = tab.target.unwrap_or(tab.scroll);
         self.set_scroll(target);
+        self.redraw();
         let tab = self.tabs.current_mut();
         if tab.request.is_some() && tab.has_page() && tab.scroll < target {
             tab.target = Some(target);
@@ -1057,6 +1067,7 @@ impl App {
     fn scroll_to(&mut self, y: f32) {
         self.motion.stop_scroll();
         self.set_scroll(y);
+        self.redraw();
     }
 
     fn set_scroll(&mut self, y: f32) {
@@ -1072,11 +1083,12 @@ impl App {
             }
             self.more_visits();
         }
-        self.redraw();
+        self.redraw_page();
     }
 
     fn scroll_by(&mut self, y: f32) {
-        self.scroll_to(self.tabs.current().scroll + y);
+        self.motion.stop_scroll();
+        self.set_scroll(self.tabs.current().scroll + y);
     }
 
     // Tabs.

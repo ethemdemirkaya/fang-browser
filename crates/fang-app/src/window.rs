@@ -114,10 +114,14 @@ impl Shell {
         let now = Instant::now();
         let again = self.app.animate(now);
         // Going on with a movement can ask for more, but this picture shows that already.
-        let due = due.max(self.app.take_due().unwrap_or(Part::Top));
-        let drawn = due == Part::Top && self.draw_top()?;
-        if !drawn {
+        let due = due.and(self.app.take_due());
+        if due != Part::Top {
             self.app.prepare(PAINT_TIME);
+        }
+        if !self.draw_part(due)? {
+            if due == Part::Top {
+                self.app.prepare(PAINT_TIME);
+            }
             self.draw_all(now)?;
         }
         if let Some(part) = again {
@@ -160,43 +164,54 @@ impl Shell {
         buffer.present()
     }
 
-    /// Draws only the tabs and the toolbar, so turning signs and lights cost almost nothing.
-    /// Returns `false` if everything has to be drawn.
-    fn draw_top(&mut self) -> Result<bool, softbuffer::SoftBufferError> {
+    /// Draws only the tabs and the toolbar, or only the page, so turning signs and scrolling
+    /// cost less. Returns `false` if everything has to be drawn.
+    fn draw_part(&mut self, part: Part) -> Result<bool, softbuffer::SoftBufferError> {
         let (Some(window), Some(surface)) = (&self.app.window, &mut self.surface) else {
             return Ok(true);
         };
         let size = window.inner_size();
         let scale = window.scale_factor() as f32;
-        let height = ((self.app.chrome_height() * scale).round() as u32).min(size.height);
+        let top = ((self.app.chrome_height() * scale).round() as u32).min(size.height);
+        let (start, height) = match part {
+            Part::Top => (0, top),
+            Part::Page => (top, size.height - top),
+            Part::All => return Ok(false),
+        };
         let (Some(columns), Some(rows), Some(all)) = (
             NonZeroU32::new(size.width),
             NonZeroU32::new(height),
             NonZeroU32::new(size.height),
         ) else {
-            return Ok(true);
+            return Ok(part == Part::Top);
         };
         // Before the first picture, the surface has no size yet.
         surface.resize(columns, all)?;
         let mut buffer = surface.buffer_mut()?;
-        let pixels = size.width as usize * size.height as usize;
+        let width = size.width as usize;
         // Without the last picture, everything is needed.
         if !self.app.chrome_shown()
             || self.app.is_covered()
+            || (part == Part::Page && !self.app.shows_same_page())
             || buffer.age() != 1
-            || buffer.len() != pixels
+            || buffer.len() != width * size.height as usize
         {
             return Ok(false);
         }
+        let start_pixel = start as usize * width;
         let mut canvas = Canvas {
-            pixels: &mut buffer[..size.width as usize * height as usize],
-            width: size.width as usize,
+            pixels: &mut buffer[start_pixel..start_pixel + height as usize * width],
+            width,
             height: height as usize,
         };
-        self.app.draw_top(&mut canvas, scale);
+        if part == Part::Page {
+            self.app.draw_page(&mut canvas, scale);
+        } else {
+            self.app.draw_top(&mut canvas, scale);
+        }
         buffer.present_with_damage(&[softbuffer::Rect {
             x: 0,
-            y: 0,
+            y: start,
             width: columns,
             height: rows,
         }])?;

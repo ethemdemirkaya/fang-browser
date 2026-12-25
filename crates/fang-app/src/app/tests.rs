@@ -1299,7 +1299,7 @@ fn the_wheel_scrolls_softly() {
     app.wheel(-1.0);
     app.wheel(-1.0);
     assert_eq!(app.tabs.current().scroll, 0.0);
-    assert_eq!(clock.pass(app, 80), Some(Part::All));
+    assert_eq!(clock.pass(app, 80), Some(Part::Page));
     let part = app.tabs.current().scroll;
     assert!(part > 0.0 && part < 200.0, "{part}");
     // More of the page arrives; that must not stop the movement.
