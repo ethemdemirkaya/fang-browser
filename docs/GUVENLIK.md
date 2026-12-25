@@ -59,7 +59,7 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - İndirme tıklamayla başlar: bir tıklama ya da tuş, en çok bir dosya. `download` özniteliği yalnızca aynı sitedeki bağlantıda dikkate alınır.
 - Dosya parça parça diske yazılır, RAM'de tutulmaz. Bitene kadar adı `.fangdownload` ile biter.
 - Sunucunun verdiği ada güvenilmez: klasörler, `CON` gibi Windows adları, sondaki noktalar, görünmeyen ve yazı yönünü çeviren harfler temizlenir. Var olan dosyanın üzerine hiçbir zaman yazılmaz; yeni dosya numara alır.
-- Her dosyaya "internetten geldi" işareti (`Zone.Identifier`) konur. İşarette sitenin adresi yazmaz.
+- Her dosyaya "internetten geldi" işareti (`Zone.Identifier`) konur. İşarette sitenin adresi yazmaz. İşaret konamazsa dosya gerçek adını almaz; indirme başarısız sayılır.
 - Hiçbir dosya kendiliğinden açılmaz. Programlar, betikler ve `https` sayfadan şifresiz gelen dosyalar, kişi "Sakla" diyene kadar gerçek adını almaz.
 - Kalan bölüm yalnızca sunucu dosyanın aynı olduğunu kesin olarak kanıtlarsa istenir; yoksa baştan başlanır. Form yanıtı olan dosya ikinci kez istenmez.
 - Kalkanlar, `https` önceliği ve sıkı kip indirmelere de uygulanır.
@@ -88,11 +88,12 @@ Gizli pencere ayrı bir tarayıcı sürecidir (`fang --private`). Çerez, HSTS, 
 - Profile yalnızca kişinin kendi yaptığı yazılır: yer imi ve ayar değişikliği. Siteye özel ayar değişiklikleri pencereyle birlikte unutulur, çünkü site adını açığa çıkarırlar.
 - Adres, "gizli pencerede aç" denince yeni sürece komut satırından değil, borudan verilir; komut satırını başka programlar görebilir.
 - Arama önerileri varsayılan olarak kapalıdır. Varsayılan arama motoru ayrıca seçilir.
+- İndirme listesi yalnızca bellektedir. Biten dosya kalır. Bitmemiş ya da "Sakla" denmemiş indirmeler pencere kapanınca silinir, çünkü onları kimse sürdüremez; pencere kapanmadan önce bunu sorar. Çıkışta verileri silme ayarı açıksa normal pencere de aynısını yapar. Pencere öldürülürse ya da elektrik kesilirse yarım `.fangdownload` dosyası indirme klasöründe kalır.
 - Windows'a, klavyenin yazılanı öğrenmemesi ve ekranın Recall'a alınmaması söylenir. Kopyalanan yazı, pano geçmişine ve bulut panosuna girmemesi için işaretlenir. Bunlar rica niteliğindedir; uymak Windows'a kalır.
 
 Bedeli (özel çalışma kümesi, gerçek sürüm derlemesi, normal pencerenin yanında): boş gizli pencere 12,7 MB, uzun bir Wikipedia sayfasıyla 27,9 MB. Aynı profilin normal penceresi 15,8 ve 27,9 MB. Boştayken ikisi de işlemci kullanmaz.
 
-**Neyi gizlemez?** İnternet sağlayıcısı, ağ yöneticisi ve siteler ziyareti görür (Tor yok). İndirilen dosyalar ve eklenen yer imleri kalır. Windows; site adını DNS önbelleğinde, belleği ise takas ya da hazırda bekletme dosyasında tutabilir. Bir çökmede Windows küçük bir hata raporu saklayabilir (rapora bellek yığını konmaz). Dosya seçme penceresi son kullanılan klasörleri hatırlar. Pencere başlığını, bilgisayardaki başka programlar okuyabilir.
+**Neyi gizlemez?** İnternet sağlayıcısı, ağ yöneticisi ve siteler ziyareti görür (Tor yok). İndirilen dosyalar ve eklenen yer imleri kalır. Windows; site adını DNS önbelleğinde, belleği ise takas ya da hazırda bekletme dosyasında tutabilir. Bir çökmede Windows küçük bir hata raporu saklayabilir (rapora bellek yığını konmaz). Dosya seçme penceresi son kullanılan klasörleri hatırlar. İndirilen bir dosya açılırsa Windows ve dosyayı açan program onun adını saklayabilir. Pencere başlığını, bilgisayardaki başka programlar okuyabilir.
 
 ## Sorun olursa
 - Sayfa çökerse yalnızca o sekme etkilenir, "Yenile" düğmesi çıkar.
