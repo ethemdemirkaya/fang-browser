@@ -440,6 +440,7 @@ fn opens_a_new_tab_if_wanted() {
 fn submission(url: &str) -> Submission {
     Submission {
         save: None,
+        login: None,
         url: url.into(),
         post: true,
         encoding: Encoding::Url,

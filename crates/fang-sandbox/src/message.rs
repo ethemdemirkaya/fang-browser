@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -777,7 +777,7 @@ impl FromPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forms::{Key, Wants};
+    use crate::forms::{Fill, Key, Login, LoginField, Wants};
     use crate::target::Field;
     use fang_forms::{Encoding, Entry, File, Value};
 
@@ -876,6 +876,11 @@ mod tests {
                 y: 2.0,
             }),
             ToPage::Input(Input::Active(true)),
+            ToPage::Input(Input::Login(Fill {
+                user: Some(Private("ayşe".into())),
+                password: None,
+                new: true,
+            })),
             ToPage::Input(Input::Files(vec![File {
                 number: 3,
                 name: "ö.txt".into(),
@@ -912,6 +917,12 @@ mod tests {
                 status: Status {
                     wants: Wants::Arrows,
                     open: true,
+                    login: Some(LoginField {
+                        area: [1.0, -2.0, 300.0, 20.0],
+                        new: true,
+                        password: false,
+                        longest: 64,
+                    }),
                     ..Status::default()
                 },
             },
@@ -932,6 +943,7 @@ mod tests {
                 new_tab: true,
                 secret: false,
                 save: None,
+                login: Login::new("ayşe".into(), "yeni".into(), "eski".into()),
             }),
             FromPage::Pick(Pick {
                 multiple: true,

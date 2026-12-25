@@ -106,6 +106,7 @@ impl Desk<'_> {
                 }
                 self.change.add(Change::PAINT);
             }
+            Input::Login(fill) => self.fill(fill),
             Input::Files(files) => {
                 if let Some(field) = self.forms.picking.take() {
                     let one = !has(self.doc, field, "multiple");
@@ -471,6 +472,7 @@ impl Desk<'_> {
             new_tab,
             secret: false,
             save,
+            login: None,
         });
     }
 
@@ -534,7 +536,7 @@ impl Desk<'_> {
     }
 
     /// Scrolls a field so that its cursor can be seen.
-    fn follow(&mut self, id: NodeId) {
+    pub(super) fn follow(&mut self, id: NodeId) {
         self.change.add(Change::PAINT);
         if let Some(rect) = inside(self.layout, id) {
             let scroll = self.view().scroll_to_cursor(id, rect);
@@ -604,7 +606,7 @@ impl Desk<'_> {
         }
     }
 
-    fn change_text(&mut self, id: NodeId, change: impl FnOnce(&mut fang_forms::Editor)) {
+    pub(super) fn change_text(&mut self, id: NodeId, change: impl FnOnce(&mut fang_forms::Editor)) {
         self.forms.goal = None;
         self.edited(id, |desk| {
             if let Some(editor) = desk.forms.controls.edit(desk.doc, id) {
@@ -1053,6 +1055,7 @@ impl Desk<'_> {
             new_tab: new_tab || plan.new_tab,
             secret: plan.secret,
             save: None,
+            login: self.login(form),
         };
         if submission.fits() {
             self.send(submission);
@@ -1084,6 +1087,7 @@ impl Desk<'_> {
             wants,
             open: self.forms.popup.is_some() || self.forms.bubble.is_some(),
             filled: self.forms.controls.is_filled(self.doc),
+            login: self.login_field(),
             ..Status::default()
         };
         let Some((x, y)) = pointer else { return status };

@@ -524,7 +524,11 @@ impl<W: Write> Renderer<W> {
                 self.run(|scripts, page| scripts.key(page, stroke))
             }
             Input::Text(text) => self.before_text(&text.0),
-            Input::Wheel { .. } | Input::Menu { .. } | Input::Active(_) | Input::Files(_) => None,
+            Input::Wheel { .. }
+            | Input::Menu { .. }
+            | Input::Active(_)
+            | Input::Files(_)
+            | Input::Login(_) => None,
         };
         allowed.unwrap_or(true)
     }

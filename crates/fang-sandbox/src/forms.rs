@@ -15,6 +15,8 @@ const MAX_ENTRIES: u32 = 100_000;
 pub const MAX_FILES: usize = 1000;
 const MAX_NAME: usize = 4 << 10;
 const MAX_ACCEPT: usize = 4 << 10;
+/// Longer user names and passwords are neither saved nor filled in.
+pub const MAX_LOGIN: usize = 4 << 10;
 
 /// Text that may be a password, so it never gets into messages about errors.
 #[derive(Clone, PartialEq, Eq)]
@@ -114,6 +116,18 @@ pub enum Input {
     Active(bool),
     /// The answer to [`crate::message::FromPage::Pick`].
     Files(Vec<File>),
+    /// The person chose an account for the form with the focus. It is only sent to a page of
+    /// the site that the account belongs to.
+    Login(Fill),
+}
+
+/// What to fill in. What the form has no field for is `None`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fill {
+    pub user: Option<Private>,
+    pub password: Option<Private>,
+    /// The password goes into the fields for a new one.
+    pub new: bool,
 }
 
 /// Which keys the page wants for the element with the focus.
@@ -129,8 +143,21 @@ pub enum Wants {
     Text,
 }
 
+/// The field with the focus belongs to a form for an account.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoginField {
+    /// Left, top, width and height in the window, in CSS pixels.
+    pub area: [f32; 4],
+    /// It is for a new password.
+    pub new: bool,
+    /// The form asks for a password, and not only for the name.
+    pub password: bool,
+    /// How many letters fit into the field.
+    pub longest: u32,
+}
+
 /// Sent with every answer to a request to paint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Status {
     pub wants: Wants,
     /// A list or a message is open, which Escape closes.
@@ -146,6 +173,7 @@ pub struct Status {
     pub clicks: bool,
     /// Scripts listen to all keys.
     pub keys: bool,
+    pub login: Option<LoginField>,
 }
 
 /// A form that wants to be sent. The browser process builds the request itself, so a page
@@ -162,6 +190,18 @@ pub struct Submission {
     pub secret: bool,
     /// The link is meant for saving, with this name if there is one.
     pub save: Option<String>,
+    /// The account in the form, if there is one.
+    pub login: Option<Login>,
+}
+
+/// An account that is sent to a site. The page finds it in its form, so it can be wrong, but
+/// only for the site of the page itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Login {
+    pub user: Private,
+    pub password: Private,
+    /// The password that was replaced, if it was asked for.
+    pub old: Private,
 }
 
 impl fmt::Debug for Submission {
@@ -251,6 +291,13 @@ impl Input {
                 out.f32(*x);
                 out.f32(*y);
             }
+            Self::Login(fill) => {
+                out.u8(9);
+                put_text(out, fill.user.as_ref().map(|user| &*user.0), MAX_LOGIN);
+                let password = fill.password.as_ref();
+                put_text(out, password.map(|password| &*password.0), MAX_LOGIN);
+                out.u8(fill.new.into());
+            }
             Self::Files(files) => {
                 out.u8(7);
                 out.u32(files.len() as u32);
@@ -311,6 +358,11 @@ impl Input {
                 x: from.f32()?,
                 y: from.f32()?,
             },
+            9 => Self::Login(Fill {
+                user: take_text(from, MAX_LOGIN)?.map(Private),
+                password: take_text(from, MAX_LOGIN)?.map(Private),
+                new: from.bool()?,
+            }),
             _ => return Err(Broken::Value),
         })
     }
@@ -335,6 +387,15 @@ impl Status {
         ] {
             out.u8(flag.into());
         }
+        out.u8(self.login.is_some().into());
+        if let Some(login) = &self.login {
+            for side in login.area {
+                out.f32(side);
+            }
+            out.u8(login.new.into());
+            out.u8(login.password.into());
+            out.u32(login.longest);
+        }
     }
 
     pub(crate) fn read(from: &mut Reader) -> Result<Self> {
@@ -353,6 +414,28 @@ impl Status {
             filled: from.bool()?,
             clicks: from.bool()?,
             keys: from.bool()?,
+            login: match from.bool()? {
+                true => Some(LoginField {
+                    area: [from.f32()?, from.f32()?, from.f32()?, from.f32()?],
+                    new: from.bool()?,
+                    password: from.bool()?,
+                    longest: from.u32()?,
+                }),
+                false => None,
+            },
+        })
+    }
+}
+
+impl Login {
+    /// `None` if something is longer than in any real account.
+    pub fn new(user: String, password: String, old: String) -> Option<Self> {
+        let all = [&user, &password, &old];
+        let fits = all.iter().all(|text| text.len() <= MAX_LOGIN);
+        fits.then_some(Self {
+            user: Private(user),
+            password: Private(password),
+            old: Private(old),
         })
     }
 }
@@ -371,7 +454,7 @@ impl Submission {
         let total: usize = entries.iter().map(size).sum();
         self.url.len() <= MAX_URL
             && entries.len() <= MAX_ENTRIES as usize
-            && total + self.url.len() + MAX_SAVE + 64 <= MAX_SUBMISSION
+            && total + self.url.len() + MAX_SAVE + 3 * MAX_LOGIN + 64 <= MAX_SUBMISSION
     }
 
     pub(crate) fn write(&self, out: &mut Writer) {
@@ -385,6 +468,12 @@ impl Submission {
         out.u8(self.new_tab.into());
         out.u8(self.secret.into());
         put_text(out, self.save.as_deref(), MAX_SAVE);
+        out.u8(self.login.is_some().into());
+        if let Some(login) = &self.login {
+            for text in [&login.user, &login.password, &login.old] {
+                out.text(&text.0);
+            }
+        }
         out.u8(self.entries.is_some().into());
         let Some(entries) = &self.entries else { return };
         out.u32(entries.len() as u32);
@@ -416,6 +505,14 @@ impl Submission {
             new_tab: from.bool()?,
             secret: from.bool()?,
             save: take_text(from, MAX_SAVE)?,
+            login: match from.bool()? {
+                true => Some(Login {
+                    user: Private(from.text(MAX_LOGIN)?),
+                    password: Private(from.text(MAX_LOGIN)?),
+                    old: Private(from.text(MAX_LOGIN)?),
+                }),
+                false => None,
+            },
             entries: if from.bool()? {
                 let count = from.u32()?;
                 if count > MAX_ENTRIES {
@@ -472,6 +569,7 @@ mod tests {
             new_tab: false,
             secret: true,
             save: None,
+            login: None,
         };
         assert!(!format!("{submission:?}").contains("geheim"));
         assert!(submission.fits());
@@ -481,7 +579,7 @@ mod tests {
     fn refuses_too_many_entries() {
         let mut out = Writer::default();
         out.text("https://a.test/");
-        for flag in [1, 0, 0, 0, 0, 1] {
+        for flag in [1, 0, 0, 0, 0, 0, 1] {
             out.u8(flag);
         }
         out.u32(MAX_ENTRIES + 1);

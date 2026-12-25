@@ -5,6 +5,7 @@
 
 mod draw;
 mod input;
+mod login;
 mod popup;
 mod target;
 #[cfg(test)]
