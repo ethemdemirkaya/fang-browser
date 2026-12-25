@@ -95,6 +95,7 @@ fn paths(log: &Log) -> Vec<String> {
 
 #[test]
 fn logs_in() {
+    let _guard = SHARED.lock();
     let (dir, form) = (
         TempDir::new(),
         "<form method=post action=/login><input name=user autofocus placeholder=Ad>\
@@ -347,6 +348,7 @@ fn uploads_only_chosen_files() {
 
 #[test]
 fn other_sites_get_no_strict_cookies() {
+    let _guard = SHARED.lock();
     let dir = TempDir::new();
     let (bank, log) = server("");
     let form = format!("<form method=post action={bank}/pay><button>Ode</button></form>");

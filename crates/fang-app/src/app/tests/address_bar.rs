@@ -576,6 +576,8 @@ fn tells_about_the_open_site() {
     let mut browser = Browser::start(dir.path(), Some(&format!("{site}/a")));
     let url = Url::parse(&site).unwrap();
     let other = Url::parse("https://a.test/").unwrap();
+    // Other tests sign in on the same host.
+    Loader::shared().forget_cookies(&url);
     Loader::shared().add_cookie("of-another-site");
     Loader::shared().add_cookie_for(url.host_str().unwrap(), "of-this-site");
     browser.click_button(Hit::Site);
