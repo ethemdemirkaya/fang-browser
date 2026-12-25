@@ -405,21 +405,24 @@ impl Client {
                     let connection = match old {
                         Some(connection) => connection,
                         None => {
-                            match self.open(&request.url, key, &request.cancel, hop.deadline.at)? {
-                                Some(connection) => connection,
+                            match self.open(&request.url, key, &request.cancel, hop.deadline.at) {
+                                Ok(Some(connection)) => connection,
                                 // HTTP/2: take a turn on the new shared connection.
-                                None => {
+                                Ok(None) => {
                                     tries -= 1;
                                     continue;
                                 }
+                                // Busy servers hang up on some. They got no request yet.
+                                Err(Error::Io(_)) if tries < MAX_TRIES => continue,
+                                Err(error) => return Err(error),
                             }
                         }
                     };
-                    match hop.send_alone(slot, connection, headers) {
-                        Err(Error::Io(_)) if reused && hop.taken.get() != Some(true) => {
-                            fresh = true
-                        }
-                        result => return result.map_err(after_sending),
+                    let result = hop.send_alone(slot, connection, headers);
+                    let again = reused || request.is_safe() && tries < MAX_TRIES;
+                    match result.map_err(after_sending) {
+                        Err(Error::Io(_)) if again && hop.taken.get() != Some(true) => fresh = true,
+                        result => return result,
                     }
                 }
             }

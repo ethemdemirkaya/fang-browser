@@ -220,6 +220,40 @@ fn survives_a_connection_that_closed_while_idle() {
 }
 
 #[test]
+fn asks_again_when_a_new_connection_breaks() {
+    let count = AtomicUsize::new(0);
+    let server = Server::start(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+        0 | 2.. => String::new(),
+        1 => ok("Connection: close\r\n", "ok"),
+    });
+    let client = Client::default();
+    let mut request = Request::page(server.url.clone());
+    assert_eq!(client.send(&request).unwrap().body, b"ok");
+    assert_eq!(server.seen().len(), 2);
+    // Not without end, and never when the server may have acted on it.
+    assert!(matches!(client.send(&request), Err(Error::Io(_))));
+    assert_eq!(server.seen().len(), 5);
+    request.method = "POST".into();
+    assert!(matches!(client.send(&request), Err(Error::Io(_))));
+    assert_eq!(server.seen().len(), 6);
+
+    // Before the secure connection stands the server has no request, so nothing can happen twice.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = stream.unwrap().read(&mut [0; 4096]);
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    request.url = Url::parse(&url).unwrap();
+    assert!(matches!(client.send(&request), Err(Error::Io(_))));
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn limits_connections_per_origin() {
     let running = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
