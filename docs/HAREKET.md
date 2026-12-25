@@ -34,6 +34,7 @@ Fang'da neyin, ne kadar sürede ve nasıl hareket ettiği. Değerler Brave'in de
 | Tekerlek | Yumuşak kayar. Kısa yol 200 ms, uzun yol 100 ms | 100-200 ms | `scroll_offset_animation_curve.cc` |
 | Tekerlek kayma bitmeden yine dönünce | Hız sıçramaz, tek bir hareket gibi sürer | 100-200 ms | aynı dosya, `UpdateTarget` |
 | Ok, boşluk, Page Up/Down, Home, End, kaydırma çubuğunun boş yeri | Yumuşak kayar | 150 ms | aynı dosya |
+| Yazı seçerken fare pencerenin üstüne ya da altına çıkınca | Fare hareket ettikçe sayfa o yöne kayar, uzaklaştıkça hızlanır | 150 ms | Bizim tercihimiz |
 | Dokunmatik yüzey, çubuğu sürükleme | Parmağı ya da fareyi gecikmesiz izler | - | - |
 
 ## Sayfalar ve menüler

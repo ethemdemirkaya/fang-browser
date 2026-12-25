@@ -48,12 +48,26 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - Yazılanlar sayfa sürecinde durur. Neyin, nereye gönderileceğine tarayıcı süreci karar verir: isteği kendisi kurar, sayfa başlık yazamaz.
 - Sayfa kendi başına form gönderemez, dosya penceresi açamaz. Tarayıcı bunu yalnızca o sayfaya yapılan bir tıklama ya da tuştan sonraki 5 saniyede ve bir kez kabul eder.
 - Seçilen dosyanın yolu sayfaya söylenmez; yalnızca adı ve boyutu gider. İçeriği, gönderirken tarayıcı ekler.
-- Panoya yalnızca Ctrl+C ya da Ctrl+X'ten sonra yazılır. Şifre alanı kopyalanamaz.
+- Panoya yalnızca Ctrl+C, Ctrl+X ya da menüdeki karşılıklarından sonra yazılır. Şifre alanı kopyalanamaz.
 - Açılan liste ve uyarılar sayfa alanının içine çizilir, arayüzün üstüne çıkamaz.
 - Form ikinci kez sorulmadan gönderilmez. Geri gitmek ve yeniden açılan sekmeler hiç göndermez.
 - Şifreli, dosyalı ya da büyük formlar, sayfasından çıkılınca bellekten silinir. Adresinde şifre olan sayfa geçmişe, oturuma ve önbelleğe yazılmaz.
 - `https` sayfadan `http` adrese form göndermeden önce sorulur. Yönlendirme formu şifresiz bir adrese taşıyorsa istek durdurulur.
 - Eksik: sayfadaki şifre alanı, ele geçirilmiş kendi sayfasından korunamaz. Bir sayfa "şifre var" demezse tarayıcı bunu bilemez.
+
+## İndirmeler
+- İndirme tıklamayla başlar: bir tıklama ya da tuş, en çok bir dosya. `download` özniteliği yalnızca aynı sitedeki bağlantıda dikkate alınır.
+- Dosya parça parça diske yazılır, RAM'de tutulmaz. Bitene kadar adı `.fangdownload` ile biter.
+- Sunucunun verdiği ada güvenilmez: klasörler, `CON` gibi Windows adları, sondaki noktalar, görünmeyen ve yazı yönünü çeviren harfler temizlenir. Var olan dosyanın üzerine hiçbir zaman yazılmaz; yeni dosya numara alır.
+- Her dosyaya "internetten geldi" işareti (`Zone.Identifier`) konur. İşarette sitenin adresi yazmaz.
+- Hiçbir dosya kendiliğinden açılmaz. Programlar, betikler ve `https` sayfadan şifresiz gelen dosyalar, kişi "Sakla" diyene kadar gerçek adını almaz.
+- Kalan bölüm yalnızca sunucu dosyanın aynı olduğunu kesin olarak kanıtlarsa istenir; yoksa baştan başlanır. Form yanıtı olan dosya ikinci kez istenmez.
+- Kalkanlar, `https` önceliği ve sıkı kip indirmelere de uygulanır.
+- Eksik: arada `http` adresten geçip `https` ile biten yönlendirmede uyarı çıkmaz. Dosyalar virüs için taranmaz; bunu Windows yapar.
+
+## Seçim ve sağ tık menüsü
+- Fare altında ne olduğunu sayfa süreci söyler ve yalan söyleyebilir. Bu yüzden menü yalnızca sağ tıktan sonra ve bir kez açılır, yalnızca `http` ve `https` adresler alınır, satırda görünmeyen harfler gösterilmez.
+- Seçilen yazı ya da resim adresi, kişi "ara" satırına tıklayana kadar hiçbir yere gönderilmez. Resimle aramada resmin kendisi değil, adresi gider.
 
 ## Kalkanlar
 - Neyin engelleneceğine yalnızca tarayıcı süreci karar verir. Sayfa hiçbir mesajla kalkan ayarını değiştiremez, okuyamaz.
