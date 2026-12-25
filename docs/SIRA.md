@@ -56,7 +56,7 @@ En büyük ve en belirsiz bölüm. Yalıtım (12) bitmeden JavaScript açılmaz.
 | 26 | Parmak izi koruması | SHD-13…15, SHD-28, SHD-37 | Şart | 17 | Bekliyor |
 | 27 | Geçici depolama, site verisi silme, güvenli gezinme | SHD-23…24, SHD-29, SHD-31, SHD-33, SHD-35, PRV-07 | Önemli | 16, 25 | Bekliyor |
 | 28 | İzinler, bildirim, sertifika uyarıları | COR-11, COR-18, COR-32, SHD-34 | Şart | 16 | Bekliyor |
-| 29 | Şifreler, geçiş anahtarı, otomatik doldurma | COR-07…09 | Şart | 7, 12 | Bekliyor |
+| 29 | Şifreler, geçiş anahtarı, otomatik doldurma | COR-07…09 | Şart | 7, 12 | Sürüyor: şifre kasası ve şifre yöneticisi var. Eksik: adres ve kart, sızıntı denetimi, geçiş anahtarları, adı ve şifreyi ayrı sayfalarda soran girişlerde adın hatırlanması, formu betikle gönderen sitelerde kaydetme önerisi, başarısız girişi ayırt etme, not alanını gösterme, ana parola |
 | 30 | DNS over HTTPS ve vekil sunucu | PRV-08…09 | Önemli | 5 | Bekliyor |
 
 ## Dalga 5: Brave'in sekme, panel ve eklentileri

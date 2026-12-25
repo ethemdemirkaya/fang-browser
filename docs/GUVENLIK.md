@@ -48,7 +48,7 @@ Test edilmeyen ama açık olan ek önlemler: yalnızca Microsoft imzalı DLL, s�
 - Yazılanlar sayfa sürecinde durur. Neyin, nereye gönderileceğine tarayıcı süreci karar verir: isteği kendisi kurar, sayfa başlık yazamaz.
 - Sayfa kendi başına form gönderemez, dosya penceresi açamaz. Tarayıcı bunu yalnızca o sayfaya yapılan bir tıklama ya da tuştan sonraki 5 saniyede ve bir kez kabul eder.
 - Seçilen dosyanın yolu sayfaya söylenmez; yalnızca adı ve boyutu gider. İçeriği, gönderirken tarayıcı ekler.
-- Panoya yalnızca Ctrl+C, Ctrl+X ya da menüdeki karşılıklarından sonra yazılır. Şifre alanı kopyalanamaz.
+- Panoya yalnızca Ctrl+C, Ctrl+X ya da menüdeki karşılıklarından sonra yazılır. Sayfadaki şifre alanı kopyalanamaz.
 - Açılan liste ve uyarılar sayfa alanının içine çizilir, arayüzün üstüne çıkamaz.
 - Form ikinci kez sorulmadan gönderilmez. Geri gitmek ve yeniden açılan sekmeler hiç göndermez.
 - Şifreli, dosyalı ya da büyük formlar, sayfasından çıkılınca bellekten silinir. Adresinde şifre olan sayfa geçmişe, oturuma ve önbelleğe yazılmaz.
@@ -71,6 +71,21 @@ Kaydedilen şifreler profil klasöründe iki dosyadadır (`crates/fang-vault`). 
 - Dosyaları yazabilen biri kayıt silebilir ya da eski bir kopyayı geri koyabilir; bu fark edilmez.
 - Silinen bir kaydın şifreli hali SSD'de, yedeklerde ya da Windows'un gölge kopyalarında kalabilir. "Hepsini sil" anahtarı da siler; anahtarın eski bir kopyası yoksa bu kalıntılar okunamaz.
 - Bellekten silme elden geldiğince yapılır. Arayüzün, Windows'un ve süreçler arasındaki mesajların kopyaları bir süre kalabilir; takas ve hazırda bekletme dosyası bizim elimizde değildir.
+
+### Şifre doldurma
+Sayfa süreci düşmandır; "burada giriş formu var" sözü yalnızca menünün nerede açılacağını belirler.
+
+- Sayfa kendiliğinden şifre almaz, var olup olmadığını da öğrenemez. Menü yalnızca o alana yapılan gerçek bir tıklamadan ya da alandaki aşağı ok tuşundan sonra açılır; hesabı kişi seçer. Menü açıldıktan sonraki 0,4 saniyede tıklama kabul etmez.
+- Hangi site olduğu, tarayıcı sürecinin kendi yüklediği adresten alınır; sayfanın söylediğinden değil. Şema, ad ve kapı birebir aynı olmalıdır. Aynı alan adının başka adreslerindeki hesaplar ayrı bir tıklamadan sonra, adresleriyle birlikte görünür. `https` hesabı `http` sayfaya hiç önerilmez.
+- Aynı denetim kasada ve gönderme anında bir kez daha yapılır. Arada sayfa değiştiyse hiçbir şey gönderilmez.
+- Çerçeve (iframe) henüz yoktur; yalnızca en üstteki sayfa doldurulur. Çerçeveler gelince bu kural onlar için ayrıca yazılmalıdır.
+- Form gönderilince "Kaydet, Asla, Şimdi değil" sorulur. Yanıt gelene kadar şifre yalnızca bellektedir, en çok 3 dakika. Gizli pencere doldurabilir ama hiçbir şey kaydetmez, sormaz, yeni şifre de önermez.
+- Göstermek, kopyalamak, düzenlemek ve dışa aktarmak için Windows Hello, o yoksa Windows şifresi istenir. Onay 60 saniye geçerlidir; dışa aktarma her seferinde yeniden sorar. Windows hesabının şifresi yoksa sorulacak bir şey de yoktur. Doldurmak için sorulmaz.
+- Kopyalanan şifre, pano geçmişine ve bulut panosuna girmemesi için işaretlenir; panodan kendiliğinden silinmez.
+- Dışa aktarılan dosya (CSV) düz metindir. Kişi önce uyarılır, sonra Windows'a sorulur. Bunun dışında diske düz metin yazılmaz.
+- Çökme raporlarına bellek yığını konmaması Windows'tan istenir.
+
+**Neyi durdurmaz?** Seçilen şifreyi alan sayfa onu istediği yere gönderebilir: ele geçirilmiş bir site kendi şifresini çalabilir. Sayfa, girilen şifre için yanlış kullanıcı adı ya da şifre bildirebilir; bu yalnızca kendi sitesinin kaydını etkiler ve kişi onaylamadan kaydedilmez.
 
 ## İndirmeler
 - İndirme tıklamayla başlar: bir tıklama ya da tuş, en çok bir dosya. `download` özniteliği yalnızca aynı sitedeki bağlantıda dikkate alınır.
