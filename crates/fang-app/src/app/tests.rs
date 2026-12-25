@@ -146,6 +146,11 @@ impl Browser {
 
     /// Where a text or button is, in menus, dialogs and our own pages.
     fn find(&self, wanted: &str) -> Option<(f32, f32)> {
+        self.places(wanted).pop()
+    }
+
+    /// Every place with this text; what lies on top is last.
+    fn places(&self, wanted: &str) -> Vec<(f32, f32)> {
         let is_it = |look: &Look| match look {
             Look::Text { text: label, .. }
             | Look::Button { label, .. }
@@ -157,14 +162,19 @@ impl Browser {
         };
         let middle =
             |area: fang_layout::Rect| (area.x + area.width / 2.0, area.y + area.height / 2.0);
-        let panels = self.app.panels();
-        if let Some(found) = panels.iter().rfind(|element| is_it(&element.look)) {
-            return Some(middle(found.area));
+        let mut places = Vec::new();
+        for element in self.app.inner_elements() {
+            if is_it(&element.look) {
+                let (x, y) = middle(element.area);
+                places.push((x, y + self.app.top()));
+            }
         }
-        let inner = self.app.inner_elements();
-        let found = inner.iter().rfind(|element| is_it(&element.look))?;
-        let (x, y) = middle(found.area);
-        Some((x, y + self.app.top()))
+        for element in self.app.panels() {
+            if is_it(&element.look) {
+                places.push(middle(element.area));
+            }
+        }
+        places
     }
 
     fn click_on(&mut self, wanted: &str) {
@@ -884,8 +894,9 @@ fn everything_in_the_menu_works() {
     let mut browser = Browser::start(dir.path(), Some(&site));
     browser.click_button(Hit::Menu);
     browser.picture("menu.png");
-    browser.press(ModifiersState::empty(), "Down");
-    browser.press(ModifiersState::empty(), "Down");
+    for _ in 0..3 {
+        browser.press(ModifiersState::empty(), "Down");
+    }
     browser.press(ModifiersState::empty(), "Enter");
     assert_eq!(browser.address(), "fang://history");
     // A click next to the menu closes it and does nothing else.

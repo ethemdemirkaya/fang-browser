@@ -14,11 +14,16 @@ fn searches_with_the_chosen_engine() {
         "https://search.brave.com/search?q=%C4%B1%C5%9F%C4%B1k+%26+ses"
     );
     assert_eq!(typed(&browser, "  "), None);
+    // The second list on the page is for private windows.
+    let choose = |browser: &mut Browser, name| {
+        let place = browser.places(name)[0];
+        browser.click(place, Button::Left);
+    };
     browser.app.resized((1100.0, 1000.0));
     browser.go("fang://settings");
     browser.app.act(Action::Chapter(Chapter::Search));
     browser.picture("settings-search.png");
-    browser.click_on("DuckDuckGo");
+    choose(&mut browser, "DuckDuckGo");
     assert_eq!(search(&browser, "a b"), "https://duckduckgo.com/?q=a+b");
     assert_eq!(search(&browser, "a.test"), "https://a.test/");
 
@@ -39,7 +44,7 @@ fn searches_with_the_chosen_engine() {
         "https://my.test/ara?q=%C4%B1%C5%9F%C4%B1k"
     );
     assert_eq!(search(&browser, "x"), "https://duckduckgo.com/?q=x");
-    browser.click_on("Benim");
+    choose(&mut browser, "Benim");
     browser.close();
 
     let mut browser = Browser::start(dir.path(), None);
