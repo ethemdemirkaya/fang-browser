@@ -64,6 +64,23 @@ pub struct Page {
     pub links: Vec<(Rect, NodeId)>,
 }
 
+impl Page {
+    /// Whether a picture behind a box stays in its place in the window while the page scrolls.
+    /// Such a page cannot be scrolled by moving what is already painted.
+    pub fn has_fixed_pictures(&self) -> bool {
+        self.items.iter().any(|item| match item {
+            Item::Shape(shape) => {
+                matches!(&shape.paint, Paint::Picture { tile, .. } if tile.fixed)
+            }
+            Item::Open(group) => match &group.effect {
+                Effect::Mix { masks, .. } => masks.iter().any(|(_, tile)| tile.fixed),
+                Effect::Round(_) => false,
+            },
+            _ => false,
+        })
+    }
+}
+
 /// Knows the natural size of the pictures of a page.
 pub trait Images {
     /// Width and height in CSS pixels, or `None` while the picture is not available.
