@@ -357,13 +357,13 @@ impl Canvas<'_> {
         if rect.height > 0.0 && nearest(rect.y) >= 0.0 && bottom == top {
             bottom = (top + 1).min(self.height);
         }
+        let left = left.min(right);
         for y in top..bottom {
-            let row = y * self.width;
-            for pixel in self.pixels[row..][..self.width][..right]
-                .iter_mut()
-                .skip(left)
-            {
-                blend(pixel, color, 255);
+            let row = &mut self.pixels[y * self.width..][left..right];
+            if color.a == 255 {
+                row.fill(u32::from_be_bytes([0, color.r, color.g, color.b]));
+            } else {
+                row.iter_mut().for_each(|pixel| blend(pixel, color, 255));
             }
         }
     }
