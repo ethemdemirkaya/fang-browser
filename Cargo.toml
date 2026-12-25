@@ -14,10 +14,12 @@ fang-dom = { path = "crates/fang-dom" }
 fang-forms = { path = "crates/fang-forms" }
 fang-html = { path = "crates/fang-html" }
 fang-image = { path = "crates/fang-image" }
+fang-js = { path = "crates/fang-js" }
 fang-layout = { path = "crates/fang-layout" }
 fang-net = { path = "crates/fang-net" }
 fang-paint = { path = "crates/fang-paint" }
 fang-sandbox = { path = "crates/fang-sandbox" }
+fang-script = { path = "crates/fang-script" }
 fang-store = { path = "crates/fang-store" }
 fang-shields = { path = "crates/fang-shields" }
 fang-text = { path = "crates/fang-text" }

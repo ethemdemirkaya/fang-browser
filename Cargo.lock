@@ -631,6 +631,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fang-script"
+version = "0.0.1"
+dependencies = [
+ "fang-css",
+ "fang-dom",
+ "fang-forms",
+ "fang-html",
+ "fang-js",
+ "getrandom 0.4.4",
+ "url",
+]
+
+[[package]]
 name = "fang-shields"
 version = "0.0.1"
 dependencies = [
