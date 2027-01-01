@@ -560,7 +560,7 @@ fn scaled(shadow: &Shadow, scale: f32) -> Shadow {
 
 /// Paints on nothing. A canvas has no transparency, but what is painted on black and on white
 /// differs by exactly that.
-fn layer(width: usize, height: usize, paint: impl Fn(&mut Canvas)) -> Image {
+pub(crate) fn layer(width: usize, height: usize, paint: impl Fn(&mut Canvas)) -> Image {
     let on = |color: u32| {
         let mut pixels = vec![color; width * height];
         paint(&mut Canvas {

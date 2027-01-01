@@ -624,6 +624,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fang-pdf"
+version = "0.0.1"
+dependencies = [
+ "fang-css",
+ "fang-dom",
+ "fang-html",
+ "fang-image",
+ "fang-layout",
+ "fang-paint",
+ "fang-sandbox",
+ "fang-text",
+ "flate2",
+]
+
+[[package]]
 name = "fang-sandbox"
 version = "0.0.1"
 dependencies = [

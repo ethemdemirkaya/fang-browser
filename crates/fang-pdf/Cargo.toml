@@ -1,0 +1,20 @@
+[package]
+name = "fang-pdf"
+description = "Writes laid out pages into PDF files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fang-css.workspace = true
+fang-dom.workspace = true
+fang-image.workspace = true
+fang-layout.workspace = true
+fang-paint.workspace = true
+fang-sandbox.workspace = true
+fang-text.workspace = true
+flate2 = "1.1"
+
+[dev-dependencies]
+fang-html.workspace = true

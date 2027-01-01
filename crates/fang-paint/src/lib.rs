@@ -4,6 +4,7 @@ mod blur;
 mod flat;
 mod gradient;
 mod painter;
+mod part;
 mod shape;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ use fang_layout::{Page, Rect};
 use fang_text::{Font, Fonts, Pixels, bidi};
 pub use flat::Flat;
 use painter::{Painter, View};
+pub use part::part;
 
 use std::ops::Range;
 use std::sync::Arc;

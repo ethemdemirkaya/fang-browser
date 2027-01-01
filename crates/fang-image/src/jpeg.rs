@@ -81,6 +81,70 @@ pub fn decode(bytes: &[u8], target: Option<(u32, u32)>, limits: &Limits) -> Resu
     Ok(rotate(image, orientation))
 }
 
+/// A photo that other programs can show as it is.
+pub struct Photo {
+    pub width: u32,
+    pub height: u32,
+    /// One channel instead of three.
+    pub gray: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// The file without everything that does not belong to the pixels, such as the place where a
+/// photo was taken. `None` if it is no whole and upright JPEG file of a common kind.
+pub fn photo(bytes: &[u8]) -> Option<Photo> {
+    let turned = open(bytes).ok().map(|decoder| orientation(&decoder))?;
+    if turned != 1 || !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut out = Photo {
+        width: 0,
+        height: 0,
+        gray: false,
+        bytes: vec![0xff, 0xd8],
+    };
+    let mut at = 2;
+    loop {
+        // Any number of these may stand before a marker.
+        while *bytes.get(at)? == 0xff && *bytes.get(at + 1)? == 0xff {
+            at += 1;
+        }
+        let kind = match bytes.get(at..at + 2)? {
+            [0xff, 0xd9] => break,
+            [0xff, kind @ (0xc0..=0xcf | 0xda..=0xfe)] => *kind,
+            _ => return None,
+        };
+        let length = usize::from(u16::from_be_bytes(*bytes.get(at + 2..)?.first_chunk()?));
+        let part = bytes.get(at..at + 2 + length.max(2))?;
+        at += part.len();
+        match kind {
+            0xc0..=0xc2 if out.width == 0 => {
+                let [8, high, low, left, right, channels @ (1 | 3)] = *part.get(4..10)? else {
+                    return None;
+                };
+                out.height = u16::from_be_bytes([high, low]).into();
+                out.width = u16::from_be_bytes([left, right]).into();
+                out.gray = channels == 1;
+            }
+            // Tables.
+            0xc4 | 0xdb | 0xda | 0xdd => {}
+            // How the colours are stored.
+            0xee if part.get(4..9) == Some(b"Adobe") => {}
+            0xe0..=0xef | 0xfe => continue,
+            _ => return None,
+        }
+        out.bytes.extend_from_slice(part);
+        if kind == 0xda {
+            let is_end = |two: &[u8]| two[0] == 0xff && !matches!(two[1], 0 | 0xd0..=0xd7);
+            let count = bytes[at..].windows(2).position(is_end)?;
+            out.bytes.extend_from_slice(&bytes[at..at + count]);
+            at += count;
+        }
+    }
+    out.bytes.extend([0xff, 0xd9]);
+    (out.width > 0 && out.height > 0).then_some(out)
+}
+
 /// Memory for the 16-bit values that a progressive image keeps until its last scan.
 fn coefficient_bytes(decoder: &mut Decoder, (width, height): (u32, u32)) -> u64 {
     match decoder.raw_output().layout() {

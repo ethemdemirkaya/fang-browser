@@ -17,6 +17,7 @@ mod webp;
 
 pub use animation::{Animation, Frame, is_animated};
 pub use cache::ImageCache;
+pub use jpeg::{Photo, photo};
 
 use rows::Rows;
 use std::fmt;
