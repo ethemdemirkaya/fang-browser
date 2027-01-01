@@ -165,6 +165,7 @@ impl Shell {
             width: width.get() as usize,
             height: height.get() as usize,
         };
+        self.app.take_fresh();
         self.app.draw(&mut canvas, scale);
         window.pre_present_notify();
         buffer.present()
@@ -181,7 +182,7 @@ impl Shell {
         let top = ((self.app.chrome_height() * scale).round() as u32).min(size.height);
         let (start, height) = match part {
             Part::Top => (0, top),
-            Part::Page => (top, size.height - top),
+            Part::Page | Part::Pixels => (top, size.height - top),
             Part::All => return Ok(false),
         };
         let (Some(columns), Some(rows), Some(all)) = (
@@ -198,11 +199,52 @@ impl Shell {
         // Without the last picture, everything is needed.
         if !self.app.chrome_shown()
             || self.app.is_covered()
-            || (part == Part::Page && !self.app.shows_same_page())
+            || (part != Part::Top && !self.app.shows_same_page())
             || buffer.age() != 1
             || buffer.len() != width * size.height as usize
         {
             return Ok(false);
+        }
+        // The rest of the page stays as it is.
+        let fresh = match part {
+            Part::Top => None,
+            _ => self.app.take_fresh(),
+        };
+        if part == Part::Pixels {
+            let Some(area) = fresh else {
+                return Ok(true);
+            };
+            let columns = area.x.min(size.width)..(area.x + area.width).min(size.width);
+            let rows = area.y.min(height)..(area.y + area.height).min(height);
+            let (width, height) = (columns.len() as u32, rows.len() as u32);
+            let (Some(part_width), Some(part_height)) =
+                (NonZeroU32::new(width), NonZeroU32::new(height))
+            else {
+                return Ok(true);
+            };
+            let mut pixels = vec![0; columns.len() * rows.len()];
+            let mut canvas = Canvas {
+                pixels: &mut pixels,
+                width: columns.len(),
+                height: rows.len(),
+            };
+            let corner = (columns.start, rows.start);
+            let page = (size.width as usize, scale);
+            if !self.app.draw_pixels(&mut canvas, corner, page) {
+                return Ok(false);
+            }
+            let first = (start + rows.start) as usize * size.width as usize;
+            let lines = buffer[first..].chunks_mut(size.width as usize);
+            for (line, part) in lines.zip(pixels.chunks(columns.len())) {
+                line[columns.start as usize..columns.end as usize].copy_from_slice(part);
+            }
+            buffer.present_with_damage(&[softbuffer::Rect {
+                x: columns.start,
+                y: start + rows.start,
+                width: part_width,
+                height: part_height,
+            }])?;
+            return Ok(true);
         }
         let start_pixel = start as usize * width;
         let mut canvas = Canvas {

@@ -1,8 +1,9 @@
 //! Drawings inside a page: `<svg>` elements. Each is written out as a file of its own, with the
 //! colours that the style sheets of the page give it, and then treated like a picture.
 
-use fang_css::{Color, Display, Style, Styles};
+use fang_css::{Color, Display, Size, Style, Styles};
 use fang_dom::{Document, Element, Namespace, NodeData, NodeId};
+use fang_layout::{Rect, transform};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -44,6 +45,7 @@ pub fn write(
         out: String::new(),
         inside: HashSet::new(),
         wanted: Vec::new(),
+        area: Rect::default(),
     };
     writer.root(doc.element(id)?, id, size, scale)?;
     let mut parts = 0;
@@ -69,6 +71,8 @@ struct Writer<'a> {
     inside: HashSet<NodeId>,
     /// Names of elements that are used.
     wanted: Vec<Box<str>>,
+    /// What percentages in `transform` refer to.
+    area: Rect,
 }
 
 impl Writer<'_> {
@@ -86,8 +90,14 @@ impl Writer<'_> {
             "<svg xmlns=\"http://www.w3.org/2000/svg\" \
              xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{width}\" height=\"{height}\""
         );
-        if svg.attr("viewBox").is_none() {
-            let (width, height) = (width as f32 / scale, height as f32 / scale);
+        let (width, height) = (width as f32 / scale, height as f32 / scale);
+        let view = svg.attr("viewBox").map(|view| {
+            let sides = view.split([' ', ',']).filter(|side| !side.is_empty());
+            let mut sizes = sides.skip(2).map(|side| side.parse().unwrap_or(0.0));
+            (sizes.next().unwrap_or(0.0), sizes.next().unwrap_or(0.0))
+        });
+        (self.area.width, self.area.height) = view.unwrap_or((width, height));
+        if view.is_none() {
             self.attribute("viewBox", &format!("0 0 {width} {height}"));
         }
         // The page places the drawing as a box, and has already applied what is for boxes.
@@ -130,7 +140,7 @@ impl Writer<'_> {
                 && name.chars().all(|c| c.is_ascii_alphanumeric())
         };
         let name = &*element.name;
-        // Style sheets count for the whole page, and nothing moves.
+        // Style sheets count for the whole page, and elements that move others are not known here.
         let skipped = matches!(
             name,
             "script" | "style" | "title" | "desc" | "metadata" | "foreignObject" | "set"
@@ -148,6 +158,10 @@ impl Writer<'_> {
             self.inside.insert(id);
         }
         let _ = write!(self.out, "<{name}");
+        let turned = self.transform(style);
+        if let Some(matrix) = &turned {
+            self.attribute("transform", matrix);
+        }
         for (key, value) in &element.attrs {
             let key = key.as_str();
             if matches!(key, "href" | "xlink:href") {
@@ -158,7 +172,7 @@ impl Writer<'_> {
                     self.wanted.push(part.into());
                 }
             }
-            if key != "style" {
+            if key != "style" && !(key == "transform" && turned.is_some()) {
                 self.attribute(key, value);
             }
         }
@@ -173,12 +187,31 @@ impl Writer<'_> {
         Some(())
     }
 
+    /// The transform of a style sheet. It counts instead of the attribute.
+    fn transform(&self, style: &Style) -> Option<String> {
+        let decor = style.decor();
+        if decor.transform.is_empty() {
+            return None;
+        }
+        // Without an origin, it is the corner of the drawing and not the middle.
+        let mut area = self.area;
+        if decor.origin == (Size::Auto, Size::Auto) {
+            (area.width, area.height) = (0.0, 0.0);
+        }
+        let [a, b, c, d, e, f] = transform(style, area).0;
+        Some(format!("matrix({a} {b} {c} {d} {e} {f})"))
+    }
+
     /// What the page says about an element beyond its attributes.
     fn css(&mut self, element: &Element, style: &Style, parent: Option<&Style>) -> String {
         // The reader stops at an empty declaration.
         let own = element.attr("style").unwrap_or("").split(';');
         let mut css = String::new();
-        for part in own.map(str::trim).filter(|part| !part.is_empty()) {
+        for part in own.map(str::trim){
+            // The transform is an attribute, see above.
+            if part.is_empty() || part.starts_with("transform") {
+                continue;
+            }
             css += part;
             css.push(';');
         }

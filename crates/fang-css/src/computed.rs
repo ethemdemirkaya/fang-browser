@@ -1,5 +1,6 @@
 //! Writes computed values as text, for scripts.
 
+use crate::decor::{Filter, Shadow, Step};
 use crate::font::Family;
 use crate::style::{
     Align, Case, Clear, Display, Edges, Float, ItemAlign, Justify, LineHeight, ListStyle, Overflow,
@@ -113,6 +114,65 @@ fn item_align(value: ItemAlign) -> &'static str {
         ItemAlign::Center => "center",
         ItemAlign::End => "flex-end",
         ItemAlign::Baseline => "baseline",
+    }
+}
+
+fn seconds(value: f32) -> String {
+    format!("{}s", number(value))
+}
+
+fn list<T>(items: &[T], empty: &str, write: impl Fn(&T) -> String) -> String {
+    if items.is_empty() {
+        return empty.into();
+    }
+    items.iter().map(write).collect::<Vec<_>>().join(", ")
+}
+
+/// The steps as one matrix. Percentages refer to the size of the box.
+fn transform(style: &Style, (width, height): (f32, f32)) -> String {
+    let steps = &style.decor().transform;
+    if steps.is_empty() {
+        return "none".into();
+    }
+    let mut all = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for step in steps {
+        let [a, b, c, d] = step.matrix().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+        let (x, y) = match step {
+            Step::Move(x, y) => (
+                x.resolve(width).unwrap_or(0.0),
+                y.resolve(height).unwrap_or(0.0),
+            ),
+            _ => (0.0, 0.0),
+        };
+        let [e, f, g, h, i, j] = all;
+        all = [
+            e * a + g * b,
+            f * a + h * b,
+            e * c + g * d,
+            f * c + h * d,
+            e * x + g * y + i,
+            f * x + h * y + j,
+        ];
+    }
+    format!("matrix({})", all.map(number).join(", "))
+}
+
+fn shadow(shadow: &Shadow) -> String {
+    let sizes = [shadow.x, shadow.y, shadow.blur, shadow.spread].map(px);
+    let inset = if shadow.inset { " inset" } else { "" };
+    format!("{} {}{inset}", color(shadow.color), sizes.join(" "))
+}
+
+fn filter(filter: &Filter) -> String {
+    match filter {
+        Filter::Blur(radius) => format!("blur({})", px(*radius)),
+        Filter::Opacity(value) => format!("opacity({})", number(*value)),
+        Filter::Shadow(shadow) => {
+            let sizes = [shadow.x, shadow.y, shadow.blur].map(px);
+            format!("drop-shadow({} {})", color(shadow.color), sizes.join(" "))
+        }
+        // The names of the functions behind the numbers are not known any more.
+        Filter::Colors(_) => "saturate(1)".into(),
     }
 }
 
@@ -247,19 +307,29 @@ pub fn computed(style: &Style, property: &str, area: Option<(f32, f32)>) -> Opti
         "align-items" => item_align(rare.align_items),
         "justify-self" => rare.justify_self.map_or("auto", item_align),
         "align-self" => rare.align_self.map_or("auto", item_align),
-        "transform" | "filter" | "background-image" | "box-shadow" | "animation-name" => "none",
-        "transition-duration" | "transition-delay" | "animation-duration" | "animation-delay" => {
-            "0s"
-        }
-        "transition-property" => "all",
+        "background-image" => "none",
         "pointer-events" => "auto",
         _ => "",
     };
     if !known.is_empty() {
         return Some(known.into());
     }
+    let motion = style.motion();
+    let (transitions, animations) = (
+        motion.map_or(&[][..], |motion| &motion.transitions),
+        motion.map_or(&[][..], |motion| &motion.animations),
+    );
     let inset = |value: Size| size(value, "auto");
     Some(match property {
+        "transform" => transform(style, area.unwrap_or_default()),
+        "filter" => list(&style.decor().filters, "none", filter),
+        "box-shadow" => list(&style.decor().shadows, "none", shadow),
+        "transition-property" => list(transitions, "all", |t| t.property.to_string()),
+        "transition-duration" => list(transitions, "0s", |t| seconds(t.timing.duration)),
+        "transition-delay" => list(transitions, "0s", |t| seconds(t.timing.delay)),
+        "animation-name" => list(animations, "none", |a| a.name.to_string()),
+        "animation-duration" => list(animations, "0s", |a| seconds(a.timing.duration)),
+        "animation-delay" => list(animations, "0s", |a| seconds(a.timing.delay)),
         "color" => color(style.color),
         "background-color" => color(style.background),
         "opacity" => number(style.opacity * style.decor().opacity),
@@ -359,7 +429,8 @@ mod tests {
         };
         let css = "p{color:red;background:rgba(0,0,0,.5);margin:1px 2px;padding:3px;\
                    border:1px solid;width:50%;font:italic bold 10px/1.5 arial;z-index:3;opacity:.5;\
-                   position:absolute;left:10%;text-decoration:underline}";
+                   position:absolute;left:10%;text-decoration:underline;transform:translate(50%) translateX(10px) scale(2);\
+                   box-shadow:1px 2px 3px #000;transition:color 200ms,left 1s}";
         let doc = fang_html::parse("<p>");
         let styles = compute(&doc, &[Stylesheet::parse(css, view)], view);
         let style = styles.get(doc.find("p").unwrap());
@@ -386,6 +457,12 @@ mod tests {
             ("max-width", "none"),
             ("opacity", "0.5"),
             ("text-decoration-line", "underline"),
+            ("transform", "matrix(2, 0, 0, 2, 39, 0)"),
+            ("box-shadow", "rgb(0, 0, 0) 1px 2px 3px 0px"),
+            ("filter", "none"),
+            ("transition-duration", "0.2s, 1s"),
+            ("transition-property", "color, left"),
+            ("animation-name", "none"),
         ] {
             assert_eq!(
                 computed(style, name, area).as_deref(),

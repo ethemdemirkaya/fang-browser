@@ -15,6 +15,7 @@ mod app;
 mod backdrop;
 mod compile;
 mod content;
+mod damage;
 mod decode;
 mod downloads;
 mod drawing;

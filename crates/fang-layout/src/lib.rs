@@ -23,6 +23,7 @@ mod table;
 mod tests;
 
 pub use control::{Control, line};
+pub use decor::transform;
 use fang_css::{Color, Style, Styles, Viewport};
 use fang_dom::{Document, NodeId};
 use fang_text::Fonts;

@@ -389,6 +389,17 @@ fn drawing(doc: &Document, node: NodeId) -> Option<NodeId> {
 }
 
 impl Styles {
+    /// Whether anything has a transition or an animation.
+    pub fn can_move(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    /// The styles of the boxes that move now.
+    pub fn moving(&self) -> impl Iterator<Item = &Style> {
+        let new = self.list.get(self.resting..).unwrap_or_default();
+        new.iter().filter(|style| style.moving.tag > 0)
+    }
+
     /// The place of a box in the list of styles, as the rules say it.
     fn origin(&self, (node, part): Key) -> Option<u32> {
         if part != Part::Own {
@@ -771,16 +782,16 @@ impl Timeline {
     }
 
     /// When something has to be done next, in seconds, or 0 for as soon as possible. Things that
-    /// nobody sees only have to reach their end in time. `visible` gets an element and its
-    /// [`Moving::tag`].
-    pub fn next(&self, now: f64, visible: &dyn Fn(NodeId, u16) -> bool) -> Option<f64> {
+    /// nobody sees only have to reach their end in time. `visible` gets an element, or the
+    /// drawing around it.
+    pub fn next(&self, now: f64, visible: &dyn Fn(NodeId, Moving) -> bool) -> Option<f64> {
         let mut next: Option<f64> = None;
         let mut add = |time: f64| next = Some(next.map_or(time, |next| next.min(time)).max(0.0));
         for (key, mover) in &self.moving {
             let effect = &mover.effect;
             let place = effect.drawing.unwrap_or(key.0);
             let mut seen = None;
-            let mut is_seen = || *seen.get_or_insert_with(|| visible(place, effect.moving.tag));
+            let mut is_seen = || *seen.get_or_insert_with(|| visible(place, effect.moving));
             for change in &mover.changes {
                 let start = change.start + f64::from(change.timing.delay) - now;
                 if start > 0.0 {
@@ -811,6 +822,11 @@ impl Timeline {
             }
         }
         next
+    }
+
+    /// The drawings with parts that move.
+    pub fn drawings(&self) -> impl Iterator<Item = NodeId> {
+        self.moving.values().filter_map(|own| own.effect.drawing)
     }
 
     /// The styles that a moving box has on its way, to know where it can be.

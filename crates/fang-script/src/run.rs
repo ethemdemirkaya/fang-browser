@@ -337,7 +337,7 @@ impl Scripts {
     }
 
     /// Whether anybody waits for an event. `None` means the window or the document.
-    fn is_heard(&mut self, target: Option<NodeId>, name: &str) -> bool {
+    pub(crate) fn is_heard(&mut self, target: Option<NodeId>, name: &str) -> bool {
         self.on && is_heard(self.world(), target, name)
     }
 

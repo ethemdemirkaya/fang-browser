@@ -18,7 +18,7 @@ use fang_image::Format;
 use fang_net::{CacheMode, Cancel, Error, Kind, Partial, Receiver, Request, Response, Url};
 use fang_sandbox::forms::{Input, MAX_FILES as MAX_CHOSEN, Pick, Status, Submission};
 use fang_sandbox::message::{
-    Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, ToPage, VERSION, Wanted,
+    Found, FromPage, Go, Icon, Look, MAX_FIND, MAX_URL, Painted, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::target::Target;
 use fang_sandbox::{Frame, Mode, Process};
@@ -226,7 +226,7 @@ struct State {
     answered: u32,
     waiting: u32,
     /// There are new pixels.
-    painted: bool,
+    painted: Option<Painted>,
     /// The page has to be painted again.
     changed: bool,
     icon: Option<PageIcon>,
@@ -382,7 +382,7 @@ fn load_with(
             save: None,
             answered: 0,
             waiting: 0,
-            painted: false,
+            painted: None,
             changed: false,
             icon: None,
             found: Default::default(),
@@ -813,7 +813,7 @@ impl Files {
                 let link = link.and_then(|link| Url::parse(&link).ok());
                 self.link.change(|state| {
                     state.answered = number;
-                    state.painted |= painted;
+                    state.painted = join(state.painted, painted);
                     state.height = height;
                     state.waiting = waiting;
                     // Only web addresses can be opened from a page.
@@ -1051,8 +1051,24 @@ pub struct Loaded {
     logged: usize,
     /// There are new pixels, or something else is new. Kept until the window asks.
     painted: bool,
+    /// The part of the frame that the window has not drawn yet.
+    fresh: Option<Painted>,
     changed: bool,
     side: Option<Side>,
+}
+
+/// The smallest area around both.
+fn join(one: Option<Painted>, other: Option<Painted>) -> Option<Painted> {
+    let (Some(one), Some(other)) = (one, other) else {
+        return one.or(other);
+    };
+    let (x, y) = (one.x.min(other.x), one.y.min(other.y));
+    Some(Painted {
+        x,
+        y,
+        width: (one.x + one.width).max(other.x + other.width) - x,
+        height: (one.y + one.height).max(other.y + other.height) - y,
+    })
 }
 
 /// The connection to the page process and the pixels.
@@ -1143,6 +1159,7 @@ impl Loaded {
             logged: log.changes(),
             log,
             painted: true,
+            fresh: None,
             changed: true,
             side,
         }
@@ -1172,6 +1189,7 @@ impl Loaded {
             log: Arc::default(),
             logged: 0,
             painted: true,
+            fresh: None,
             changed: true,
             side: None,
         }
@@ -1262,7 +1280,9 @@ impl Loaded {
         if self.used == Some(Some(state.answered)) {
             self.used = None;
         }
-        self.painted |= std::mem::take(&mut state.painted);
+        let painted = state.painted.take();
+        self.painted |= painted.is_some();
+        self.fresh = join(self.fresh, painted);
         if std::mem::take(&mut state.changed) {
             side.sent = None;
             self.painted = true;
@@ -1296,6 +1316,11 @@ impl Loaded {
     /// Whether there are new pixels since the last call.
     pub fn take_painted(&mut self) -> bool {
         std::mem::take(&mut self.painted)
+    }
+
+    /// The part with pixels that the window has not drawn since the last call.
+    pub fn take_fresh(&mut self) -> Option<Painted> {
+        self.fresh.take()
     }
 
     /// Whether more was blocked since the last call.
@@ -1369,6 +1394,23 @@ impl Loaded {
                 pixels.fill(WHITE);
             }
             frame.read_row(row, pixels);
+        }
+        true
+    }
+
+    /// Copies the pixels that begin at a place in the page. Returns `false` if some are missing.
+    pub fn copy_part(&self, canvas: &mut fang_paint::Canvas, (x, y): (u32, u32)) -> bool {
+        let Some(frame) = self.side.as_ref().and_then(|side| side.frame.as_ref()) else {
+            return false;
+        };
+        let (right, bottom) = (x + canvas.width as u32, y + canvas.height as u32);
+        if right > frame.width || bottom > frame.height {
+            return false;
+        }
+        let mut row = vec![0; right as usize];
+        for (at, pixels) in (y..).zip(canvas.pixels.chunks_mut(canvas.width.max(1))) {
+            frame.read_row(at, &mut row);
+            pixels.copy_from_slice(&row[x as usize..]);
         }
         true
     }

@@ -1,3 +1,5 @@
+mod motion;
+
 use super::*;
 use crate::test::{answer, serve_pieces};
 use fang_sandbox::forms::Key;
@@ -546,7 +548,7 @@ fn does_not_believe_a_page() {
                     to,
                     &FromPage::Shown {
                         number: number + 1000,
-                        painted: true,
+                        painted: None,
                         height: 5.0,
                         waiting: 0,
                         link: Some("file:///C:/Windows/win.ini".into()),

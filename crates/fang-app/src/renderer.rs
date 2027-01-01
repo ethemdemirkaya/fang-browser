@@ -3,7 +3,9 @@
 //! It has no rights, see `fang-sandbox`. A page that takes it over can send wrong messages,
 //! so nothing here protects the person; the checks are in `page.rs`.
 
+use crate::app::motion::wants_animations;
 use crate::content::Content;
+use crate::damage::{self, Area};
 use crate::decode::decode_script;
 use crate::find::{self, Match};
 use crate::fonts::finder;
@@ -19,7 +21,7 @@ use fang_image::Limits;
 use fang_net::Url;
 use fang_sandbox::forms::{Input, Key, Status};
 use fang_sandbox::message::{
-    Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, ToPage, VERSION, Wanted,
+    Found, FromPage, Go, ICON_SIDE, Icon, Look, MAX_TITLE, MAX_URL, Painted, ToPage, VERSION, Wanted,
 };
 use fang_sandbox::{Canvas, lock_down, pipes};
 use fang_script::{Page, Press, Scripts, Stroke};
@@ -70,6 +72,7 @@ pub fn main(read: &str, write: &str, locked: bool) -> io::Result<()> {
     strings();
     language();
     zone::learn();
+    fang_css::prefer_reduced_motion(!wants_animations());
     if locked {
         lock_down()?;
     }
@@ -141,6 +144,8 @@ pub fn run(from: impl Read + Send + 'static, to: impl Write + 'static) -> io::Re
         wake: None,
         frame: None,
         quiet: None,
+        moved: None,
+        move_effort: Duration::ZERO,
         kept: 0,
         pressed: None,
     };
@@ -193,7 +198,7 @@ struct Renderer<W> {
     show: Option<(u32, Look)>,
     /// What the canvas shows. `None` if it is out of date.
     painted: Option<Look>,
-    /// The changes and the layout that it shows.
+    /// The changes that it shows, without those that the layout knows about, and the layout.
     drawn: (u64, u64),
     /// The last request to paint, which is what the person sees.
     look: Option<Look>,
@@ -214,6 +219,10 @@ struct Renderer<W> {
     wake: Option<Instant>,
     frame: Option<Instant>,
     quiet: Option<Instant>,
+    /// When transitions and animations of the page went on.
+    moved: Option<Instant>,
+    /// How long the last layout for them took.
+    move_effort: Duration,
     kept: usize,
     /// The press of the mouse that scripts have seen, until it ends.
     pressed: Option<Press>,
@@ -665,6 +674,7 @@ impl<W: Write> Renderer<W> {
                 self.show(number, look)?;
             }
         }
+        wake = earliest(wake, self.move_on()?);
         // Answers that were already here give the scripts more to do.
         if self.send_out()? {
             wake = Some(Instant::now());
@@ -734,6 +744,52 @@ impl<W: Write> Renderer<W> {
         self.frame = Some(now);
         self.run(|scripts, page| (scripts.frame(page), ()));
         self.scripts.wants_frame().then_some(now + FRAME)
+    }
+
+    /// Lets transitions and animations go on, if it is time for that. Otherwise returns when it
+    /// is.
+    fn move_on(&mut self) -> io::Result<Option<Instant>> {
+        let Some(stage) = &mut self.stage else {
+            return Ok(None);
+        };
+        // Nothing moves for nobody, and one picture has to be seen before the next.
+        if !self.reported || stage.hidden || self.changed || self.show.is_some() {
+            return Ok(None);
+        }
+        let Some(rows) = stage.painted.clone() else {
+            return Ok(None);
+        };
+        let Some(next) = stage.content.next_move(rows) else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let last = self.moved.map_or(now, |last| last + FRAME.max(2 * self.move_effort));
+        let due = (now + Duration::from_secs_f64(next.min(1e6))).max(last);
+        if due > now {
+            return Ok(Some(due));
+        }
+        self.moved = Some(now);
+        let is_new = stage.advance();
+        let is_heard = self.tell_motion();
+        if is_new && let Some(stage) = &self.stage {
+            self.changed = true;
+            self.told = stage.content.changes;
+            self.tell(&FromPage::Changed)?;
+        }
+        // Scripts that have run can want more.
+        Ok((!is_new || is_heard).then_some(now))
+    }
+
+    /// Lets scripts hear of transitions and animations that began or ended. Returns whether there
+    /// was anything to hear.
+    fn tell_motion(&mut self) -> bool {
+        let stage = self.stage.as_mut();
+        let events = stage.map(|stage| stage.content.motion_events());
+        let events = events.unwrap_or_default();
+        for event in &events {
+            self.run(|scripts, page| (scripts.moved(page, event), ()));
+        }
+        !events.is_empty()
     }
 
     /// Cleans up when scripts have nothing to do for some time, and notes pages that were
@@ -1024,32 +1080,58 @@ impl<W: Write> Renderer<W> {
         if let Some(stage) = &mut self.stage {
             stage.use_page(|desk| desk.autofocus());
             let quick = stage.content.is_quick();
-            stage.use_page(|desk| {
-                desk.follow_mouse();
-                desk.hover(look.pointer, quick);
-            });
+            stage.use_page(|desk| desk.follow_mouse());
+            let changes = stage.content.changes;
+            stage.use_page(|desk| desk.hover(look.pointer, quick));
+            // That only leads to other styles.
+            stage.content.soft += stage.content.changes - changes;
         }
         if self.is_scripted() {
             self.look_changed(look)?;
         }
+        if let Some(stage) = &mut self.stage {
+            // Whatever moves is painted where it is at this moment.
+            let start = Instant::now();
+            let layouts = stage.layouts;
+            if stage.advance() {
+                self.moved = Some(start);
+            }
+            if stage.layout.is_none() && current {
+                stage.lay_out();
+                self.move_effort = start.elapsed();
+            } else if stage.layouts == layouts {
+                self.move_effort = Duration::ZERO;
+            }
+        }
+        self.tell_motion();
         self.lay_out(current)?;
         self.search()?;
         let Some(stage) = &mut self.stage else {
             return Ok(());
         };
         let content = &mut stage.content;
-        let Some(layout) = &stage.layout else {
+        if stage.layout.is_none() {
             return Ok(());
-        };
+        }
         if current {
             self.told = content.changes;
             self.laid = Some(Instant::now());
         }
         // Whatever scripts have changed has to be painted again.
-        let drawn = (content.changes, stage.layouts);
-        if std::mem::replace(&mut self.drawn, drawn) != drawn {
-            self.painted = None;
-        }
+        let drawn = (content.changes - content.soft, stage.layouts);
+        let old = std::mem::replace(&mut self.drawn, drawn);
+        let is_marked = self.find.is_some() || !content.selection().is_empty();
+        let has_ring = content.forms.has_above() && old.1 != drawn.1;
+        let damage = if old.0 == drawn.0 && !is_marked && !has_ring && !content.has_popup() {
+            stage.damage()
+        } else {
+            stage.damage();
+            None
+        };
+        let Some(layout) = &stage.layout else {
+            return Ok(());
+        };
+        let content = &mut stage.content;
         let end = (layout.height - look.height).max(0.0);
         let scroll = look.scroll.clamp(0.0, end);
         let first = fang_paint::first_row(scroll, look.scale);
@@ -1058,44 +1140,82 @@ impl<W: Write> Renderer<W> {
             scroll: first,
             ..look
         };
-        let new = self.painted != Some(place);
-        if new && let Some(canvas) = &mut self.canvas {
+        let mut painted = None;
+        if let Some(canvas) = &mut self.canvas {
             let (width, height) = (canvas.width as usize, canvas.height as usize);
             let pixels = canvas.pixels();
+            let fixed = layout.has_fixed_pictures();
             let old = self.painted.filter(|old| {
                 let same = Look {
                     scroll: first,
                     ..*old
                 };
-                same == place && !content.has_popup() && !layout.has_fixed_pictures()
+                same == place && !content.has_popup() && (!fixed || *old == place)
             });
-            // Only the rows that come into view are painted.
-            let rows = match old {
-                Some(old) => move_rows(pixels, width, height, (first - old.scroll) as i64),
-                None => 0..height,
+            let areas = damage.and_then(|places| {
+                damage::areas(&places, look.scale, first, (width, height))
+            });
+            // Only the rows that come into view are painted, and what looks different.
+            let (rows, areas) = match (old, areas) {
+                (Some(old), Some(areas)) => {
+                    let by = (first - old.scroll) as i64;
+                    (move_rows(pixels, width, height, by), areas)
+                }
+                _ => (0..height, Vec::new()),
+            };
+            let whole = Area {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            painted = if rows.is_empty() {
+                areas.iter().copied().reduce(|all, area| all.join(&area))
+            } else {
+                Some(whole)
             };
             let (fonts, scale) = (&content.fonts(&stage.fonts), look.scale);
-            let scroll = (first + rows.start as f32) / scale;
-            let mut canvas = fang_paint::Canvas {
-                pixels: &mut pixels[rows.start * width..rows.end * width],
-                width,
-                height: rows.len(),
-            };
-            content.paint(layout, fonts, scroll, scale, &mut canvas);
-            if let Some(find) = &self.find
-                && let Go::To(at) = find.go
-            {
-                let matches = (&find.matches[..], at as usize);
-                find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
+            for area in &areas {
+                let mut part = vec![0; area.width * area.height];
+                let mut canvas = fang_paint::Canvas {
+                    pixels: &mut part,
+                    width: area.width,
+                    height: area.height,
+                };
+                let corner = (area.x, area.y);
+                content.paint_part(layout, fonts, scale, (corner, first), &mut canvas);
+                let rows = pixels[area.y * width..].chunks_mut(width);
+                for (row, part) in rows.zip(part.chunks(area.width)) {
+                    row[area.x..area.x + area.width].copy_from_slice(part);
+                }
             }
-            let selection = content.selection();
-            if !selection.is_empty() {
-                select::draw(layout, fonts, selection.range(), scroll, scale, &mut canvas);
+            if !rows.is_empty() {
+                let scroll = (first + rows.start as f32) / scale;
+                let mut canvas = fang_paint::Canvas {
+                    pixels: &mut pixels[rows.start * width..rows.end * width],
+                    width,
+                    height: rows.len(),
+                };
+                content.paint(layout, fonts, scroll, scale, &mut canvas);
+                if let Some(find) = &self.find
+                    && let Go::To(at) = find.go
+                {
+                    let matches = (&find.matches[..], at as usize);
+                    find::draw(layout, fonts, matches, scroll, scale, &mut canvas);
+                }
+                let selection = content.selection();
+                if !selection.is_empty() {
+                    select::draw(layout, fonts, selection.range(), scroll, scale, &mut canvas);
+                }
+                content.paint_above(layout, fonts, scroll, scale, &mut canvas);
             }
-            content.paint_above(layout, fonts, scroll, scale, &mut canvas);
-            let pictures = &content.pictures;
-            pictures.release_hidden(first, height as f32, old.is_some());
+            if painted.is_some() {
+                let kept = rows.len() < height;
+                let pictures = &content.pictures;
+                pictures.release_hidden(first, height as f32, kept);
+            }
             self.painted = Some(place);
+            stage.painted = Some(first / scale..(first + height as f32) / scale);
         }
         let known = content.status(layout, &stage.fonts, look);
         let (link, mut status) = known.unwrap_or((None, Status::default()));
@@ -1111,7 +1231,12 @@ impl<W: Write> Renderer<W> {
         self.waited = waiting > 0;
         self.tell(&FromPage::Shown {
             number,
-            painted: new,
+            painted: painted.map(|area| Painted {
+                x: area.x as u32,
+                y: area.y as u32,
+                width: area.width as u32,
+                height: area.height as u32,
+            }),
             height: self.height,
             waiting: waiting as u32,
             link,

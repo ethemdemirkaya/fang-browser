@@ -2,6 +2,7 @@
 //! the browser process for. Scripts take it over while they run.
 
 use crate::content::Content;
+use crate::damage::{self, Prints};
 use crate::decode::decode_script;
 use crate::forms::{Deed, Desk};
 use data_url::DataUrl;
@@ -10,10 +11,12 @@ use fang_dom::{Document, NodeId};
 use fang_forms::Controls;
 use fang_net::Url;
 use fang_sandbox::message::{FromPage, Look, MAX_COOKIE, MAX_LOG, MAX_URL, Wanted};
-use fang_script::{Page, Rect, Rules, Touch, Wish};
+use fang_layout::Rect;
+use fang_script::{Page, Rules, Touch, Wish};
 use fang_text::Fonts;
 use std::any::Any;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +42,10 @@ pub struct Stage {
     pub layout: Option<fang_layout::Page>,
     /// Counts the layouts.
     pub layouts: u64,
+    /// The rows of the page that were painted, in CSS pixels, and what was there if the layout
+    /// is a new one.
+    pub painted: Option<Range<f32>>,
+    pub prints: Option<Prints>,
     pub fonts: Fonts,
     pub viewport: Viewport,
     /// What the person sees.
@@ -72,6 +79,8 @@ impl Stage {
             content,
             layout: None,
             layouts: 0,
+            painted: None,
+            prints: None,
             fonts,
             viewport: viewport(&look),
             look,
@@ -97,11 +106,47 @@ impl Stage {
         let lacks_boxes = |page: &fang_layout::Page| self.content.scripted && page.boxes.is_empty();
         if self.content.is_old || self.layout.as_ref().is_none_or(lacks_boxes) {
             // Its memory can be used for the new one.
-            self.layout = None;
+            self.forget_layout();
             self.layouts += 1;
         }
         self.layout
             .get_or_insert_with(|| self.content.layout(&self.fonts, self.viewport))
+    }
+
+    /// Lets go of a layout that is not right any more.
+    pub fn forget_layout(&mut self) {
+        let layout = self.layout.take();
+        if let (Some(layout), Some(rows), None) = (layout, &self.painted, &self.prints) {
+            let prints = self.content.prints(&layout, rows.clone(), self.look.scale, true);
+            self.prints = Some(prints);
+        }
+    }
+
+    /// The places on the page that look different since it was painted, or `None` if everything
+    /// may.
+    pub fn damage(&mut self) -> Option<Vec<Rect>> {
+        let mut places = std::mem::take(&mut self.content.damage);
+        let old = self.prints.take();
+        let rows = self.painted.clone()?;
+        if let Some(old) = old {
+            let new = self.content.prints(self.layout.as_ref()?, rows, self.look.scale, false);
+            places.extend(damage::compare(&old, &new)?);
+        }
+        Some(places)
+    }
+
+    /// Lets time go by for what moves on the page. Returns whether something looks different.
+    pub fn advance(&mut self) -> bool {
+        if !self.content.is_moving() {
+            return false;
+        }
+        let changed = self.content.advance();
+        if changed.layout {
+            self.forget_layout();
+        } else if let Some(layout) = &mut self.layout {
+            self.content.move_boxes(layout, &self.fonts, &changed);
+        }
+        !changed.is_nothing()
     }
 
     /// Uses the page in the last layout. Lays it out if there is none.
@@ -155,6 +200,7 @@ impl Stage {
     /// Frees what a page in the background does not need.
     pub fn rest(&mut self) {
         self.layout = None;
+        (self.painted, self.prints) = (None, None);
         self.fonts.rest();
         self.content.rest();
     }
@@ -184,7 +230,7 @@ impl Page for Stage {
     fn pruned(&mut self) {
         self.content.prune();
         // The nodes in it may be gone.
-        self.layout = None;
+        self.forget_layout();
     }
 
     fn url(&self) -> &Url {
@@ -237,10 +283,10 @@ impl Page for Stage {
         }
     }
 
-    fn areas(&mut self, id: NodeId) -> Vec<Rect> {
+    fn areas(&mut self, id: NodeId) -> Vec<fang_script::Rect> {
         let boxes = self.lay_out().boxes.iter();
         let own = boxes.filter(|(_, node)| *node == id);
-        own.map(|(area, _)| Rect {
+        own.map(|(area, _)| fang_script::Rect {
             x: area.x,
             y: area.y,
             width: area.width,

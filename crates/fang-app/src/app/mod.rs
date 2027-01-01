@@ -13,7 +13,7 @@ mod history;
 mod icons;
 mod input;
 mod marks;
-mod motion;
+pub mod motion;
 mod omnibox;
 mod options;
 mod phrases;
@@ -42,7 +42,7 @@ use downloads::{Act, Downloads, DownloadsPage};
 use engines::EngineDialog;
 use fang_css::Viewport;
 use fang_net::Url;
-use fang_sandbox::message::Look;
+use fang_sandbox::message::{Look, Painted};
 use fang_store::{Bookmark, Engines, keys, now};
 use fang_text::Fonts;
 use fang_ui::{Hit, TextField};
@@ -509,6 +509,12 @@ impl App {
         self.wake();
     }
 
+    /// Draws only the new pixels of the page.
+    fn redraw_pixels(&self) {
+        self.due.set(Some(Part::Pixels.and(self.due.get())));
+        self.wake();
+    }
+
     fn wake(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -804,6 +810,12 @@ impl App {
         self.follow_page();
     }
 
+    /// The part of the page with pixels that were not drawn yet. `None` if there is nothing in
+    /// the window that could show them.
+    pub fn take_fresh(&mut self) -> Option<Painted> {
+        self.tabs.current_mut().loaded.as_mut()?.take_fresh()
+    }
+
     /// Tells the current page about the mouse, and waits up to `wait` for the answer.
     fn show_page(&mut self, wait: Duration) {
         self.ask_page(wait);
@@ -984,7 +996,7 @@ impl App {
             self.redraw();
         } else {
             if painted {
-                self.redraw_page();
+                self.redraw_pixels();
             }
             if blocked {
                 self.redraw_top();

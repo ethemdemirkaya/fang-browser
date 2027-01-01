@@ -14,6 +14,7 @@ mod host;
 mod html;
 mod lists;
 mod loading;
+mod motion;
 mod node;
 mod observe;
 mod run;

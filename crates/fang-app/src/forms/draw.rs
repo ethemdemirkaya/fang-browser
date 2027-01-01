@@ -401,12 +401,20 @@ impl View<'_> {
     }
 
     /// Paints what lies above the page: the focus, an open list, and a message.
-    pub fn draw_above(&self, layout: &Page, scroll: f32, scale: f32, canvas: &mut Canvas) {
+    /// `corner` is where the canvas begins in the window, in device pixels.
+    pub fn draw_above(
+        &self,
+        layout: &Page,
+        scroll: f32,
+        scale: f32,
+        corner: (f32, f32),
+        canvas: &mut Canvas,
+    ) {
         let size = (canvas.width as f32 / scale, canvas.height as f32 / scale);
         let mut pen = Pen {
             canvas,
             fonts: self.fonts,
-            corner: (0.0, 0.0),
+            corner,
             scale,
         };
         self.focus_ring(layout, scroll, &mut pen);

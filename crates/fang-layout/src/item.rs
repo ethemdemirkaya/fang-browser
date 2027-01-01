@@ -363,7 +363,7 @@ impl Item {
     }
 
     /// Where the item can paint. For text this is only a guess that is large enough.
-    pub(crate) fn bounds(&self) -> Rect {
+    pub fn bounds(&self) -> Rect {
         match self {
             Self::Fill { rect, .. } => *rect,
             Self::Image { rect, clip, .. } => rect.intersect(clip),

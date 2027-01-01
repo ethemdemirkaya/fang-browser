@@ -178,9 +178,11 @@ pub(crate) fn moved(style: &Style, rect: Rect) -> (f32, f32) {
 
 /// The matrix of a box that `transform` turns or stretches.
 pub(crate) fn matrix(style: &Style, rect: Rect) -> Option<Matrix> {
-    if !groups(style).0 || !turns(style) {
-        return None;
-    }
+    (groups(style).0 && turns(style)).then(|| transform(style, rect))
+}
+
+/// All steps of `transform` for a box at this place.
+pub fn transform(style: &Style, rect: Rect) -> Matrix {
     let decor = style.decor();
     let origin = (
         rect.x + (decor.origin.0.resolve(rect.width)).unwrap_or(rect.width / 2.0),
@@ -199,7 +201,7 @@ pub(crate) fn matrix(style: &Style, rect: Rect) -> Option<Matrix> {
     }
     let matrix = matrix.then(Matrix::moving(-origin.0, -origin.1));
     let sane = matrix.0.iter().all(|value| value.abs() < 1e8);
-    Some(if sane { matrix } else { Matrix([0.0; 6]) })
+    if sane { matrix } else { Matrix([0.0; 6]) }
 }
 
 /// Where a picture lies inside its box, for `object-fit`.

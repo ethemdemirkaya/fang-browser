@@ -237,6 +237,11 @@ impl States for Forms {
 
 impl Forms {
     /// Whether an open list or a message is there.
+    /// Whether something is drawn above the page that can change together with it.
+    pub fn has_above(&self) -> bool {
+        self.has_popup() || self.focus.is_some()
+    }
+
     pub fn has_popup(&self) -> bool {
         self.popup.is_some() || self.bubble.is_some()
     }

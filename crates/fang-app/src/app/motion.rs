@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 pub enum Part {
     /// Tabs and toolbar.
     Top,
+    /// The new pixels of the page.
+    Pixels,
     /// What lies below them.
     Page,
     All,
@@ -31,6 +33,9 @@ impl Part {
     /// Both parts.
     pub fn and(self, other: Option<Self>) -> Self {
         match other {
+            Some(Self::Page | Self::Pixels) if matches!(self, Self::Page | Self::Pixels) => {
+                self.max(other.unwrap_or(self))
+            }
             Some(other) if other != self => Self::All,
             _ => self,
         }
@@ -264,7 +269,7 @@ impl Motion {
 }
 
 /// Whether Windows is set to show animations.
-fn wants_animations() -> bool {
+pub fn wants_animations() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
@@ -341,6 +346,7 @@ impl App {
     pub fn ask_again(&self, part: Part) {
         match part {
             Part::Top => self.redraw_top(),
+            Part::Pixels => self.redraw_pixels(),
             Part::Page => self.redraw_page(),
             Part::All => self.redraw(),
         }

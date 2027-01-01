@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 
 /// Changes with every change of the messages. The program file can be replaced by an update
 /// while the browser is running, and then both sides would not understand each other.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Files are up to 32 MB, see `Kind::max_body` in fang-net.
 const MAX_TO_PAGE: usize = 33 << 20;
@@ -36,6 +36,15 @@ pub const MAX_SIDE: u32 = 16_384;
 
 /// Width and height of the picture of a site, at most.
 pub const ICON_SIDE: u32 = 32;
+
+/// The part of the window that has new pixels, in device pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Painted {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// What part of the page to show, and how.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,8 +203,8 @@ pub enum FromPage {
     Changed,
     Shown {
         number: u32,
-        /// The pixels are new.
-        painted: bool,
+        /// All new pixels are in here.
+        painted: Option<Painted>,
         height: f32,
         /// Files that were asked for and are not used yet.
         waiting: u32,
@@ -529,6 +538,23 @@ fn read_icon(from: &mut Reader) -> Result<Icon> {
     })
 }
 
+fn read_painted(from: &mut Reader) -> Result<Painted> {
+    let mut sides = [0; 4];
+    for side in &mut sides {
+        *side = from.u32()?;
+        if *side > MAX_SIDE {
+            return Err(Broken::TooLarge);
+        }
+    }
+    let [x, y, width, height] = sides;
+    Ok(Painted {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 fn read_height(from: &mut Reader) -> Result<f32> {
     let height = from.f32()?;
     if height >= 0.0 {
@@ -586,7 +612,9 @@ impl FromPage {
             } => {
                 out.u8(5);
                 out.u32(*number);
-                out.u8((*painted).into());
+                let area = painted.map(|area| [area.x, area.y, area.width, area.height]);
+                out.u8(area.is_some().into());
+                area.iter().flatten().for_each(|side| out.u32(*side));
                 out.f32(*height);
                 out.u32(*waiting);
                 out.u8(link.is_some().into());
@@ -714,7 +742,11 @@ impl FromPage {
             4 => Self::Changed,
             5 => Self::Shown {
                 number: from.u32()?,
-                painted: from.bool()?,
+                painted: if from.bool()? {
+                    Some(read_painted(&mut from)?)
+                } else {
+                    None
+                },
                 height: read_height(&mut from)?,
                 waiting: from.u32()?,
                 link: if from.bool()? {
@@ -904,7 +936,12 @@ mod tests {
             FromPage::Changed,
             FromPage::Shown {
                 number: 9,
-                painted: true,
+                painted: Some(Painted {
+                    x: 1,
+                    y: 2,
+                    width: 3,
+                    height: MAX_SIDE,
+                }),
                 height: 1234.5,
                 waiting: 2,
                 link: Some("https://b.test/".into()),

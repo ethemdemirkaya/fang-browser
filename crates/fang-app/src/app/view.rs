@@ -451,6 +451,27 @@ impl App {
         }
     }
 
+    /// Draws only a part of the page that begins at `corner`, in device pixels. Returns `false`
+    /// if there is more to draw than its pixels.
+    pub fn draw_pixels(
+        &self,
+        canvas: &mut Canvas,
+        corner: (u32, u32),
+        (width, scale): (usize, f32),
+    ) -> bool {
+        let tab = self.tabs.current();
+        let is_page = self.inner.is_none() && self.problem().is_none() && is_sandboxed();
+        let is_soft = self.motion.old_page(self.motion.now()).is_some();
+        let Some(loaded) = tab.loaded.as_ref().filter(|_| is_page && !is_soft) else {
+            return false;
+        };
+        if !loaded.copy_part(canvas, corner) {
+            return false;
+        }
+        self.draw_thumb(canvas, corner, (width, scale));
+        true
+    }
+
     fn draw_content(&self, canvas: &mut Canvas, scale: f32) {
         let tab = self.tabs.current();
         let zoom = scale * self.zoom();
@@ -479,11 +500,19 @@ impl App {
         if problem.is_some() {
             return;
         }
+        let width = canvas.width;
+        self.draw_thumb(canvas, (0, 0), (width, scale));
+    }
+
+    /// Draws the scroll bar of a page that is `width` wide.
+    fn draw_thumb(&self, canvas: &mut Canvas, corner: (u32, u32), (width, scale): (usize, f32)) {
         let view = self.viewport().height;
-        if let Some((thumb, length)) = thumb(view, self.page_height(), tab.scroll) {
+        let zoom = scale * self.zoom();
+        let scroll = self.tabs.current().scroll;
+        if let Some((thumb, length)) = thumb(view, self.page_height(), scroll) {
             let bar = Rect {
-                x: canvas.width as f32 - (SCROLLBAR - 3.0) * scale,
-                y: thumb * zoom + 2.0 * scale,
+                x: width as f32 - (SCROLLBAR - 3.0) * scale - corner.0 as f32,
+                y: thumb * zoom + 2.0 * scale - corner.1 as f32,
                 width: (SCROLLBAR - 6.0) * scale,
                 height: length * zoom - 4.0 * scale,
             };

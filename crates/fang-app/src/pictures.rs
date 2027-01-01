@@ -40,6 +40,8 @@ pub struct Pictures {
     /// How many were asked for.
     count: usize,
     drawings: RefCell<Drawings>,
+    /// A hash of the picture that each element showed when it was painted last.
+    painted: RefCell<HashMap<NodeId, u64>>,
 }
 
 /// The `<svg>` elements as they look with the styles of now.
@@ -64,6 +66,7 @@ impl Pictures {
             read: RefCell::default(),
             count: 0,
             drawings: RefCell::default(),
+            painted: RefCell::default(),
         }
     }
 
@@ -149,6 +152,7 @@ impl Pictures {
     pub fn prune(&mut self, doc: &Document) {
         self.urls.retain(|id, _| doc.contains(*id));
         self.loose.retain(|id, _| doc.contains(*id));
+        self.painted.get_mut().retain(|id, _| doc.contains(*id));
     }
 
     /// The address of the picture in this element.
@@ -241,6 +245,59 @@ impl Pictures {
         *self.drawings.get_mut() = Drawings::default();
     }
 
+    /// The same for one drawing. Its pixels are not needed any more.
+    pub fn forget_drawing(&mut self, node: NodeId) {
+        let Some((_, name)) = self.drawings.get_mut().known.remove(&node) else {
+            return;
+        };
+        let mut others = self.drawings.get_mut().known.values();
+        if !others.any(|(_, other)| *other == name) {
+            self.cache.get_mut().remove(&name);
+            self.read.get_mut().remove(&name);
+        }
+    }
+
+    /// A number for the picture that this element showed the last time.
+    pub fn was_painted(&self, node: NodeId) -> Option<u64> {
+        self.painted.borrow().get(&node).copied()
+    }
+
+    /// The same for the one that it is going to show, if that is no drawing.
+    pub fn will_paint(&self, node: NodeId) -> Option<u64> {
+        Some(hash(self.urls.get(&node)?.as_str()))
+    }
+
+    /// Writes an `<svg>` element as a file, if that did not happen before. Returns its name in
+    /// the cache.
+    pub fn write_drawing(
+        &self,
+        doc: &Document,
+        styles: &Styles,
+        node: NodeId,
+        size: (u32, u32),
+        scale: f32,
+    ) -> Box<str> {
+        let drawings = &mut *self.drawings.borrow_mut();
+        let cache = &mut *self.cache.borrow_mut();
+        let known = drawings.known.get(&node).filter(|(old, _)| *old == size);
+        let is_ready = |name: &&(_, Box<str>)| name.1.is_empty() || cache.info(&name.1).is_some();
+        if let Some((_, name)) = known.filter(is_ready) {
+            return name.clone();
+        }
+        let names = drawings.names.get_or_insert_with(|| drawing::names(doc));
+        let file = drawing::write(doc, styles, names, node, size, scale);
+        let mut name = String::new();
+        if let Some(file) = file {
+            name = format!("svg:{:x}", hash(&file));
+            if cache.info(&name).is_none() && cache.insert(&*name, file.into_bytes()).is_err() {
+                name.clear();
+            }
+        }
+        let name = name.into_boxed_str();
+        drawings.known.insert(node, (size, name.clone()));
+        name
+    }
+
     /// The pixels of an `<svg>` element. `scale` is device pixels per CSS pixel.
     pub fn drawing(
         &self,
@@ -250,34 +307,13 @@ impl Pictures {
         size: (u32, u32),
         scale: f32,
     ) -> Option<Arc<Image>> {
-        let drawings = &mut *self.drawings.borrow_mut();
-        let cache = &mut *self.cache.borrow_mut();
-        let known = drawings.known.get(&node).filter(|(old, _)| *old == size);
-        let is_ready = |name: &&(_, Box<str>)| name.1.is_empty() || cache.info(&name.1).is_some();
-        let name = match known.filter(is_ready) {
-            Some((_, name)) => name.clone(),
-            None => {
-                let names = drawings.names.get_or_insert_with(|| drawing::names(doc));
-                let file = drawing::write(doc, styles, names, node, size, scale);
-                let mut name = String::new();
-                if let Some(file) = file {
-                    name = format!("svg:{:x}", hash(&file));
-                    if cache.info(&name).is_none()
-                        && cache.insert(&*name, file.into_bytes()).is_err()
-                    {
-                        name.clear();
-                    }
-                }
-                let name = name.into_boxed_str();
-                drawings.known.insert(node, (size, name.clone()));
-                name
-            }
-        };
+        let name = self.write_drawing(doc, styles, node, size, scale);
+        self.painted.borrow_mut().insert(node, hash(&name));
         if name.is_empty() {
             return None;
         }
         self.drawn.borrow_mut().insert(hash(&name));
-        let image = cache.get(&name, size)?.ok()?;
+        let image = self.cache.borrow_mut().get(&name, size)?.ok()?;
         if !self.read.borrow().contains(&name) {
             self.read.borrow_mut().insert(name);
         }
@@ -307,6 +343,7 @@ impl Pictures {
     /// Forgets the pixels of everything.
     pub fn release_all(&self) {
         self.drawn.take();
+        self.painted.take();
         self.release_hidden(0.0, 0.0, false);
     }
 
@@ -340,7 +377,7 @@ impl Pictures {
     }
 }
 
-fn hash(name: &str) -> u64 {
+pub fn hash(name: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     name.hash(&mut hasher);
     hasher.finish()
@@ -395,6 +432,7 @@ impl fang_paint::Pictures for Pictures {
         let url = self.urls.get(&node)?;
         let image = self.cache.borrow_mut().get(url.as_str(), size)?.ok()?;
         self.drawn.borrow_mut().insert(hash(url.as_str()));
+        self.painted.borrow_mut().insert(node, hash(url.as_str()));
         Some(image)
     }
 

@@ -1,6 +1,7 @@
 //! The document of a page process with everything that belongs to it: style sheets, pictures,
 //! fonts and forms. What it needs from outside is asked for with messages.
 
+use crate::damage::{self, Prints};
 use crate::decode::{Reader, decode};
 use crate::fonts::{MAX_DOWNLOADS, faces, take_wanted};
 use crate::forms::{Change, Deed, Desk, Forms, View};
@@ -8,9 +9,11 @@ use crate::pictures::Pictures;
 use crate::select::Selection;
 use data_url::DataUrl;
 use encoding_rs::{Encoding, UTF_8};
-use fang_css::{Styles, Stylesheet, Viewport, media_matches};
+use fang_css::{
+    Changed, MotionEvent, Styles, Stylesheet, Timeline, Viewport, media_matches,
+};
 use fang_dom::{Document, Element, NodeId};
-use fang_layout::Page;
+use fang_layout::{Item, Page, Rect};
 use fang_net::Url;
 use fang_paint::Canvas;
 #[cfg(test)]
@@ -22,6 +25,7 @@ use fang_text::{Fonts, WebFonts};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -98,6 +102,18 @@ pub struct Content {
     pub is_old: bool,
     /// Counts everything that may look different.
     pub changes: u64,
+    /// How many of them only came from styles and scripts. The layout shows where they are.
+    pub soft: u64,
+    /// Transitions and animations, with the time since the page began.
+    timeline: Timeline,
+    clock: Instant,
+    /// The next styles are not a change, but only complete.
+    is_first: bool,
+    /// Where moving boxes and drawings can be seen.
+    places: HashMap<u16, Rect>,
+    drawings: HashMap<NodeId, Rect>,
+    /// Places on the page that look different since they were painted.
+    pub damage: Vec<Rect>,
     /// Files to ask for.
     pub wanted: Vec<(Wanted, Url)>,
     /// Elements whose file arrived, or did not.
@@ -245,6 +261,13 @@ impl Content {
             is_new: false,
             is_old: true,
             changes: 1,
+            soft: 0,
+            timeline: Timeline::default(),
+            clock: Instant::now(),
+            is_first: true,
+            places: HashMap::new(),
+            drawings: HashMap::new(),
+            damage: Vec::new(),
             wanted: Vec::new(),
             arrived: Vec::new(),
         }
@@ -270,6 +293,9 @@ impl Content {
     fn restyle(&mut self) {
         self.is_old = true;
         self.changes += 1;
+        self.soft += 1;
+        // While a page is arriving, everything appears at once.
+        self.is_first |= self.is_parsing;
     }
 
     fn is_on_page(&self, id: NodeId) -> bool {
@@ -518,6 +544,7 @@ impl Content {
         if is_used {
             self.parsed = None;
             self.load_imports();
+            self.is_first = true;
             self.restyle();
         }
     }
@@ -573,6 +600,7 @@ impl Content {
         if self.hiding != css {
             self.hiding = css;
             self.parsed = None;
+            self.is_first = true;
             self.restyle();
         }
     }
@@ -659,11 +687,18 @@ impl Content {
         self.refresh();
         let start = Instant::now();
         let is_old = std::mem::take(&mut self.is_old);
-        let known = (self.styles.take()).filter(|(size, _)| *size == viewport && !is_old);
+        let mut old = self.styles.take();
+        let known = old.take_if(|(size, _)| *size == viewport && !is_old);
         let is_new = known.is_none();
+        let is_first = std::mem::take(&mut self.is_first);
+        // Only for those that change little by little.
+        let old = old.map(|(_, styles)| styles);
+        let old = old.filter(|styles| !is_first && styles.can_move());
         if is_new {
             let sheets = self.parse_sheets(viewport);
-            let styles = fang_css::compute_with(&self.doc, &sheets, viewport, &self.forms);
+            let mut styles = fang_css::compute_with(&self.doc, &sheets, viewport, &self.forms);
+            let now = self.clock.elapsed().as_secs_f64();
+            self.timeline.update(&self.doc, old, &mut styles, now);
             self.styles = Some((viewport, styles));
             self.parsed = self.scripted.then_some((viewport, sheets));
         } else {
@@ -690,7 +725,123 @@ impl Content {
             self.pictures.forget_drawings();
             self.effort = start.elapsed();
         }
+        self.find_movers(&page);
         page
+    }
+
+    // Movement.
+
+    /// Remembers where things move, to know whether somebody sees them.
+    fn find_movers(&mut self, page: &Page) {
+        (self.places, self.drawings) = Default::default();
+        let Some((_, styles)) = self.styles.as_ref().filter(|_| !self.timeline.is_empty()) else {
+            return;
+        };
+        self.places = page.movers(self.timeline.poses(styles));
+        let moving: HashSet<_> = self.timeline.drawings().collect();
+        let images = page.items.iter().filter_map(|item| match item {
+            Item::Image { clip, node, .. } if moving.contains(node) => Some((*node, *clip)),
+            _ => None,
+        });
+        self.drawings = images.collect();
+    }
+
+    pub fn is_moving(&self) -> bool {
+        !self.timeline.is_empty()
+    }
+
+    /// When the next thing moves that can be seen in these rows of the page. In seconds, or 0 if
+    /// something moves all the time.
+    pub fn next_move(&self, rows: Range<f32>) -> Option<f64> {
+        if self.timeline.is_empty() || self.is_old {
+            return None;
+        }
+        let is_seen = |place: &Rect| {
+            let width = self.viewport.width;
+            place.y < rows.end
+                && place.y + place.height > rows.start
+                && place.x < width
+                && place.x + place.width > 0.0
+        };
+        let visible = |node, moving: fang_css::Moving| {
+            if let Some(place) = self.drawings.get(&node) {
+                return is_seen(place);
+            }
+            let is_box = moving.whole || moving.back;
+            self.places.get(&moving.tag).map_or(!is_box, is_seen)
+        };
+        self.timeline
+            .next(self.clock.elapsed().as_secs_f64(), &visible)
+    }
+
+    /// Lets time go by for transitions and animations.
+    pub fn advance(&mut self) -> Changed {
+        let now = self.clock.elapsed().as_secs_f64();
+        let Some((_, styles)) = self.styles.as_mut().filter(|_| !self.is_old) else {
+            return Changed::default();
+        };
+        let changed = self.timeline.advance(&self.doc, styles, now);
+        if changed.layout {
+            self.pictures.forget_drawings();
+        }
+        if !changed.is_nothing() {
+            self.changes += 1;
+            self.soft += 1;
+        }
+        changed
+    }
+
+    /// What scripts can hear about that.
+    pub fn motion_events(&mut self) -> Vec<MotionEvent> {
+        self.timeline.events()
+    }
+
+    /// Gives boxes that only move their new places.
+    pub fn move_boxes(&mut self, layout: &mut Page, fonts: &Fonts, changed: &Changed) {
+        let Some((_, styles)) = &self.styles else {
+            return;
+        };
+        if !changed.tags.is_empty() {
+            let all = styles.moving();
+            let styles: HashMap<u16, _> = all.map(|style| (style.moving.tag, style)).collect();
+            let style = |tag| {
+                let is_new = changed.tags.contains(&tag);
+                styles.get(&tag).copied().filter(|_| is_new)
+            };
+            let fonts = fonts.with(&self.web_fonts);
+            let areas = layout.move_boxes(&style, &self.pictures, &fonts, self.viewport);
+            self.damage.extend(areas);
+        }
+        for node in &changed.drawings {
+            self.pictures.forget_drawing(*node);
+            for item in &layout.items {
+                if let Item::Image { clip, node: own, .. } = item
+                    && own == node
+                {
+                    self.damage.push(*clip);
+                }
+            }
+        }
+    }
+
+    /// Reads what can be seen of a page, to compare it with a later one. `painted`: as it was
+    /// painted, and not as it is going to be.
+    pub fn prints(&self, layout: &Page, rows: Range<f32>, scale: f32, painted: bool) -> Prints {
+        let picture = |node: NodeId, rect: Rect| {
+            if painted {
+                return self.pictures.was_painted(node);
+            }
+            let (_, styles) = self.styles.as_ref()?;
+            if self.doc.element(node).is_none_or(|own| &*own.name != "svg") {
+                return self.pictures.will_paint(node);
+            }
+            let size = |size: f32| (size * scale).round().max(1.0) as u32;
+            let size = (size(rect.width), size(rect.height));
+            let pictures = &self.pictures;
+            let name = pictures.write_drawing(&self.doc, styles, node, size, scale);
+            Some(crate::pictures::hash(&name))
+        };
+        damage::prints(layout, rows, &picture)
     }
 
     pub fn styles(&self) -> Option<&Styles> {
@@ -720,6 +871,33 @@ impl Content {
         fang_paint::paint(layout, view.fonts, &view, scroll, scale, canvas);
     }
 
+    /// Paints the part of the window that begins at `corner`. `first` is the first row of the
+    /// window on the page.
+    pub fn paint_part(
+        &self,
+        layout: &Page,
+        fonts: &Fonts,
+        scale: f32,
+        (corner, first): ((usize, usize), f32),
+        canvas: &mut Canvas,
+    ) {
+        let Some((_, styles)) = &self.styles else {
+            return;
+        };
+        let view = View {
+            doc: &self.doc,
+            styles,
+            fonts: &fonts.with(&self.web_fonts),
+            forms: &self.forms,
+            pictures: &self.pictures,
+            boxes: false,
+        };
+        let corner = (corner.0 as f32, corner.1 as f32);
+        let place = (corner.0, first + corner.1);
+        fang_paint::paint_part(layout, view.fonts, &view, scale, place, first, canvas);
+        view.draw_above(layout, first / scale, scale, corner, canvas);
+    }
+
     /// Whether something lies above the page that does not simply move with it.
     pub fn has_popup(&self) -> bool {
         self.forms.has_popup()
@@ -743,7 +921,7 @@ impl Content {
                 pictures: &self.pictures,
                 boxes: false,
             };
-            view.draw_above(layout, scroll, scale, canvas);
+            view.draw_above(layout, scroll, scale, (0.0, 0.0), canvas);
         }
     }
 
